@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cohort cells from lag buckets and observations</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&family=Noto+Sans+KR:wght@400;500;600&family=Noto+Serif+KR:wght@400&family=Noto+Sans+TC:wght@400;500;600&family=Noto+Serif+TC:wght@400&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #2d3142;   /* deep warm charcoal */
+      --color-ink:     #f5f5f5;   /* warm off-white */
+      --color-muted:   #bfc0c0;
+      --color-accent:  #f08a59;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; }
+    /* The SVG holds its readable width (min-width == the viewBox width, so the
+       type ramp is never silently scaled down). This wrapper lets a narrow
+       screen scroll the diagram instead of the whole page. */
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 960px; display: block; }
+    /* Paper has no scrollbar, so the local scroller would clip instead of
+       scroll. Let the diagram scale down to the sheet: smaller but whole
+       beats sharp but cut off. Must come after the svg rule above - a media
+       query adds no specificity, so a later plain rule would win. */
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · pMax Performance Pack</p>
+    <h1>Cohort CPA and ROAS</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="cohort-mechanism-dark-title cohort-mechanism-dark-desc">
+        <title id="cohort-mechanism-dark-title">Cohort cells from lag buckets and observations</title>
+        <desc id="cohort-mechanism-dark-desc">Architecture diagram showing campaign and asset-group conversion-lag buckets and asset observations becoming separately labelled cohort cells, whose ladders end at each action's click-day window, then additive cohorts in pmax_reporting that Looker Studio reads.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bfc0c0"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#f08a59"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#739fdf"/></marker>
+        </defs>
+
+        <rect width="100%" height="100%" fill="#2d3142"/>
+
+        <!-- Zones (drawn first) -->
+        <rect x="40" y="40" width="472" height="128" rx="8" fill="rgba(245,245,245,0.02)" stroke="rgba(245,245,245,0.10)" stroke-width="0.8"/>
+        <rect x="52" y="44" width="196" height="12" rx="2" fill="#2d3142"/>
+        <text x="150.0" y="53" fill="#949eb2" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">GOOGLE_LAG · CAMPAIGN + ASSET GROUP</text>
+        <rect x="40" y="264" width="472" height="128" rx="8" fill="rgba(245,245,245,0.02)" stroke="rgba(245,245,245,0.10)" stroke-width="0.8"/>
+        <rect x="52" y="268" width="116" height="12" rx="2" fill="#2d3142"/>
+        <text x="110.0" y="277" fill="#949eb2" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">ARP_CALENDAR · ASSET</text>
+        <!-- Arrows (drawn before nodes) -->
+        <line x1="232" y1="112" x2="264" y2="112" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="232" y1="336" x2="264" y2="336" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M 496,112 H 584 Q 592,112 592,120 V 176" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <path d="M 496,336 H 584 Q 592,336 592,328 V 272" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="744" y1="224" x2="776" y2="224" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="848" y1="264" x2="848" y2="296" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="848" y1="376" x2="848" y2="408" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <!-- Node: Conversion-lag buckets -->
+        <rect x="56" y="72" width="176" height="80" rx="6" fill="#2d3142"/>
+        <rect x="56" y="72" width="176" height="80" rx="6" fill="rgba(191,192,192,0.10)" stroke="#949eb2" stroke-width="1"/>
+        <rect x="64" y="80" width="28" height="12" rx="2" fill="transparent" stroke="rgba(191,192,192,0.50)" stroke-width="0.8"/>
+        <text x="78.0" y="89" fill="#949eb2" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SRC</text>
+        <text x="144.0" y="116" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Conversion-lag buckets</text>
+        <text x="144.0" y="132" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">+ click-day totals</text>
+        <!-- Node: Lag-prefix cells -->
+        <rect x="264" y="72" width="232" height="80" rx="6" fill="#2d3142"/>
+        <rect x="264" y="72" width="232" height="80" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+        <rect x="272" y="80" width="28" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+        <text x="286.0" y="89" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CELL</text>
+        <text x="380.0" y="109" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Lag-prefix cells</text>
+        <text x="380.0" y="125" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">D1 onward, buckets through Dk</text>
+        <text x="380.0" y="139" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">final rung: every reported conversion</text>
+        <!-- Node: Asset observations -->
+        <rect x="56" y="296" width="176" height="80" rx="6" fill="#2d3142"/>
+        <rect x="56" y="296" width="176" height="80" rx="6" fill="rgba(191,192,192,0.10)" stroke="#949eb2" stroke-width="1"/>
+        <rect x="64" y="304" width="28" height="12" rx="2" fill="transparent" stroke="rgba(191,192,192,0.50)" stroke-width="0.8"/>
+        <text x="78.0" y="313" fill="#949eb2" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">SRC</text>
+        <text x="144.0" y="333" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Asset observations</text>
+        <text x="144.0" y="349" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">append-only</text>
+        <text x="144.0" y="363" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">cumulative readings</text>
+        <!-- Node: Observation cells -->
+        <rect x="264" y="296" width="232" height="80" rx="6" fill="#2d3142"/>
+        <rect x="264" y="296" width="232" height="80" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+        <rect x="272" y="304" width="28" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+        <text x="286.0" y="313" fill="#f5f5f5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CELL</text>
+        <text x="380.0" y="333" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Observation cells</text>
+        <text x="380.0" y="349" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">D0 onward, Dk read on click + k + 1</text>
+        <text x="380.0" y="363" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">carried up to five calendar days</text>
+        <!-- Node: Action window cap -->
+        <rect x="544" y="176" width="200" height="96" rx="6" fill="#2d3142"/>
+        <rect x="544" y="176" width="200" height="96" rx="6" fill="rgba(240,138,89,0.08)" stroke="#f08a59" stroke-width="1"/>
+        <rect x="552" y="184" width="28" height="12" rx="2" fill="transparent" stroke="rgba(240,138,89,0.50)" stroke-width="0.8"/>
+        <text x="566.0" y="193" fill="#f08a59" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">RULE</text>
+        <text x="644.0" y="214" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Action window cap</text>
+        <text x="644.0" y="230" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">per click day and action</text>
+        <text x="644.0" y="244" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">provenance + unavailable_reason</text>
+        <text x="644.0" y="258" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">observed_through</text>
+        <!-- Node: Additive cohorts -->
+        <rect x="776" y="184" width="144" height="80" rx="6" fill="#2d3142"/>
+        <rect x="776" y="184" width="144" height="80" rx="6" fill="rgba(245,245,245,0.05)" stroke="#bfc0c0" stroke-width="1"/>
+        <rect x="784" y="192" width="28" height="12" rx="2" fill="transparent" stroke="rgba(191,192,192,0.50)" stroke-width="0.8"/>
+        <text x="798.0" y="201" fill="#bfc0c0" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">MART</text>
+        <text x="848.0" y="221" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Additive cohorts</text>
+        <text x="848.0" y="237" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">fixed click-day cost</text>
+        <text x="848.0" y="251" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">counting + maturity</text>
+        <!-- Node: pmax_reporting -->
+        <rect x="776" y="296" width="144" height="80" rx="6" fill="#2d3142"/>
+        <rect x="776" y="296" width="144" height="80" rx="6" fill="rgba(245,245,245,0.05)" stroke="#bfc0c0" stroke-width="1"/>
+        <rect x="784" y="304" width="28" height="12" rx="2" fill="transparent" stroke="rgba(191,192,192,0.50)" stroke-width="0.8"/>
+        <text x="798.0" y="313" fill="#bfc0c0" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PUB</text>
+        <text x="848.0" y="333" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">pmax_reporting</text>
+        <text x="848.0" y="349" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">bounded cohorts</text>
+        <text x="848.0" y="363" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">validated generation</text>
+        <!-- Node: Looker Studio -->
+        <rect x="776" y="408" width="144" height="80" rx="6" fill="#2d3142"/>
+        <rect x="776" y="408" width="144" height="80" rx="6" fill="rgba(245,245,245,0.03)" stroke="rgba(245,245,245,0.30)" stroke-width="1"/>
+        <rect x="784" y="416" width="28" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.22)" stroke-width="0.8"/>
+        <text x="798.0" y="425" fill="#949eb2" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">BI</text>
+        <text x="848.0" y="445" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Looker Studio</text>
+        <text x="848.0" y="461" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">cohort CPA + ROAS</text>
+        <text x="848.0" y="475" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">SUM over SUM</text>
+        <!-- Legend -->
+        <line x1="40" y1="520" x2="920" y2="520" stroke="rgba(245,245,245,0.10)" stroke-width="0.8"/>
+        <text x="40" y="536" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', monospace" text-anchor="start" letter-spacing="0.18em">LEGEND</text>
+        <rect x="40" y="552" width="14" height="10" rx="2" fill="rgba(191,192,192,0.10)" stroke="#949eb2" stroke-width="1"/>
+        <text x="60" y="560" fill="#bfc0c0" font-size="8.5" font-family="'Geist', sans-serif" text-anchor="start">Source</text>
+        <rect x="136" y="552" width="14" height="10" rx="2" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+        <text x="156" y="560" fill="#bfc0c0" font-size="8.5" font-family="'Geist', sans-serif" text-anchor="start">Cohort cells</text>
+        <rect x="256" y="552" width="14" height="10" rx="2" fill="rgba(240,138,89,0.08)" stroke="#f08a59" stroke-width="1"/>
+        <text x="276" y="560" fill="#bfc0c0" font-size="8.5" font-family="'Geist', sans-serif" text-anchor="start">Window and provenance rule</text>
+        <rect x="436" y="552" width="14" height="10" rx="2" fill="rgba(245,245,245,0.05)" stroke="#bfc0c0" stroke-width="1"/>
+        <text x="456" y="560" fill="#bfc0c0" font-size="8.5" font-family="'Geist', sans-serif" text-anchor="start">Mart or reporting table</text>
+        <rect x="600" y="552" width="14" height="10" rx="2" fill="rgba(245,245,245,0.03)" stroke="rgba(245,245,245,0.30)" stroke-width="1"/>
+        <text x="620" y="560" fill="#bfc0c0" font-size="8.5" font-family="'Geist', sans-serif" text-anchor="start">Dashboard</text>
+        <rect x="704" y="552" width="14" height="10" rx="2" fill="rgba(245,245,245,0.02)" stroke="rgba(245,245,245,0.10)" stroke-width="0.8"/>
+        <text x="724" y="560" fill="#bfc0c0" font-size="8.5" font-family="'Geist', sans-serif" text-anchor="start">Counting convention</text>
+
+      </svg>
+    </div>
+  </div>
+</body>
+</html>

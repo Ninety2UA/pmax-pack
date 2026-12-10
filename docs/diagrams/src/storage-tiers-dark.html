@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Storage modes and retention</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #2d3142;
+      --color-ink:     #f5f5f5;
+      --color-muted:   #bfc0c0;
+      --color-accent:  #f08a59;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; }
+    /* The SVG holds its readable width (min-width == the viewBox width, so the
+       type ramp is never silently scaled down). This wrapper lets a narrow
+       screen scroll the diagram instead of the whole page. */
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 960px; display: block; }
+    /* Paper has no scrollbar, so the local scroller would clip instead of
+       scroll. Let the diagram scale down to the sheet: smaller but whole
+       beats sharp but cut off. Must come after the svg rule above - a media
+       query adds no specificity, so a later plain rule would win. */
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · pMax Performance Pack</p>
+    <h1>Choose storage before deployment</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="storage-tiers-dark-title storage-tiers-dark-desc">
+        <title id="storage-tiers-dark-title">Storage modes and retention</title>
+        <desc id="storage-tiers-dark-desc">Storage diagram showing the window or incremental mode setting retention for click-day partitions in raw and marts, snapshot and observation partitions that never auto-expire, parked partitions reaching long-term pricing, and the same bounded reporting window for Looker Studio in both modes.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bfc0c0"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#f08a59"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#739fdf"/></marker>
+        </defs>
+
+        <rect width="100%" height="100%" fill="#2d3142"/>
+
+        <!-- Zone: storage -->
+        <rect x="40" y="88" width="192" height="264" rx="8" fill="rgba(245,245,245,0.02)" stroke="rgba(245,245,245,0.10)" stroke-width="0.8"/>
+        <rect x="56" y="92" width="52" height="12" rx="2" fill="#2d3142"/>
+        <text x="82" y="101" fill="#949eb2" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">storage</text>
+
+        <!-- Arrows (drawn before nodes) -->
+
+        <path d="M 216,160 H 268 Q 276,160 276,168 V 204 Q 276,212 284,212 H 336" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <path d="M 216,296 H 268 Q 276,296 276,288 V 252 Q 276,244 284,244 H 336" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <path d="M 136,336 V 392" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <path d="M 416,324 V 268" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <path d="M 496,228 H 568" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <path d="M 728,228 H 776" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- Node: window mode -->
+        <rect x="56" y="120" width="160" height="80" rx="6" fill="#2d3142"/>
+        <rect x="56" y="120" width="160" height="80" rx="6" fill="rgba(191,192,192,0.10)" stroke="#949eb2" stroke-width="1"/>
+        <rect x="64" y="126" width="28" height="12" rx="2" fill="transparent" stroke="rgba(148,158,178,0.40)" stroke-width="0.8"/>
+        <text x="78" y="135" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">MODE</text>
+        <text x="136" y="156" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">window</text>
+        <text x="136" y="172" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">rolling click days</text>
+        <text x="136" y="184" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">expiry: R + 1</text>
+
+        <!-- Node: incremental mode -->
+        <rect x="56" y="256" width="160" height="80" rx="6" fill="#2d3142"/>
+        <rect x="56" y="256" width="160" height="80" rx="6" fill="rgba(191,192,192,0.10)" stroke="#949eb2" stroke-width="1"/>
+        <rect x="64" y="262" width="28" height="12" rx="2" fill="transparent" stroke="rgba(148,158,178,0.40)" stroke-width="0.8"/>
+        <text x="78" y="271" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">MODE</text>
+        <text x="136" y="292" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">incremental</text>
+        <text x="136" y="308" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">retain click days</text>
+        <text x="136" y="320" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">no partition expiry</text>
+
+        <!-- Node: Raw + marts (focal) -->
+        <rect x="336" y="188" width="160" height="80" rx="6" fill="#2d3142"/>
+        <rect x="336" y="188" width="160" height="80" rx="6" fill="rgba(240,138,89,0.10)" stroke="#f08a59" stroke-width="1"/>
+        <rect x="344" y="194" width="60" height="12" rx="2" fill="transparent" stroke="rgba(240,138,89,0.50)" stroke-width="0.8"/>
+        <text x="374" y="203" fill="#f08a59" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">CLICK DAYS</text>
+        <text x="416" y="224" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Raw + marts</text>
+        <text x="416" y="240" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">date / click_date</text>
+        <text x="416" y="252" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">mode sets retention</text>
+
+        <!-- Node: Snapshots + diary -->
+        <rect x="336" y="324" width="160" height="96" rx="6" fill="#2d3142"/>
+        <rect x="336" y="324" width="160" height="96" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+        <rect x="344" y="330" width="44" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+        <text x="366" y="339" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">HISTORY</text>
+        <text x="416" y="362" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Snapshots + diary</text>
+        <text x="416" y="378" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">snapshot_date</text>
+        <text x="416" y="390" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">observed_date</text>
+        <text x="416" y="402" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">never auto-expire</text>
+
+        <!-- Node: pmax_reporting -->
+        <rect x="568" y="188" width="160" height="80" rx="6" fill="#2d3142"/>
+        <rect x="568" y="188" width="160" height="80" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+        <rect x="576" y="194" width="56" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+        <text x="604" y="203" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PUBLISHED</text>
+        <text x="648" y="224" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">pmax_reporting</text>
+        <text x="648" y="240" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">last R full days</text>
+        <text x="648" y="252" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">in both modes</text>
+
+        <!-- Node: Looker Studio -->
+        <rect x="776" y="188" width="144" height="80" rx="6" fill="#2d3142"/>
+        <rect x="776" y="188" width="144" height="80" rx="6" fill="rgba(245,245,245,0.03)" stroke="rgba(245,245,245,0.30)" stroke-width="1"/>
+        <rect x="784" y="194" width="40" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.22)" stroke-width="0.8"/>
+        <text x="804" y="203" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">READER</text>
+        <text x="848" y="230" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Looker Studio</text>
+        <text x="848" y="246" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">reporting access only</text>
+
+        <!-- Node: Parked partitions -->
+        <rect x="56" y="392" width="160" height="80" rx="6" fill="#2d3142"/>
+        <rect x="56" y="392" width="160" height="80" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+        <rect x="64" y="398" width="44" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+        <text x="86" y="407" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PRICING</text>
+        <text x="136" y="428" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Parked partitions</text>
+        <text x="136" y="444" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">90 unmodified days</text>
+        <text x="136" y="456" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">long-term pricing</text>
+
+        <!-- Annotation callout -->
+        <path d="M 540,366 Q 520,372 500,372" fill="none" stroke="rgba(245,245,245,0.40)" stroke-width="1" stroke-dasharray="4,3"/>
+        <circle cx="498" cy="372" r="2" fill="#f5f5f5"/>
+        <text x="548" y="364" fill="#f5f5f5" font-size="14" font-style="italic" font-family="'Instrument Serif', 'Noto Serif', serif">A wider window cannot recreate</text>
+        <text x="548" y="382" fill="#f5f5f5" font-size="14" font-style="italic" font-family="'Instrument Serif', 'Noto Serif', serif">missed observations.</text>
+
+        <!-- Legend strip -->
+        <line x1="40" y1="540" x2="920" y2="540" stroke="rgba(245,245,245,0.10)" stroke-width="0.8"/>
+        <text x="40" y="556" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.18em">LEGEND</text>
+        <rect x="40" y="568" width="14" height="10" rx="2" fill="rgba(240,138,89,0.10)" stroke="#f08a59" stroke-width="1"/>
+        <text x="60" y="576" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Mode sets retention</text>
+        <rect x="180" y="568" width="14" height="10" rx="2" fill="rgba(191,192,192,0.10)" stroke="#949eb2" stroke-width="1"/>
+        <text x="200" y="576" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Storage mode</text>
+        <rect x="285" y="568" width="14" height="10" rx="2" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+        <text x="305" y="576" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Never auto-expires</text>
+        <rect x="420" y="568" width="14" height="10" rx="2" fill="rgba(245,245,245,0.03)" stroke="rgba(245,245,245,0.30)" stroke-width="1"/>
+        <text x="440" y="576" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Reader</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>

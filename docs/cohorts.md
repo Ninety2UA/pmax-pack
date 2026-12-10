@@ -16,7 +16,10 @@ grain and every configured rung, with its click-day cost, also when Google
 reported no conversion for it. See
 [Spending days without conversions](#spending-days-without-conversions).
 
-![Campaign and asset-group lag readings and asset observations produce separately labelled cohort cells.](diagrams/cohort-mechanism.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="diagrams/cohort-mechanism-dark.png">
+  <img src="diagrams/cohort-mechanism.png" width="960" alt="Campaign and asset-group lag readings and asset observations produce separately labelled cohort cells.">
+</picture>
 
 ## Counting and reading dates
 

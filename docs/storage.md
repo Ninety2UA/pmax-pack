@@ -8,7 +8,10 @@ change the dashboard window: both modes publish the last
 Choose the storage mode before the upgrade, then review the actual retention
 map through the deployment ladder.
 
-![Storage mode changes click-day retention while both modes expose the same bounded reporting window.](diagrams/storage-tiers.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="diagrams/storage-tiers-dark.png">
+  <img src="diagrams/storage-tiers.png" width="960" alt="Storage mode changes click-day retention while both modes expose the same bounded reporting window.">
+</picture>
 
 ## Choose the history you need
 

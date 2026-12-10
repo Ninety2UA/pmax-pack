@@ -29,7 +29,10 @@ Use the [Looker guide](looker.md) to connect a report and the
 [storage guide](storage.md) to choose retention. The schema and ratio contracts
 below explain what those readers may safely aggregate.
 
-![Source data passes through typed history and additive marts into bounded reporting tables, with ratios computed in Looker Studio.](diagrams/data-model.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="diagrams/data-model-dark.png">
+  <img src="diagrams/data-model.png" width="960" alt="Source data passes through typed history and additive marts into bounded reporting tables, with ratios computed in Looker Studio.">
+</picture>
 
 ## Query families
 
