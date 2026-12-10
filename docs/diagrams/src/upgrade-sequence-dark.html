@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Upgrade from v2.1.x to v2.2.0</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&family=Noto+Sans+KR:wght@400;500;600&family=Noto+Serif+KR:wght@400&family=Noto+Sans+TC:wght@400;500;600&family=Noto+Serif+TC:wght@400&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #2d3142;
+      --color-ink:     #f5f5f5;
+      --color-muted:   #bfc0c0;
+      --color-accent:  #f08a59;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; }
+    /* The SVG holds its readable width (min-width == the viewBox width, so the
+       type ramp is never silently scaled down). This wrapper lets a narrow
+       screen scroll the diagram instead of the whole page. */
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 960px; display: block; }
+    /* Paper has no scrollbar, so the local scroller would clip instead of
+       scroll. Let the diagram scale down to the sheet: smaller but whole
+       beats sharp but cut off. Must come after the svg rule above - a media
+       query adds no specificity, so a later plain rule would win. */
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Swimlane · pMax Performance Pack</p>
+    <h1>Upgrade from v2.1.x to v2.2.0</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="upgrade-sequence-dark-title upgrade-sequence-dark-desc">
+        <title id="upgrade-sequence-dark-title">Upgrade from v2.1.x to v2.2.0</title>
+        <desc id="upgrade-sequence-dark-desc">Swimlane of the v2.2.0 upgrade: the operator prepares, runs the LOCAL parity command after the ladder stops at phase 80, signs the review after it stops at phase 85, and checks the alert emails before phase 95 resumes the Scheduler; without a terminal the resume takes two more invocations and a second signed review.</desc>
+        <defs>
+<marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bfc0c0"/></marker>
+<marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#f08a59"/></marker>
+<marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#739fdf"/></marker>
+        </defs>
+
+        <rect width="100%" height="100%" fill="#2d3142"/>
+
+<line x1="40" y1="40" x2="920" y2="40" stroke="rgba(245,245,245,0.22)" stroke-width="1"/>
+<line x1="40" y1="192" x2="920" y2="192" stroke="rgba(245,245,245,0.12)" stroke-width="1"/>
+<line x1="40" y1="344" x2="920" y2="344" stroke="rgba(245,245,245,0.12)" stroke-width="1"/>
+<line x1="40" y1="496" x2="920" y2="496" stroke="rgba(245,245,245,0.22)" stroke-width="1"/>
+<text x="40" y="60" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.18em">OPERATOR</text>
+<text x="40" y="212" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.18em">LADDER</text>
+<text x="40" y="364" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.18em">NO TERMINAL</text>
+<line x1="170" y1="144" x2="170" y2="240" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+<line x1="270" y1="240" x2="270" y2="144" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+<line x1="370" y1="144" x2="370" y2="240" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+<line x1="470" y1="240" x2="470" y2="144" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+<line x1="570" y1="144" x2="570" y2="240" stroke="#f08a59" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+<line x1="670" y1="240" x2="670" y2="144" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+<line x1="770" y1="144" x2="770" y2="240" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+<line x1="620" y1="312" x2="620" y2="392" stroke="#bfc0c0" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+<line x1="820" y1="392" x2="820" y2="312" stroke="#bfc0c0" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+<rect x="178" y="162" width="80" height="12" rx="2" fill="#2d3142"/>
+<text x="218" y="171" fill="#949eb2" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">STARTS PASS 1</text>
+<rect x="278" y="162" width="64" height="12" rx="2" fill="#2d3142"/>
+<text x="310" y="171" fill="#949eb2" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">LOCAL LINE</text>
+<rect x="378" y="162" width="68" height="12" rx="2" fill="#2d3142"/>
+<text x="412" y="171" fill="#949eb2" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">PARITY DONE</text>
+<rect x="478" y="162" width="52" height="12" rx="2" fill="#2d3142"/>
+<text x="504" y="171" fill="#949eb2" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">7 VALUES</text>
+<rect x="578" y="162" width="80" height="12" rx="2" fill="#2d3142"/>
+<text x="618" y="171" fill="#f08a59" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">SIGNED REVIEW</text>
+<rect x="678" y="162" width="68" height="12" rx="2" fill="#2d3142"/>
+<text x="712" y="171" fill="#949eb2" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">ALERT EMAIL</text>
+<rect x="778" y="162" width="60" height="12" rx="2" fill="#2d3142"/>
+<text x="808" y="171" fill="#949eb2" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">TYPES YES</text>
+<rect x="628" y="358" width="80" height="12" rx="2" fill="#2d3142"/>
+<text x="668" y="367" fill="#949eb2" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">ENDS AFTER 90</text>
+<rect x="828" y="358" width="60" height="12" rx="2" fill="#2d3142"/>
+<text x="858" y="367" fill="#949eb2" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">THIRD RUN</text>
+<path d="M 124 404 V 148" fill="none" stroke="rgba(245,245,245,0.40)" stroke-width="1" stroke-dasharray="4,3"/>
+<circle cx="124" cy="148" r="2" fill="#f5f5f5"/>
+<text x="136" y="424" fill="#f5f5f5" font-size="14" font-style="italic" font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif">Until phase 95 resumes the Scheduler,</text>
+<text x="136" y="442" fill="#f5f5f5" font-size="14" font-style="italic" font-family="'Instrument Serif', 'Noto Serif', 'Noto Serif KR', serif">you start one run by hand each morning.</text>
+<rect x="40" y="72" width="160" height="72" rx="6" fill="#2d3142"/>
+<rect x="40" y="72" width="160" height="72" rx="6" fill="rgba(191,192,192,0.10)" stroke="#949eb2" stroke-width="1"/>
+<text x="120" y="104" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Prepare</text>
+<text x="120" y="120" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">pause the Scheduler</text>
+<text x="120" y="133" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">write rollback anchor</text>
+<rect x="140" y="240" width="160" height="72" rx="6" fill="#2d3142"/>
+<rect x="140" y="240" width="160" height="72" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+<rect x="148" y="248" width="40" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+<text x="168" y="257" fill="rgba(245,245,245,0.80)" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PASS 1</text>
+<text x="220" y="272" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">First invocation</text>
+<text x="220" y="288" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">00 to 80, schema at 68</text>
+<text x="220" y="301" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">stops at 80: LOCAL line</text>
+<rect x="240" y="72" width="160" height="72" rx="6" fill="#2d3142"/>
+<rect x="240" y="72" width="160" height="72" rx="6" fill="rgba(191,192,192,0.10)" stroke="#949eb2" stroke-width="1"/>
+<text x="320" y="104" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Run LOCAL parity</text>
+<text x="320" y="120" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">the printed command</text>
+<text x="320" y="133" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">one account, one day</text>
+<rect x="340" y="240" width="160" height="72" rx="6" fill="#2d3142"/>
+<rect x="340" y="240" width="160" height="72" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+<rect x="348" y="248" width="40" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+<text x="368" y="257" fill="rgba(245,245,245,0.80)" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PASS 1</text>
+<text x="420" y="272" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Second invocation</text>
+<text x="420" y="288" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">00 to 80 again</text>
+<text x="420" y="301" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">stops at 85: 7 values</text>
+<rect x="440" y="72" width="160" height="72" rx="6" fill="#2d3142"/>
+<rect x="440" y="72" width="160" height="72" rx="6" fill="rgba(240,138,89,0.10)" stroke="#f08a59" stroke-width="1"/>
+<rect x="448" y="80" width="72" height="12" rx="2" fill="transparent" stroke="rgba(240,138,89,0.40)" stroke-width="0.8"/>
+<text x="484" y="89" fill="rgba(240,138,89,0.80)" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">OPERATOR ONLY</text>
+<text x="520" y="104" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Sign the review</text>
+<text x="520" y="120" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">your own file</text>
+<text x="520" y="133" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">decision GO</text>
+<rect x="540" y="240" width="160" height="72" rx="6" fill="#2d3142"/>
+<rect x="540" y="240" width="160" height="72" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+<rect x="548" y="248" width="40" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+<text x="568" y="257" fill="rgba(245,245,245,0.80)" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PASS 2</text>
+<text x="620" y="272" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Signed pass</text>
+<text x="620" y="288" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">85 check, 88 rehearsal</text>
+<text x="620" y="301" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">89 retention, 90 alerts</text>
+<rect x="640" y="72" width="160" height="72" rx="6" fill="#2d3142"/>
+<rect x="640" y="72" width="160" height="72" rx="6" fill="rgba(191,192,192,0.10)" stroke="#949eb2" stroke-width="1"/>
+<text x="720" y="104" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Check alert emails</text>
+<text x="720" y="120" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">failed-job email</text>
+<text x="720" y="133" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">then yes at 95</text>
+<rect x="740" y="240" width="160" height="72" rx="6" fill="#2d3142"/>
+<rect x="740" y="240" width="160" height="72" rx="6" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+<rect x="748" y="248" width="40" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.40)" stroke-width="0.8"/>
+<text x="768" y="257" fill="rgba(245,245,245,0.80)" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PASS 2</text>
+<text x="820" y="272" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">95 resume</text>
+<text x="820" y="288" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">Scheduler resumed</text>
+<text x="820" y="301" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">anchor lines printed</text>
+<rect x="540" y="392" width="360" height="72" rx="6" fill="#2d3142"/>
+<rect x="540" y="392" width="360" height="72" rx="6" fill="rgba(245,245,245,0.02)" stroke="rgba(245,245,245,0.20)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="720" y="424" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Stops before 95, so more invocations</text>
+<text x="720" y="440" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">the next one reruns 70 and stops at 85 again</text>
+<text x="720" y="453" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">you sign a second review; the third reaches 95</text>
+<text x="40" y="528" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.14em">LEGEND</text>
+<rect x="40" y="540" width="14" height="10" rx="2" fill="rgba(191,192,192,0.10)" stroke="#949eb2" stroke-width="1"/>
+<text x="60" y="548" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Operator step</text>
+<rect x="180" y="540" width="14" height="10" rx="2" fill="#393e53" stroke="#f5f5f5" stroke-width="1"/>
+<text x="200" y="548" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Ladder invocation</text>
+<rect x="320" y="540" width="14" height="10" rx="2" fill="rgba(240,138,89,0.10)" stroke="#f08a59" stroke-width="1"/>
+<text x="340" y="548" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Operator only</text>
+<rect x="460" y="540" width="14" height="10" rx="2" fill="rgba(245,245,245,0.02)" stroke="rgba(245,245,245,0.20)" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="480" y="548" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Without a terminal</text>
+<line x1="600" y1="545" x2="628" y2="545" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+<text x="636" y="548" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Handoff</text>
+<line x1="712" y1="545" x2="740" y2="545" stroke="#f08a59" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+<text x="748" y="548" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Signed review handoff</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>

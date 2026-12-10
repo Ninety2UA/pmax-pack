@@ -15,9 +15,12 @@ may drive each day. The consent screen decides who may drive. The refresh token
 is one driver's signed permission, and it is valid only for the car it was
 signed for.
 
-![Three pieces meet in google-ads.yaml: the manager account ID, the access level and OAuth client in the pack's Cloud project, and the refresh token the manager account's user grants through that client. The ladder stores the file as a Secret Manager version that the Cloud Run Job reads.](diagrams/credential-pieces.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="diagrams/credential-pieces-dark.png">
+  <img src="diagrams/credential-pieces.png" width="960" alt="Three pieces meet in google-ads.yaml: the manager account ID, the access level and OAuth client in the pack's Cloud project, and the refresh token the manager account's user grants through that client. The ladder stores the file as a Secret Manager version that the Cloud Run Job reads.">
+</picture>
 
-[Editable credential scene](diagrams/credential-pieces.excalidraw)
+[Editable credential diagram](diagrams/src/credential-pieces.html)
 
 | Piece | Where it lives | What it does |
 |---|---|---|
@@ -48,9 +51,12 @@ with it, Google rejects the refresh token, and the nightly run fails.
 
 ## Choose an access level
 
-![Every project starts at Test. Reporting on your own accounts leads to Explorer, more than 2,880 calls a day or a blocked service leads to Basic, and a product other people sign in to leads to Basic or Standard with a verified brand.](diagrams/access-levels.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="diagrams/access-levels-dark.png">
+  <img src="diagrams/access-levels.png" width="960" alt="Every project starts at Test. Reporting on your own accounts leads to Explorer, more than 2,880 calls a day or a blocked service leads to Basic, and a product other people sign in to leads to Basic or Standard with a verified brand.">
+</picture>
 
-[Editable access-level scene](diagrams/access-levels.excalidraw)
+[Editable access-level diagram](diagrams/src/access-levels.html)
 
 | Level | Accounts it can call | Operations per day | How to get it |
 |---|---|---|---|

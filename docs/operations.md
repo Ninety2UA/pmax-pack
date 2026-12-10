@@ -17,7 +17,10 @@ rollback procedure, [storage guide](storage.md) for retention choices, and
 contains deployment-specific evidence and is
 excluded from the public export.
 
-![Daily stages from extraction through validation, atomic publication and reporting.](diagrams/daily-run.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="diagrams/daily-run-dark.png">
+  <img src="diagrams/daily-run.png" width="960" alt="Daily stages from extraction through validation, atomic publication and reporting.">
+</picture>
 
 ## Daily execution and failure handling
 

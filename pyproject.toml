@@ -1,7 +1,7 @@
 [project]
 name = "pmax-pack"
 # The latest release tag (docs/releases/); each release bumps it with the tag.
-version = "2.2.0"
+version = "2.2.1"
 description = "Google Ads Performance Max data engine: gaarf extraction to BigQuery marts"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

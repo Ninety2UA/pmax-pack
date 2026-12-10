@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>pMax Performance Pack data model</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #2d3142;
+      --color-ink:     #f5f5f5;
+      --color-muted:   #bfc0c0;
+      --color-accent:  #f08a59;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; }
+    /* The SVG holds its readable width (min-width == the viewBox width, so the
+       type ramp is never silently scaled down). This wrapper lets a narrow
+       screen scroll the diagram instead of the whole page. */
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 960px; display: block; }
+    /* Paper has no scrollbar, so the local scroller would clip instead of
+       scroll. Let the diagram scale down to the sheet: smaller but whole
+       beats sharp but cut off. Must come after the svg rule above - a media
+       query adds no specificity, so a later plain rule would win. */
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · pMax Performance Pack</p>
+    <h1>Read the right grain</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 960 480" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="data-model-dark-title data-model-dark-desc">
+        <title id="data-model-dark-title">pMax Performance Pack data model</title>
+        <desc id="data-model-dark-desc">Data model showing Google Ads data landing in pmax_raw, passing through intermediate tables and additive marts in pmax_marts, and publishing to pmax_reporting, where Looker Studio computes ratios as SUM over SUM, with the pinned pMaximizer reference reaching the marts only through an explicit rules mapping.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bfc0c0"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#f08a59"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#739fdf"/></marker>
+        </defs>
+
+        <rect width="100%" height="100%" fill="#2d3142"/>
+
+        <!-- Zone: pmax_marts -->
+        <rect x="400" y="44" width="348" height="144" rx="8" fill="rgba(245,245,245,0.02)" stroke="rgba(245,245,245,0.10)" stroke-width="0.8"/>
+        <rect x="416" y="48" width="68" height="12" rx="2" fill="#2d3142"/>
+        <text x="450" y="57" fill="#949eb2" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.06em">pmax_marts</text>
+
+        <!-- Arrows (drawn before nodes) -->
+
+        <path d="M 168,124 H 228" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <path d="M 356,124 H 416" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <path d="M 544,124 H 604" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <path d="M 732,124 H 792" fill="none" stroke="#f08a59" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+
+        <path d="M 856,172 V 296" fill="none" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <path d="M 544,336 H 604" fill="none" stroke="#bfc0c0" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+        <path d="M 668,296 V 172" fill="none" stroke="#bfc0c0" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+        <!-- Node: Google Ads API -->
+        <rect x="40" y="76" width="128" height="96" rx="6" fill="#2d3142"/>
+        <rect x="40" y="76" width="128" height="96" rx="6" fill="rgba(245,245,245,0.03)" stroke="rgba(245,245,245,0.30)" stroke-width="1"/>
+        <rect x="48" y="82" width="40" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.22)" stroke-width="0.8"/>
+        <text x="68" y="91" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">SOURCE</text>
+        <text x="104" y="126" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Google Ads API</text>
+        <text x="104" y="142" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">GAQL families A-D</text>
+
+        <!-- Node: pmax_raw -->
+        <rect x="228" y="76" width="128" height="96" rx="6" fill="#2d3142"/>
+        <rect x="228" y="76" width="128" height="96" rx="6" fill="rgba(245,245,245,0.05)" stroke="#bfc0c0" stroke-width="1"/>
+        <rect x="236" y="82" width="40" height="12" rx="2" fill="transparent" stroke="rgba(191,192,192,0.50)" stroke-width="0.8"/>
+        <text x="256" y="91" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">LANDED</text>
+        <text x="292" y="120" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">pmax_raw</text>
+        <text x="292" y="136" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">landed source rows</text>
+        <text x="292" y="148" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">+ observation diary</text>
+
+        <!-- Node: Intermediate -->
+        <rect x="416" y="76" width="128" height="96" rx="6" fill="#2d3142"/>
+        <rect x="416" y="76" width="128" height="96" rx="6" fill="rgba(245,245,245,0.05)" stroke="#bfc0c0" stroke-width="1"/>
+        <rect x="424" y="82" width="36" height="12" rx="2" fill="transparent" stroke="rgba(191,192,192,0.50)" stroke-width="0.8"/>
+        <text x="442" y="91" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">TYPED</text>
+        <text x="480" y="114" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Intermediate</text>
+        <text x="480" y="130" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">latest row per key</text>
+        <text x="480" y="142" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">typed history</text>
+        <text x="480" y="154" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">+ lineage</text>
+
+        <!-- Node: Additive marts -->
+        <rect x="604" y="76" width="128" height="96" rx="6" fill="#2d3142"/>
+        <rect x="604" y="76" width="128" height="96" rx="6" fill="rgba(245,245,245,0.05)" stroke="#bfc0c0" stroke-width="1"/>
+        <rect x="612" y="82" width="36" height="12" rx="2" fill="transparent" stroke="rgba(191,192,192,0.50)" stroke-width="0.8"/>
+        <text x="630" y="91" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">MARTS</text>
+        <text x="668" y="114" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Additive marts</text>
+        <text x="668" y="130" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">performance</text>
+        <text x="668" y="142" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">cohorts</text>
+        <text x="668" y="154" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">entities + scores</text>
+
+        <!-- Node: pmax_reporting (focal) -->
+        <rect x="792" y="76" width="128" height="96" rx="6" fill="#2d3142"/>
+        <rect x="792" y="76" width="128" height="96" rx="6" fill="rgba(240,138,89,0.10)" stroke="#f08a59" stroke-width="1"/>
+        <rect x="800" y="82" width="56" height="12" rx="2" fill="transparent" stroke="rgba(240,138,89,0.50)" stroke-width="0.8"/>
+        <text x="828" y="91" fill="#f08a59" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PUBLISHED</text>
+        <text x="856" y="120" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">pmax_reporting</text>
+        <text x="856" y="136" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">last R full days</text>
+        <text x="856" y="148" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">additive measures</text>
+
+        <!-- Node: Pinned pMaximizer reference -->
+        <rect x="416" y="296" width="128" height="80" rx="6" fill="#2d3142"/>
+        <rect x="416" y="296" width="128" height="80" rx="6" fill="rgba(245,245,245,0.02)" stroke="rgba(245,245,245,0.20)" stroke-width="1" stroke-dasharray="4,3"/>
+        <rect x="424" y="302" width="40" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.22)" stroke-width="0.8"/>
+        <text x="444" y="311" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">PINNED</text>
+        <text x="480" y="338" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">pMaximizer</text>
+        <text x="480" y="354" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">reference + parity</text>
+
+        <!-- Node: Explicit rules mapping -->
+        <rect x="604" y="296" width="128" height="80" rx="6" fill="#2d3142"/>
+        <rect x="604" y="296" width="128" height="80" rx="6" fill="rgba(245,245,245,0.02)" stroke="rgba(245,245,245,0.20)" stroke-width="1" stroke-dasharray="4,3"/>
+        <rect x="612" y="302" width="24" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.22)" stroke-width="0.8"/>
+        <text x="624" y="311" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">MAP</text>
+        <text x="668" y="338" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Explicit rules</text>
+        <text x="668" y="354" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">mapping</text>
+
+        <!-- Node: Looker Studio -->
+        <rect x="792" y="296" width="128" height="80" rx="6" fill="#2d3142"/>
+        <rect x="792" y="296" width="128" height="80" rx="6" fill="rgba(245,245,245,0.03)" stroke="rgba(245,245,245,0.30)" stroke-width="1"/>
+        <rect x="800" y="302" width="40" height="12" rx="2" fill="transparent" stroke="rgba(245,245,245,0.22)" stroke-width="0.8"/>
+        <text x="820" y="311" fill="#949eb2" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">READER</text>
+        <text x="856" y="332" fill="#f5f5f5" font-size="12" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Looker Studio</text>
+        <text x="856" y="348" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">SUM over SUM</text>
+        <text x="856" y="360" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">selected grain</text>
+
+        <!-- Legend strip -->
+        <line x1="40" y1="420" x2="920" y2="420" stroke="rgba(245,245,245,0.10)" stroke-width="0.8"/>
+        <text x="40" y="436" fill="#bfc0c0" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" letter-spacing="0.18em">LEGEND</text>
+        <rect x="40" y="448" width="14" height="10" rx="2" fill="rgba(240,138,89,0.10)" stroke="#f08a59" stroke-width="1"/>
+        <text x="60" y="456" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Published</text>
+        <rect x="129" y="448" width="14" height="10" rx="2" fill="rgba(245,245,245,0.05)" stroke="#bfc0c0" stroke-width="1"/>
+        <text x="149" y="456" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Dataset tables</text>
+        <rect x="244" y="448" width="14" height="10" rx="2" fill="rgba(245,245,245,0.03)" stroke="rgba(245,245,245,0.30)" stroke-width="1"/>
+        <text x="264" y="456" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Source or reader</text>
+        <rect x="369" y="448" width="14" height="10" rx="2" fill="rgba(245,245,245,0.02)" stroke="rgba(245,245,245,0.20)" stroke-width="1" stroke-dasharray="3,2"/>
+        <text x="389" y="456" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Pinned reference</text>
+        <line x1="494" y1="453" x2="522" y2="453" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <text x="530" y="456" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Nightly build</text>
+        <line x1="620" y1="453" x2="648" y2="453" stroke="#f08a59" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <text x="656" y="456" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Validated publish</text>
+        <line x1="766" y1="453" x2="794" y2="453" stroke="#bfc0c0" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="802" y="456" fill="#bfc0c0" font-size="8.5" font-family="'Geist', system-ui, sans-serif">Tested by parity</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>

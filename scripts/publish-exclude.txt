@@ -26,4 +26,3 @@ google-ads.yaml
 *.pem
 *.key
 *credentials*.json
-docs/diagrams/qa/
