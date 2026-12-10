@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -346,9 +345,14 @@ def test_a5_content_patterns_parity_with_check_secrets():
     assert got == want
 
 
+# Fixed binary bytes, never a host binary: a system file's content changes with
+# the machine, and one may hold text the content patterns match.
+UNDECODABLE_BYTES = bytes(range(0x80, 0x100)) * 64
+
+
 def test_a6_text_suffix_undecodable_is_scan_error(tmp_path: Path):
     dest = tmp_path / "x.yaml"
-    shutil.copy("/bin/ls", dest)
+    dest.write_bytes(UNDECODABLE_BYTES)
     result = _run([str(tmp_path)])
     blob = result.stdout + result.stderr
     assert result.returncode == 1
@@ -357,7 +361,7 @@ def test_a6_text_suffix_undecodable_is_scan_error(tmp_path: Path):
 
 def test_a6_same_bytes_as_png_exit_0(tmp_path: Path):
     dest = tmp_path / "x.png"
-    shutil.copy("/bin/ls", dest)
+    dest.write_bytes(UNDECODABLE_BYTES)
     result = _run([str(tmp_path)])
     assert result.returncode == 0
 
