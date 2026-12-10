@@ -10,9 +10,9 @@ from jinja2 import UndefinedError
 from sqlglot import parse
 from sqlglot.errors import ParseError
 
-from pmax_pack.config import Datasets, Tolerances
 from pmax_pack.pipeline import RunContext
 from pmax_pack.runner import load_manifest, render
+from harness import render_inputs as harness_inputs
 
 PRODUCT_ROOT = Path(__file__).parents[2]
 FIXTURE_ROOT = PRODUCT_ROOT / "tests" / "fixtures" / "manifests"
@@ -20,29 +20,7 @@ FIXTURE_ROOT = PRODUCT_ROOT / "tests" / "fixtures" / "manifests"
 
 @pytest.fixture
 def render_inputs() -> tuple[SimpleNamespace, RunContext]:
-    config = SimpleNamespace(
-        deployment=SimpleNamespace(project="fixture-project"),
-        datasets=Datasets(),
-        cohort_days=[1, 7, 30],
-        reporting_window_days=90,
-        storage="window",
-        tolerances=Tolerances(),
-    )
-    ctx = RunContext(
-        run_id="fixture-run",
-        mode="rebuild",
-        as_of=date(2026, 8, 25),
-        accounts_configured=["1234567890"],
-        accounts_resolved=["1234567890"],
-        image_digest="sha256:fixture",
-        credential_fingerprint="fixture",
-        checkpoint_hash="fixture",
-        window_start=date(2026, 8, 1),
-        window_end=date(2026, 8, 25),
-        timezone="UTC",
-        dry_run=True,
-    )
-    return config, ctx
+    return harness_inputs(accounts=["1234567890"])
 
 
 def test_fixture_manifest_sql_renders_and_parses(
@@ -53,6 +31,11 @@ def test_fixture_manifest_sql_renders_and_parses(
 
     for step in manifest.steps:
         sql = render(step, config, ctx)
+        # A run day or run id written into the text returns the same rows as
+        # a bound parameter on the day it was rendered for, so only the text
+        # shows that both stay parameters. The fixture manifest's assertions
+        # read tables no fixture seeds, so their output columns are read from
+        # the text too.
         assert ctx.as_of.isoformat() not in sql
         assert ctx.run_id not in sql
         if step.kind in {"ddl", "view"}:
@@ -116,3 +99,61 @@ steps:
 
     with pytest.raises(UndefinedError, match="absent_value"):
         render(step, config, ctx)
+
+
+@pytest.mark.parametrize("cohort_days", [
+    [0, 1, 3, 5, 7, 14, 30], [1, 7, 30], [0, 1, 2, 3], [30],
+], ids=["default", "no-d0", "consecutive", "single-rung"])
+@pytest.mark.parametrize("reporting_window_days", [30, 90])
+@pytest.mark.parametrize("window_days", [0, 24, 120])
+@pytest.mark.parametrize("storage", ["window", "incremental"])
+def test_production_manifest_render_matrix(
+    cohort_days: list[int], reporting_window_days: int, window_days: int, storage: str,
+) -> None:
+    """Every step renders, parses and keeps its insert column order for
+    each ladder shape and both window settings (and both storage modes)."""
+    from datetime import timedelta
+
+    from test_insert_column_order import _mismatches
+
+    as_of = date(2026, 8, 25)
+    config, ctx = harness_inputs(
+        as_of=as_of, window_start=as_of - timedelta(days=window_days),
+        cohort_days=cohort_days, reporting_window_days=reporting_window_days,
+        storage=storage,
+    )
+    manifest = load_manifest(PRODUCT_ROOT / "src" / "pmax_pack" / "manifest.yaml")
+    for step in manifest.steps:
+        assert parse(render(step, config, ctx), read="bigquery"), step.name
+    assert _mismatches(manifest, config, ctx) == []
+
+
+def test_table_scripts_hold_no_ddl_and_every_target_has_a_ddl_step(
+    render_inputs: tuple[SimpleNamespace, RunContext],
+) -> None:
+    """A dry run of a table script must not stop at a leading DDL.
+
+    Every permanent table comes from its own ddl step; the only CREATE left in
+    a table script is the temp table int_lag_prefix shares between its two
+    INSERTs. Every table a table step writes has a ddl step of its name.
+    """
+    from sqlglot import exp
+
+    config, ctx = render_inputs
+    manifest = load_manifest(PRODUCT_ROOT / "src" / "pmax_pack" / "manifest.yaml")
+    ddl_tables = {step.name for step in manifest.steps if step.kind == "ddl"}
+    creates = []
+    for step in manifest.steps:
+        if step.kind != "table":
+            continue
+        assert not step.creates, step.name
+        for statement in parse(render(step, config, ctx), read="bigquery"):
+            if isinstance(statement, exp.Create):
+                temporary = any(
+                    isinstance(item, exp.TemporaryProperty)
+                    for item in statement.find_all(exp.TemporaryProperty)
+                )
+                creates.append((step.name, statement.this.find(exp.Table).name, temporary))
+            if isinstance(statement, (exp.Insert, exp.Delete, exp.Merge)):
+                assert statement.this.find(exp.Table).name in ddl_tables, step.name
+    assert creates == [("int_lag_prefix", "lag_prefix_cells", True)]

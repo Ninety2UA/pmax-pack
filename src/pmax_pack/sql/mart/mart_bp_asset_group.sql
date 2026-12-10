@@ -1,42 +1,8 @@
-CREATE TABLE IF NOT EXISTS `{{ project }}.{{ marts_dataset }}.mart_bp_asset_group` (
-  snapshot_date DATE,
-  account_id INT64,
-  campaign_id INT64,
-  campaign_name STRING,
-  campaign_status STRING,
-  asset_group_id INT64,
-  asset_group_name STRING,
-  asset_group_status STRING,
-  ad_strength STRING,
-  count_images INT64,
-  count_logos INT64,
-  count_landscape INT64,
-  count_square INT64,
-  count_portrait INT64,
-  count_square_logos INT64,
-  count_landscape_logos INT64,
-  count_headlines INT64,
-  count_short_headlines INT64,
-  count_long_headlines INT64,
-  count_descriptions INT64,
-  count_short_descriptions INT64,
-  count_videos INT64,
-  is_video_uploaded STRING,
-  audience_signals STRING,
-  video_score FLOAT64,
-  text_score FLOAT64,
-  image_score FLOAT64,
-  asset_group_bp_score FLOAT64,
-  run_id STRING
-)
-PARTITION BY snapshot_date
-CLUSTER BY account_id, campaign_id, asset_group_id;
-
-BEGIN TRANSACTION;
-DELETE FROM `{{ project }}.{{ marts_dataset }}.mart_bp_asset_group`
-WHERE snapshot_date = @as_of;
-
-INSERT INTO `{{ project }}.{{ marts_dataset }}.mart_bp_asset_group`
+-- One atomic statement replaces the run day's partition: MERGE with a
+-- constant false condition inserts every source row and deletes the
+-- target rows of @as_of, scanning only that partition.
+MERGE `{{ project }}.{{ marts_dataset }}.mart_bp_asset_group` AS T
+USING (
 WITH
 asset_counts AS (
   SELECT snapshot_date, account_id, campaign_id, asset_group_id,
@@ -76,6 +42,7 @@ audience_signals AS (
   FROM `{{ project }}.{{ marts_dataset }}.mart_entities_asset_group_signal`
   WHERE snapshot_date = @as_of
     AND audience IS NOT NULL
+    AND audience != ''
     AND NOT COALESCE(inferred_removed, FALSE)
   GROUP BY snapshot_date, account_id, campaign_id, asset_group_id
 ),
@@ -107,6 +74,7 @@ components AS (
   LEFT JOIN audience_signals AS s
     USING (snapshot_date, account_id, campaign_id, asset_group_id)
   WHERE g.snapshot_date = @as_of
+    AND c.snapshot_date = @as_of
     AND NOT COALESCE(g.inferred_removed, FALSE)
     AND NOT COALESCE(c.inferred_removed, FALSE)
 ),
@@ -138,6 +106,9 @@ SELECT snapshot_date, account_id, campaign_id, campaign_name, campaign_status,
   audience_signals, video_score, text_score, image_score,
   ROUND(SAFE_DIVIDE(video_score + text_score + image_score, 3.0), 2)
     AS asset_group_bp_score,
-  @run_id
-FROM scored;
-COMMIT TRANSACTION;
+  @run_id AS run_id
+FROM scored
+) AS S
+ON FALSE
+WHEN NOT MATCHED THEN INSERT ROW
+WHEN NOT MATCHED BY SOURCE AND T.snapshot_date = @as_of THEN DELETE;

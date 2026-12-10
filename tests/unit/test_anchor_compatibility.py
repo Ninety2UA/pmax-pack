@@ -97,8 +97,9 @@ def test_rollback_recipes_use_recorded_anchor_fields(
         referenced = _config_attributes(tree, "config")
         required = {"start_date", "cohort_days", "restatement_margin_days"}
     else:
-        path = PRODUCT_ROOT / "deploy/phases/88-rehearsal.sh"
-        tree = _heredoc(path.read_text(encoding="utf-8"), "ANCHOR_WINDOW_UNCOVERED_DAYS=")
+        # Phase 00 and phase 88 validate the anchor config through this module.
+        path = PRODUCT_ROOT / "deploy/lib/anchor_config.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
         referenced = _config_attributes(tree, "anchor")
         required = {"cohort_days", "restatement_margin_days"}
     assert referenced, "anchor Config references must remain visible to compatibility check"

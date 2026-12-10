@@ -6,9 +6,11 @@
 /GOALS.md
 /RUNBOOK.md
 /TASKS.md
+/audit-*.md
 deployments/
 plans/
 learnings/
+/status-history/
 .venv/
 __pycache__/
 *.pyc

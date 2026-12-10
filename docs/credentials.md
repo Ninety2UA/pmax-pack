@@ -33,7 +33,9 @@ library (google-ads 31.4.0) rejects a configuration without one. Google ignores
 the value. The file also names the manager account as `login_customer_id`.
 
 From there the deployment ladder takes over. Phase 00 probes every allowlisted
-account with the file. Phase 30 stores it as a new Secret Manager version.
+account with the file. Phase 30 stores it as a Secret Manager version: a file
+identical to the pinned or the latest enabled version reuses that version, and
+any other file gets a new one.
 Phase 50 pins the Cloud Run Job to that version number, and the job reads the
 file from its mount.
 
@@ -60,7 +62,7 @@ with it, Google rejects the refresh token, and the nightly run fails.
 Source: [access levels](https://developers.google.com/google-ads/api/docs/api-policy/access-levels).
 Each search request counts as one operation however many rows it returns
 ([quotas](https://developers.google.com/google-ads/api/docs/best-practices/quotas)),
-and the day is a sliding 24 hours. The pack sends 17 queries for each allowlisted
+and the day is a sliding 24 hours. The pack sends 16 queries for each allowlisted
 account per nightly run, plus the monthly chunks of an incremental history
 backfill.
 
@@ -82,7 +84,7 @@ Three cases cover most installs:
 1. **You report on your own accounts.** A handful of people use the reports and
    the job makes a few hundred calls a day. Use Explorer with an Internal
    consent screen (External in production works too). This is the pack's
-   default; with three accounts it sends 51 operations a night.
+   default; with three accounts it sends 48 operations a night.
 2. **You need more than 2,880 operations a day, or a service Explorer blocks.**
    Apply for Basic. Brand verification comes first, and it needs an External
    consent screen in production, a public home page, a privacy policy, terms of
@@ -171,43 +173,41 @@ Keep every file below outside any repository.
    finish the brand verification in step 4 first, then apply again from
    Explorer.
 
-7. **Mint the refresh token.** On a machine with a browser, from this product
-   folder, run:
+7. **Mint the refresh token and write `google-ads.yaml`.** On a machine with a
+   browser, from this product folder, run:
 
    ```bash
    uv run python scripts/mint_refresh_token.py \
      --client-json ~/secure/pmax/oauth-client.json \
-     --out ~/secure/pmax/oauth-token.json
+     --login-customer-id 1234567890 \
+     --out ~/secure/pmax/google-ads.yaml
    ```
 
-   Pick the Google user that manages your manager account in the account
-   chooser. An External app without a verified brand shows an unverified-app
-   screen; Google's
+   `--login-customer-id` is the manager account's 10-digit customer ID, without
+   hyphens. Pick the Google user that manages your manager account in the
+   account chooser. An External app without a verified brand shows an
+   unverified-app screen; Google's
    [single-user guide](https://developers.google.com/google-ads/api/docs/oauth/single-user-authentication)
    says to click **Advanced**, then **Go to PROJECT_NAME (unsafe)**. The script
-   writes the client ID, client secret, and refresh token with mode 600 and
-   prints only the client's project number.
+   writes the finished `google-ads.yaml` with mode 600 and prints only its path
+   and the client's project number.
    Compare that number with your project's:
 
    ```bash
    gcloud projects describe your-gcp-project-id --format='value(projectNumber)'
    ```
 
-8. **Assemble `google-ads.yaml`.** Create the file with mode 600 next to the
-   token file, then write one `key: value` line per key below in an editor:
-
-   ```bash
-   touch ~/secure/pmax/google-ads.yaml && chmod 600 ~/secure/pmax/google-ads.yaml
-   ```
-
-   | Key | Value |
-   |---|---|
-   | `developer_token` | The token from your old file, if you have one. Otherwise any placeholder: Google ignores the value, and a probe with a placeholder passed on 2026-10-12. The probe in step 9 confirms your file. |
-   | `client_id` | From `oauth-token.json`. |
-   | `client_secret` | From `oauth-token.json`. |
-   | `refresh_token` | From `oauth-token.json`. |
-   | `login_customer_id` | The manager account's 10-digit customer ID, without hyphens. |
-   | `use_proto_plus` | `True` |
+8. **The developer token.** The file holds `developer_token`, `client_id`,
+   `client_secret`, `refresh_token`, `login_customer_id`, and
+   `use_proto_plus: true`. Google ignores the developer token's value, so
+   without an older file the script writes a fixed placeholder; a probe with a
+   placeholder passed on 2026-10-12. To keep the token of an older
+   `google-ads.yaml`, add `--previous-credential-file /path/to/old/google-ads.yaml`;
+   only its `developer_token` is read. The script refuses to replace an
+   existing `--out`; add `--force` to replace it, which also sets mode 600.
+   A new mint can name the same file as `--previous-credential-file` and
+   `--out` with `--force`: the token is read before the file is replaced.
+   The probe in step 9 confirms the file either way.
 
 9. **Probe it.** One account from the config is enough here; phase 00 probes
    them all:
@@ -220,13 +220,12 @@ Keep every file below outside any repository.
    time zone. `CLOUD_PROJECT_NOT_APPROVED_FOR_PRODUCTION` means the project is
    still at Test (step 6). `invalid_grant` means the refresh token expired or
    was revoked; for an External app, check that it is In production and mint
-   again.
+   again with `--force`.
 
 10. **Hand it to the ladder.** Pass the file to `deploy/deploy.sh` as
-    `--credential-file` (the README preview sets it through `PMAX_CREDENTIAL_FILE`)
+    `--credential-file` (the README preview sets it through `CREDENTIAL_FILE`)
     and set `PMAX_OAUTH_PUBLISHING_STATUS` to `internal` or `production` to match step 2
-    ([bootstrap inputs](../deploy/iam.md#bootstrap-inputs)). Once the probe
-    passes, delete `oauth-token.json`; `google-ads.yaml` holds the same values.
+    ([bootstrap inputs](../deploy/iam.md#bootstrap-inputs)).
 
 ## Reusing a shared credential file
 

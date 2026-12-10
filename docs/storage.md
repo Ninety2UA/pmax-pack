@@ -40,7 +40,7 @@ physical table declared by the SQL manifest and applies the following rule:
 
 | Dataset and partition column | Examples | Window mode | Incremental mode |
 |---|---|---|---|
-| Raw or marts, `date` | Raw facts, staging facts, performance marts | `R + 1` days | Never expire |
+| Raw or marts, `date` | Raw facts, performance intermediates and marts | `R + 1` days | Never expire |
 | Raw or marts, `click_date` | Lookback windows, lag prefixes, observation cells, cohort marts | `R + 1` days | Never expire |
 | Raw or marts, `snapshot_date` | Raw entities, typed entity history, best-practice scores | Never expire | Never expire |
 | Raw, `observed_date` | `raw_observations` | Never expire | Never expire |

@@ -6,6 +6,13 @@ INVOKER_SA="pmax-invoker@${PROJECT}.iam.gserviceaccount.com"
 BUILD_SA="pmax-build@${PROJECT}.iam.gserviceaccount.com"
 DEPLOYER_MEMBER="${PMAX_DEPLOYER_MEMBER:-user:$OPERATOR_IDENTITY}"
 OPERATOR_MEMBER="${PMAX_OPERATOR_MEMBER:-user:$OPERATOR_IDENTITY}"
+# The secret-access alert excludes the principal that holds the operator
+# grant, so the address comes from OPERATOR_MEMBER, not the gcloud account. A
+# group has no single address to exclude; refuse it before any IAM write.
+case "$OPERATOR_MEMBER" in
+  user:*|serviceAccount:*) OPERATOR_PRINCIPAL="${OPERATOR_MEMBER#*:}" ;;
+  *) die "PMAX_OPERATOR_MEMBER must be a user: or serviceAccount: principal (the secret-access alert excludes it)" ;;
+esac
 
 LOOKER_SA="pmax-looker@${PROJECT}.iam.gserviceaccount.com"
 # Validate the operator's explicit window before ANY IAM mutation. Reuse the
@@ -56,14 +63,25 @@ ensure_sa() {
   local name="$1"
   local display="$2"
   local email="${name}@${PROJECT}.iam.gserviceaccount.com"
+  # `gcloud iam service-accounts describe` answers PERMISSION_DENIED for an
+  # absent account (its own help says so), so a describe cannot tell absent
+  # from forbidden. A filtered list can: exit 0 with no matching line means
+  # absent, and a failed list stops the phase, as phase 00 does for the job.
   if [[ "$PLAN" -eq 1 ]]; then
-    print_command gcloud iam service-accounts describe "$email" --project="$PROJECT" --quiet
+    print_command gcloud iam service-accounts list --project="$PROJECT" \
+      --filter="email=$email" --format="value(email)" --quiet
     print_command gcloud iam service-accounts create "$name" --project="$PROJECT" \
       --display-name="$display" --quiet
     return
   fi
-  if gcloud iam service-accounts describe "$email" --project="$PROJECT" \
-    --format="value(email)" --quiet >/dev/null 2>&1; then
+  local listed account found=0
+  listed="$(gcloud iam service-accounts list --project="$PROJECT" \
+    --filter="email=$email" --format="value(email)" --quiet)" ||
+    die "could not list service accounts in $PROJECT; refusing to decide whether $name exists"
+  while IFS= read -r account; do
+    [[ "$account" != "$email" ]] || found=1
+  done <<<"$listed"
+  if [[ "$found" -eq 1 ]]; then
     echo "service account exists: $name"
   else
     iam_cmd gcloud iam service-accounts create "$name" --project="$PROJECT" \
@@ -76,9 +94,48 @@ ensure_sa pmax-invoker "pMax pack Scheduler invoker"
 ensure_sa pmax-build "pMax pack dedicated build identity"
 ensure_sa pmax-looker "pMax pack Looker reader"
 
+# Read the project policy once and add a project binding only when an
+# unconditional one is absent. gcloud reads policy version 3, so conditional
+# bindings are visible and never count as the unconditional grant. A failed or
+# malformed read never counts as "present": every binding is then written.
+PROJECT_POLICY_JSON=""
+PROJECT_POLICY_READ=0
+if [[ "$PLAN" -eq 1 ]]; then
+  print_command gcloud projects get-iam-policy "$PROJECT" --format=json --quiet
+elif PROJECT_POLICY_JSON="$(gcloud projects get-iam-policy "$PROJECT" --format=json --quiet 2>/dev/null)"; then
+  PROJECT_POLICY_READ=1
+else
+  echo "project IAM policy read failed; every project binding is written"
+fi
+
+project_binding_present() {
+  [[ "$PROJECT_POLICY_READ" -eq 1 ]] || return 1
+  uv run python -c '
+import json, sys
+member, role = sys.argv[1:3]
+try:
+    policy = json.load(sys.stdin)
+    bindings = policy["bindings"]
+    if (not isinstance(bindings, list) or not isinstance(policy.get("etag"), str)
+            or not policy["etag"] or not isinstance(policy.get("auditConfigs", []), list)
+            or not all(isinstance(binding, dict) and isinstance(binding.get("members"), list)
+                       for binding in bindings)):
+        raise ValueError
+    present = any(binding.get("role") == role and not binding.get("condition")
+                  and member in binding["members"] for binding in bindings)
+except (ValueError, TypeError, AttributeError, KeyError):
+    sys.exit(2)
+sys.exit(0 if present else 1)
+' "$1" "$2" <<<"$PROJECT_POLICY_JSON"
+}
+
 bind_project() {
   local member="$1"
   local role="$2"
+  if [[ "$PLAN" -eq 0 ]] && project_binding_present "$member" "$role"; then
+    echo "project binding present, not written: $role"
+    return 0
+  fi
   iam_cmd gcloud projects add-iam-policy-binding "$PROJECT" \
     --member="$member" --role="$role" --condition=None --format=none --quiet
 }
@@ -105,18 +162,25 @@ done
 LOOKER_MEMBER="serviceAccount:$LOOKER_SA"
 bind_project "$LOOKER_MEMBER" roles/bigquery.jobUser
 bind_dataset "$DATASET_REPORTING" "$LOOKER_MEMBER" roles/bigquery.dataViewer
+# Read each list in a checked substitution; a failed read inside a process
+# substitution reached the loop as an empty list and skipped every grant.
+LOOKER_AGENT_MEMBERS="$(uv run python -c 'import json, sys; print("\n".join(json.loads(sys.argv[1])["agents"]))' "$LOOKER_CONFIG")" || \
+  die "could not read looker_service_agents from the validated config"
+LOOKER_EDITOR_MEMBERS="$(uv run python -c 'import json, sys; print("\n".join(json.loads(sys.argv[1])["editors"]))' "$LOOKER_CONFIG")" || \
+  die "could not read editors from the validated config"
 while IFS= read -r member; do
   [[ -n "$member" ]] || continue
   iam_cmd gcloud iam service-accounts add-iam-policy-binding "$LOOKER_SA" \
     --project="$PROJECT" --member="$member" \
     --role=roles/iam.serviceAccountTokenCreator --condition=None --format=none --quiet
-done < <(uv run python -c 'import json, sys; print("\n".join(json.loads(sys.argv[1])["agents"]))' "$LOOKER_CONFIG")
+done <<<"$LOOKER_AGENT_MEMBERS"
 while IFS= read -r member; do
   [[ -n "$member" ]] || continue
   iam_cmd gcloud iam service-accounts add-iam-policy-binding "$LOOKER_SA" \
     --project="$PROJECT" --member="$member" \
     --role=roles/iam.serviceAccountUser --condition=None --format=none --quiet
-done < <(uv run python -c 'import json, sys; print("\n".join(json.loads(sys.argv[1])["editors"]))' "$LOOKER_CONFIG")
+done <<<"$LOOKER_EDITOR_MEMBERS"
+unset LOOKER_AGENT_MEMBERS LOOKER_EDITOR_MEMBERS
 # Count existing conditional operator grants, including expired windows. The
 # operator removes obsolete conditions explicitly during hand-over/revocation.
 if [[ "$PLAN" -eq 1 ]]; then
@@ -156,7 +220,9 @@ iam_cmd gcloud iam service-accounts add-iam-policy-binding "$LOOKER_SA" \
   --format=none --quiet
 if [[ "$PLAN" -eq 0 ]]; then
   LOOKER_CONFIG_GENERATION="pending-phase-65-first-upload"
-  if [[ "$UPGRADE" -eq 1 ]]; then
+  # A first deploy resumed before phase 65 has proven the config object absent
+  # in phase 00, so it keeps the pending marker.
+  if [[ "$UPGRADE" -eq 1 && "${FIRST_DEPLOY_CONFIG_PENDING:-0}" -eq 0 ]]; then
     capture_readonly LOOKER_CONFIG_GENERATION gcloud storage objects describe "$CONFIG_URI" \
       --project="$PROJECT" --format="value(generation)" --quiet
     [[ -n "$LOOKER_CONFIG_GENERATION" ]] || die "config object generation is missing"
@@ -221,8 +287,8 @@ if [[ "$PLAN" -eq 1 ]]; then
     --title="Snapshot expiry" --description="Set expiry on BigQuery snapshots" \
     --permissions=bigquery.tables.deleteSnapshot --stage=GA --quiet
 else
-  if gcloud iam roles describe snapshotExpiry --project="$PROJECT" \
-    --format="value(name)" --quiet >/dev/null 2>&1; then
+  if resource_exists "custom role snapshotExpiry" gcloud iam roles describe snapshotExpiry \
+    --project="$PROJECT" --format="value(name)" --quiet; then
     iam_cmd gcloud iam roles update snapshotExpiry --project="$PROJECT" \
       --title="Snapshot expiry" --description="Set expiry on BigQuery snapshots" \
       --permissions=bigquery.tables.deleteSnapshot --stage=GA --quiet
@@ -237,7 +303,10 @@ bind_project "$BUILD_MEMBER" roles/artifactregistry.writer
 bind_project "$BUILD_MEMBER" roles/logging.logWriter
 
 # Data Access logs are policy state. Preserve all existing bindings and audit
-# configs, then add only the two required services and three log types.
+# configs, then add only the two required services and three log types. The
+# policy is read again here, after the binding calls above, so the etag sent
+# back is never stale; the write happens only when an audit setting is missing.
+# A failed or malformed read stops the phase.
 IAM_POLICY_UPDATED="PRIVATE_TEMP_POLICY"
 if [[ "$PLAN" -eq 1 ]]; then
   print_command gcloud projects get-iam-policy "$PROJECT" --format=json --quiet
@@ -249,8 +318,10 @@ else
   trap 'rm -rf "$IAM_TEMP"' EXIT
   IAM_POLICY="$IAM_TEMP/current.json"
   IAM_POLICY_UPDATED="$IAM_TEMP/updated.json"
-  gcloud projects get-iam-policy "$PROJECT" --format=json --quiet >"$IAM_POLICY"
-  uv run python - "$IAM_POLICY" "$IAM_POLICY_UPDATED" <<'PY'
+  # The subshell runs under "|| die", where set -e does not apply: every step
+  # carries its own exit so a failed read never reaches the write.
+  gcloud projects get-iam-policy "$PROJECT" --format=json --quiet >"$IAM_POLICY" || exit 1
+  AUDIT_CHANGE="$(uv run python - "$IAM_POLICY" "$IAM_POLICY_UPDATED" <<'PY'
 from __future__ import annotations
 
 import json
@@ -258,22 +329,67 @@ import sys
 from pathlib import Path
 
 source, destination = map(Path, sys.argv[1:])
-policy = json.loads(source.read_text(encoding="utf-8"))
+try:
+    policy = json.loads(source.read_text(encoding="utf-8"))
+except ValueError:
+    raise SystemExit("project IAM policy is malformed") from None
+# A policy written back must be the one just read: bindings present as a list
+# (a set-iam-policy without them would drop every grant), a non-empty etag for
+# the concurrency check, and list-shaped auditConfigs and members.
+if (not isinstance(policy, dict) or not isinstance(policy.get("bindings"), list)
+        or not isinstance(policy.get("etag"), str) or not policy["etag"]
+        or not isinstance(policy.get("auditConfigs", []), list)
+        or not all(isinstance(binding, dict) and isinstance(binding.get("members"), list)
+                   for binding in policy["bindings"])
+        or not all(isinstance(item, dict) and isinstance(item.get("service"), str)
+                   and isinstance(item.get("auditLogConfigs", []), list)
+                   for item in policy.get("auditConfigs", []))):
+    raise SystemExit("project IAM policy is malformed")
 by_service = {item["service"]: item for item in policy.get("auditConfigs", [])}
+changed = False
 for service in ("bigquery.googleapis.com", "secretmanager.googleapis.com"):
     config = by_service.setdefault(service, {"service": service, "auditLogConfigs": []})
     existing = {item["logType"] for item in config.get("auditLogConfigs", [])}
     for log_type in ("ADMIN_READ", "DATA_READ", "DATA_WRITE"):
         if log_type not in existing:
             config.setdefault("auditLogConfigs", []).append({"logType": log_type})
+            changed = True
 policy["auditConfigs"] = sorted(by_service.values(), key=lambda item: item["service"])
 destination.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
+print("changed" if changed else "unchanged")
 PY
-  iam_cmd gcloud projects set-iam-policy "$PROJECT" "$IAM_POLICY_UPDATED" --format=none --quiet
+)"
+  case "$AUDIT_CHANGE" in
+    changed)
+      iam_cmd gcloud projects set-iam-policy "$PROJECT" "$IAM_POLICY_UPDATED" --format=none --quiet ;;
+    unchanged) echo "audit logging already configured; project policy not written" ;;
+    *) exit 1 ;;
+  esac
   ) || die "audit logging policy update failed"
 fi
 
-SECRET_FILTER="protoPayload.methodName=\"google.cloud.secretmanager.v1.SecretManagerService.AccessSecretVersion\" AND NOT protoPayload.authenticationInfo.principalEmail=\"$RUNTIME_SA\" AND NOT protoPayload.authenticationInfo.principalEmail=\"$OPERATOR_IDENTITY\""
+# Scope the metric to the pack's own secret. Audit log entries
+# name the secret version by project NUMBER, so the anchored match uses the number
+# phase 00 resolved. Both parts are validated to characters that carry no meaning
+# inside a regular expression or a filter string, so nothing needs escaping. The
+# two principals go into quoted filter strings, so a quote, a backslash, whitespace
+# or a control character in either refuses. Bracket ranges are matched in the C
+# locale so no locale can widen them.
+c_locale_match() {
+  local LC_ALL=C
+  [[ "$1" =~ $2 ]]
+}
+c_locale_match "${PROJECT_NUMBER:-}" '^[0-9]+$' || \
+  die "phase 40 needs the numeric project id resolved by phase 00"
+c_locale_match "${SECRET_NAME:-}" '^[A-Za-z0-9_-]+$' || \
+  die "secret name must contain only letters, digits, hyphens and underscores"
+FILTER_SAFE_PRINCIPAL="^[^[:space:][:cntrl:]\"'\\\\]+\$"
+c_locale_match "${RUNTIME_SA:-}" "$FILTER_SAFE_PRINCIPAL" || \
+  die "runtime service account is empty or contains a quote, backslash, whitespace or control character"
+c_locale_match "${OPERATOR_PRINCIPAL:-}" "$FILTER_SAFE_PRINCIPAL" || \
+  die "operator member is empty or contains a quote, backslash, whitespace or control character"
+SECRET_VERSION_PATTERN="^projects/${PROJECT_NUMBER}/secrets/${SECRET_NAME}/versions/[^/]+\$"
+SECRET_FILTER="protoPayload.serviceName=\"secretmanager.googleapis.com\" AND protoPayload.methodName=\"google.cloud.secretmanager.v1.SecretManagerService.AccessSecretVersion\" AND protoPayload.resourceName=~\"$SECRET_VERSION_PATTERN\" AND NOT protoPayload.authenticationInfo.principalEmail=\"$RUNTIME_SA\" AND NOT protoPayload.authenticationInfo.principalEmail=\"$OPERATOR_PRINCIPAL\""
 if [[ "$PLAN" -eq 1 ]]; then
   print_command gcloud logging metrics describe pmax_unexpected_secret_access \
     --project="$PROJECT" --quiet
@@ -281,8 +397,9 @@ if [[ "$PLAN" -eq 1 ]]; then
     --project="$PROJECT" --description="Unexpected pMax secret access" \
     --log-filter="$SECRET_FILTER" --quiet
 else
-  if gcloud logging metrics describe pmax_unexpected_secret_access \
-    --project="$PROJECT" --format="value(name)" --quiet >/dev/null 2>&1; then
+  if resource_exists "log metric pmax_unexpected_secret_access" \
+    gcloud logging metrics describe pmax_unexpected_secret_access \
+    --project="$PROJECT" --format="value(name)" --quiet; then
     iam_cmd gcloud logging metrics update pmax_unexpected_secret_access \
       --project="$PROJECT" --description="Unexpected pMax secret access" \
       --log-filter="$SECRET_FILTER" --quiet
@@ -307,6 +424,25 @@ import sys
 from pathlib import Path
 
 destination, channel = sys.argv[1:]
+
+
+def condition(resource_type: str) -> dict:
+    return {
+        "displayName": f"Unexpected AccessSecretVersion ({resource_type})",
+        "conditionThreshold": {
+            "filter": (f'resource.type="{resource_type}" AND '
+                       'metric.type="logging.googleapis.com/user/pmax_unexpected_secret_access"'),
+            "comparison": "COMPARISON_GT",
+            "thresholdValue": 0,
+            "duration": "0s",
+            "aggregations": [{
+                "alignmentPeriod": "300s",
+                "perSeriesAligner": "ALIGN_DELTA",
+            }],
+        },
+    }
+
+
 policy = {
     "displayName": "pMax pack unexpected secret access",
     "documentation": {
@@ -316,31 +452,19 @@ policy = {
     "combiner": "OR",
     "enabled": True,
     "notificationChannels": [channel],
-    "conditions": [{
-        "displayName": "Unexpected AccessSecretVersion",
-        "conditionThreshold": {
-            "filter": 'resource.type="global" AND metric.type="logging.googleapis.com/user/pmax_unexpected_secret_access"',
-            "comparison": "COMPARISON_GT",
-            "thresholdValue": 0,
-            "duration": "0s",
-            "aggregations": [{
-                "alignmentPeriod": "300s",
-                "perSeriesAligner": "ALIGN_DELTA",
-            }],
-        },
-    }],
+    # Secret Manager access entries carry the Logging resource
+    # type audited_resource, which Monitoring also defines and which is not on
+    # Logging's list of types remapped to global, so the series should be written
+    # under audited_resource. Until the alert drill's test series shows which type
+    # carries the data, both conditions stay under OR so the alert cannot miss
+    # silently; the drill then names the one to keep and the other can go.
+    "conditions": [condition("audited_resource"), condition("global")],
+    # Close an open alert 30 minutes after data stops, so a later access opens a
+    # new alert and notifies again. The trigger is unchanged.
+    "alertStrategy": {"autoClose": "1800s"},
 }
 Path(destination).write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
 PY
-capture_cmd SECRET_ALERT_NAME gcloud alpha monitoring policies list \
-  --project="$PROJECT" --filter="displayName='pMax pack unexpected secret access'" \
-  --limit=1 --format="value(name)" --quiet
-if [[ "$PLAN" -eq 1 || -z "$SECRET_ALERT_NAME" ]]; then
-  iam_cmd gcloud alpha monitoring policies create --project="$PROJECT" \
-    --policy-from-file="$SECRET_ALERT" --quiet
-else
-  iam_cmd gcloud alpha monitoring policies update "$SECRET_ALERT_NAME" \
-    --project="$PROJECT" --policy-from-file="$SECRET_ALERT" --quiet
-fi
+upsert_alert_policy iam_cmd 'pMax pack unexpected secret access' "$SECRET_ALERT"
 
 export RUNTIME_SA INVOKER_SA BUILD_SA DEPLOYER_MEMBER OPERATOR_MEMBER

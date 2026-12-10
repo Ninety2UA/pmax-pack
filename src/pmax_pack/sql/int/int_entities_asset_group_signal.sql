@@ -1,14 +1,14 @@
--- Rebuild int_entities_asset_group_signal with one atomic table transaction.
-BEGIN TRANSACTION;
-DELETE FROM `{{ project }}.{{ marts_dataset }}.int_entities_asset_group_signal` WHERE snapshot_date = @as_of;
-
-INSERT INTO `{{ project }}.{{ marts_dataset }}.int_entities_asset_group_signal`
+-- One atomic statement replaces the run day's partition: MERGE with a
+-- constant false condition inserts every source row and deletes the
+-- target rows of @as_of, scanning only that partition.
+MERGE `{{ project }}.{{ marts_dataset }}.int_entities_asset_group_signal` AS T
+USING (
 WITH
 bounds AS (
   SELECT s.account_id, s.campaign_id, s.asset_group_id,
     s.signal_resource_name, MIN(s.snapshot_date) AS first_seen_date,
     MAX(s.snapshot_date) AS last_seen_date
-  FROM `{{ project }}.{{ marts_dataset }}.stg_entities_asset_group_signal` AS s
+  FROM {{ raw_latest('entities_asset_group_signal', 'history') }} AS s
   JOIN `{{ project }}.{{ marts_dataset }}.int_complete_snapshot_days` AS c
     USING (account_id, snapshot_date)
   WHERE s.snapshot_date <= @as_of
@@ -29,8 +29,8 @@ SELECT s.snapshot_date, s.account_id, s.campaign_id, s.asset_group_id,
   CAST(NULL AS DATE) AS first_seen_date,
   CAST(NULL AS DATE) AS last_seen_date, FALSE AS inferred_removed,
   'observed' AS attribute_provenance,
-  s.source_run_id, @run_id
-FROM `{{ project }}.{{ marts_dataset }}.stg_entities_asset_group_signal` AS s
+  s.source_run_id, @run_id AS built_by_run_id
+FROM {{ raw_latest('entities_asset_group_signal', 'as_of') }} AS s
 JOIN bounds AS b USING (account_id, campaign_id, asset_group_id, signal_resource_name)
 JOIN `{{ project }}.{{ marts_dataset }}.int_complete_snapshot_days` AS c
   USING (account_id, snapshot_date)
@@ -41,5 +41,8 @@ SELECT n.next_complete_date, n.account_id, n.campaign_id, n.asset_group_id,
   CAST(NULL AS DATE), CAST(NULL AS DATE), TRUE, 'inferred-removed',
   CAST(NULL AS STRING), @run_id
 FROM next_complete AS n
-WHERE n.next_complete_date = @as_of;
-COMMIT TRANSACTION;
+WHERE n.next_complete_date = @as_of
+) AS S
+ON FALSE
+WHEN NOT MATCHED THEN INSERT ROW
+WHEN NOT MATCHED BY SOURCE AND T.snapshot_date = @as_of THEN DELETE;

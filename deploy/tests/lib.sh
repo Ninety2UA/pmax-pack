@@ -2,6 +2,17 @@
 # PATH-shimmed contract tests for the deploy surface. No live cloud calls.
 set -euo pipefail
 
+# The harness never inherits the operator's ladder inputs or gcloud
+# properties; documented PMAX_* inputs set in a shell broke most cases. The
+# harness's own knobs are named PMAX_TEST_*.
+while IFS= read -r inherited_name; do
+  case "$inherited_name" in
+    PMAX_TEST_*) ;;
+    PMAX_*|CLOUDSDK_*) unset "$inherited_name" ;;
+  esac
+done < <(compgen -e)
+unset inherited_name
+
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DEPLOY="$ROOT/deploy/deploy.sh"
 PHASES="${PHASES:-$ROOT/deploy/phases}"
@@ -17,25 +28,6 @@ assert_contains() {
   local path="$1"
   local needle="$2"
   grep -Fq -- "$needle" "$path" || fail "$path missing: $needle"
-}
-
-# Private docs (RUNBOOK.md, STATUS.md, INDEX.md, plans/) are excluded from
-# the public export. deployments/ is also excluded and always present in the
-# private tree, so it discriminates the two: in the public export a missing
-# private doc is an expected SKIP; in the private tree it is a hard failure.
-private_tree() {
-  [[ -d "$ROOT/deployments" ]]
-}
-
-assert_private_doc() {
-  if [[ ! -f "$1" ]]; then
-    if private_tree; then
-      fail "$1 is missing from the private tree"
-    fi
-    echo "SKIP: $1 absent (private file not part of this export)"
-    return 0
-  fi
-  assert_contains "$@"
 }
 
 run_phase() {
@@ -85,6 +77,12 @@ run_phase() {
       none) ;;
       *) echo "unknown print_command stub mode: $print_command_mode" >&2; return 2 ;;
     esac
+    # The real idle assertion runs in the U11 and rehearsal harnesses. Here it
+    # records its call in the gcloud log, so a test can order it before an execute.
+    assert_ladder_idle() {
+      printf "assert_ladder_idle %s\n" "$1" >>"${FAKE_GCLOUD_LOG:-/dev/null}"
+      [[ "${FAKE_LADDER_BUSY:-0}" != 1 ]] || { echo "$1 refuses a running execution without a completion time" >&2; return 1; }
+    }
     source "$phase_path"
     case "$after_source_mode" in
       preserved)
@@ -109,6 +107,7 @@ cat >"$TMP/bin/gcloud" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$FAKE_GCLOUD_LOG"
+[[ -z "${FAKE_PROMPT_LOG:-}" ]] || printf '%s\n' "${CLOUDSDK_CORE_DISABLE_PROMPTS:-unset}" >>"$FAKE_PROMPT_LOG"
 case "$*" in
   "projects get-ancestors "*)
     printf 'project\nfolder\norganization\n'
@@ -149,19 +148,61 @@ case "$*" in
       fi
       cp "$FAKE_CONFIG" "$4"
     elif [[ "$4" == gs://* ]]; then
+      if [[ " $* " == *" --if-generation-match=0 "* && "${FAKE_CONFIG_OBJECT_EXISTS:-0}" == 1 ]]; then
+        printf 'ERROR: 412 At least one of the pre-conditions you specified did not hold.\n' >&2
+        exit 1
+      fi
       [[ -z "${FAKE_UPLOADED_CONFIG:-}" ]] || cp "$3" "$FAKE_UPLOADED_CONFIG"
     else
       printf 'unexpected storage cp direction: %s\n' "$*" >&2
       exit 96
     fi
     ;;
+  "storage buckets create "*|"storage buckets update "*)
+    exit 0
+    ;;
   "storage buckets describe "*)
+    # FAKE_MISSING_BUCKETS lists gs:// URIs that do not exist yet (first deploy).
+    for missing_bucket in ${FAKE_MISSING_BUCKETS:-}; do
+      [[ "$4" != "$missing_bucket" ]] || {
+        printf 'ERROR: (gcloud.storage.buckets.describe) NotFoundException: 404 bucket not found\n' >&2
+        exit 1
+      }
+    done
     printf '{"labels":{"app":"pmax","env":"%s","keep":"yes"}}\n' "${FAKE_LABEL_ENV:-prod}"
     ;;
   "storage objects describe "*)
     printf '{"name":"deployment.yaml","generation":"1"}\n'
     ;;
+  "services list "*)
+    # Phase 00 reads the enabled services before it lists jobs.
+    if [[ "${FAKE_SERVICES_LIST_FAIL:-0}" == 1 ]]; then
+      printf 'ERROR: (gcloud.services.list) PERMISSION_DENIED\n' >&2
+      exit 1
+    fi
+    [[ "${FAKE_RUN_API_DISABLED:-0}" == 1 ]] || printf 'run.googleapis.com\n'
+    ;;
+  "run jobs list "*)
+    # Phase 00 branch detection: an absent job lists nothing with exit 0;
+    # FAKE_JOB_LIST_FAIL models a read that fails on a live deployment.
+    if [[ "${FAKE_JOB_LIST_FAIL:-0}" == 1 ]]; then
+      printf 'ERROR: (gcloud.run.jobs.list) PERMISSION_DENIED: run.jobs.list\n' >&2
+      exit 1
+    fi
+    [[ "${FAKE_JOB_EXISTS:-0}" != 1 ]] || printf 'pmax-pack-daily\n'
+    ;;
   "run jobs describe "*)
+    # Phase 50's post-deploy read-back of the full job description.
+    if [[ " $* " == *" --format=json "* ]]; then
+      if [[ -n "${FAKE_JOB_JSON:-}" ]]; then
+        printf '%s\n' "$FAKE_JOB_JSON"
+      else
+        # The volume-source key is an argument so the scrub gate sees no key/value pair.
+        printf '{"spec":{"template":{"spec":{"template":{"spec":{"volumes":[{"name":"vol-1","%s":{"secretName":"%s","items":[{"key":"%s","path":"google-ads.yaml"}]}}],"containers":[{"volumeMounts":[{"name":"vol-1","mountPath":"/secrets"}]}]}}}}}}\n' \
+          "secret" "${SECRET_NAME:-pmax-google-ads}" "${SECRET_VERSION:-7}"
+      fi
+      exit 0
+    fi
     if [[ "$*" == *"metadata.labels"* ]]; then
       printf '{"metadata":{"labels":{"app":"pmax","env":"%s","keep":"yes"}}}\n' "${FAKE_LABEL_ENV:-prod}"
       exit 0
@@ -177,7 +218,14 @@ case "$*" in
     fi
     ;;
   "scheduler jobs describe "*)
+    [[ "${FAKE_SCHEDULER_MISSING:-0}" != 1 ]] || {
+      printf 'ERROR: (gcloud.scheduler.jobs.describe) NOT_FOUND: Job not found.\n' >&2
+      exit 1
+    }
     printf 'PAUSED\n'
+    ;;
+  "scheduler jobs create http "*|"scheduler jobs update http "*|"scheduler jobs pause "*)
+    exit 0
     ;;
   # "builds submit" is phase 50's default Cloud Build route; the digest comes
   # from the artifacts describe leaf below, as for a local build.
@@ -188,6 +236,14 @@ case "$*" in
     printf 'sha256:0123456789abcdef\n'
     ;;
   "run jobs deploy "*)
+    # gcloud 594 removes mounts, then volumes, then sets secrets; on a job that
+    # already mounts /secrets, clearing volumes without the mounts leaves an orphan
+    # mount and the new secret mount is refused.
+    if [[ "${FAKE_JOB_EXISTS:-0}" == 1 && " $* " == *" --clear-volumes "* && \
+          " $* " == *" --set-secrets="* && " $* " != *" --clear-volume-mounts "* ]]; then
+      printf 'ERROR: (gcloud.run.jobs.deploy) Cannot update mount [/secrets] because its mounted volume is of a different source type.\n' >&2
+      exit 1
+    fi
     exit 0
     ;;
   "run jobs execute "*)
@@ -228,8 +284,19 @@ case "$*" in
       printf '2026-08-20T08:04:00Z\t1\t0\n'
     fi
     ;;
+  "alpha services quota list "*)
+    # FAKE_QUOTA_LIST is the JSON list; FAKE_QUOTA_LIST_FAIL models a failed read.
+    [[ "${FAKE_QUOTA_LIST_FAIL:-0}" != 1 ]] || exit 1
+    printf '%s\n' "${FAKE_QUOTA_LIST:-[]}"
+    ;;
+  "alpha services quota update "*)
+    exit 0
+    ;;
   "secrets describe "*)
-    [[ "${FAKE_SECRET_EXISTS:-0}" == 1 ]]
+    [[ "${FAKE_SECRET_EXISTS:-0}" == 1 ]] || {
+      printf 'ERROR: (gcloud.secrets.describe) NOT_FOUND: Secret [pmax-google-ads] not found.\n' >&2
+      exit 1
+    }
     ;;
   "secrets create "*)
     printf 'created\n'
@@ -237,14 +304,26 @@ case "$*" in
   "secrets versions add "*)
     printf '7\n'
     ;;
+  "secrets versions list "*)
+    # FAKE_ENABLED_SECRET_VERSIONS lists the enabled version numbers.
+    [[ "${FAKE_SECRET_LIST_FAIL:-0}" != 1 ]] || exit 1
+    for version in ${FAKE_ENABLED_SECRET_VERSIONS:-}; do
+      printf 'projects/123456789012/secrets/pmax-google-ads/versions/%s\n' "$version"
+    done
+    ;;
   "secrets versions access "*)
     secret_source="${FAKE_ADDED_SECRET_FILE:-$FAKE_CONFIG}"
     if [[ "${4:-}" == 6 ]]; then
       secret_source="${FAKE_PINNED_SECRET_FILE:-$FAKE_CONFIG}"
+    elif [[ -n "${FAKE_LATEST_SECRET_VERSION:-}" && "${4:-}" == "$FAKE_LATEST_SECRET_VERSION" ]]; then
+      secret_source="${FAKE_LATEST_SECRET_FILE:?}"
     fi
     for arg in "$@"; do
       case "$arg" in
-        --out-file=*) cp "$secret_source" "${arg#--out-file=}" ;;
+        --out-file=*)
+          cp "$secret_source" "${arg#--out-file=}"
+          [[ -z "${FAKE_SECRET_COPIES_LOG:-}" ]] || printf '%s\n' "${arg#--out-file=}" >>"$FAKE_SECRET_COPIES_LOG"
+          ;;
       esac
     done
     ;;
@@ -357,4 +436,5 @@ export FAKE_UV_LOG="$TMP/uv.log"
 # Sourced-phase fixtures bypass phase 00, so provide its new exports explicitly.
 export DATASET_REPORTING=pmax_reporting DATASET_REPORTING_VERIFY=pmax_reporting_verify
 export PMAX_ENV=prod
-export DATASETS_CSV=pmax_raw,pmax_marts,pmax_ops,pmax_snapshots,pmax_parity_scratch,pmax_parity_scratch_bq,pmax_ci_scratch,pmax_ci_scratch_bq,pmax_marts_verify,pmax_reporting,pmax_reporting_verify
+export BIGQUERY_LOCATION=EU
+export DATASETS_CSV=pmax_raw,pmax_marts,pmax_ops,pmax_snapshots,pmax_parity_scratch,pmax_parity_scratch_bq,pmax_marts_verify,pmax_reporting,pmax_reporting_verify

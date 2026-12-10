@@ -47,18 +47,85 @@ text = text.replace("NOTIFICATION_CHANNEL_ID", channel)
 Path(destination).write_text(text, encoding="utf-8")
 PY
 
-capture_cmd ALERT_POLICY_NAME gcloud alpha monitoring policies list \
-  --project="$PROJECT" --filter="displayName='pMax pack failed job'" \
-  --limit=1 --format="value(name)" --quiet
-if [[ "$PLAN" -eq 1 || -z "$ALERT_POLICY_NAME" ]]; then
-  run_cmd gcloud alpha monitoring policies create \
-    --project="$PROJECT" --policy-from-file="$RENDERED_ALERT" --quiet
+upsert_alert_policy run_cmd 'pMax pack failed job' "$RENDERED_ALERT"
+
+# Missed night: after the linked successful exit of a daily
+# run on its default date the application writes one JSON stdout line,
+# {"event": "pmax_daily_run_success", "mode": "run", "as_of": ..., "run_id": ...}.
+# Cloud Run stores it as jsonPayload. A counter on that line and one PromQL
+# condition alert when no such line arrived for 25 hours: a failed, skipped,
+# paused or never-started run all look the same here. 25 hours is the documented
+# lookback limit for alerting on a user-defined log-based metric.
+SUCCESS_METRIC=pmax_daily_run_success
+SUCCESS_FILTER="resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"pmax-pack-daily\" AND resource.labels.location=\"$REGION\" AND jsonPayload.event=\"pmax_daily_run_success\" AND jsonPayload.mode=\"run\""
+if [[ "$PLAN" -eq 1 ]]; then
+  print_command gcloud logging metrics describe "$SUCCESS_METRIC" \
+    --project="$PROJECT" --quiet
+  print_command gcloud logging metrics create "$SUCCESS_METRIC" \
+    --project="$PROJECT" --description="Successful pMax daily run" \
+    --log-filter="$SUCCESS_FILTER" --quiet
+elif resource_exists "log metric $SUCCESS_METRIC" gcloud logging metrics describe \
+  "$SUCCESS_METRIC" --project="$PROJECT" --format="value(name)" --quiet; then
+  run_cmd gcloud logging metrics update "$SUCCESS_METRIC" \
+    --project="$PROJECT" --description="Successful pMax daily run" \
+    --log-filter="$SUCCESS_FILTER" --quiet
 else
-  run_cmd gcloud alpha monitoring policies update "$ALERT_POLICY_NAME" \
-    --project="$PROJECT" --policy-from-file="$RENDERED_ALERT" --quiet
+  run_cmd gcloud logging metrics create "$SUCCESS_METRIC" \
+    --project="$PROJECT" --description="Successful pMax daily run" \
+    --log-filter="$SUCCESS_FILTER" --quiet
 fi
+MISSED_RUN_ALERT="$WORK_DIR/missed-run-alert.json"
+uv run python - "$MISSED_RUN_ALERT" "$NOTIFICATION_CHANNEL" "$PROJECT" "$REGION" "$SUCCESS_METRIC" "$PLAN" <<'PY_MISSED_RUN'
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+destination, channel, project, region, metric, plan = sys.argv[1:]
+# UTF-8 PromQL form of logging.googleapis.com/user/<metric>; a log-based metric must
+# name its monitored resource, and the filter above emits cloud_run_job only.
+selector = ('{"__name__"="logging.googleapis.com/user/' + metric + '",'
+            '"monitored_resource"="cloud_run_job","job_name"="pmax-pack-daily",'
+            '"location"="' + region + '"}')
+policy = {
+    "displayName": "pMax pack missed daily run",
+    "documentation": {
+        "content": ("No successful daily run of pmax-pack-daily logged its pmax_daily_run_success "
+                    "line in the last 25 hours. A failed, skipped, paused or never-started run all "
+                    "look the same here. Check the Scheduler state, the latest executions and "
+                    "docs/operations.md before running anything by hand."),
+        "mimeType": "text/markdown",
+    },
+    "combiner": "OR",
+    "enabled": True,
+    "notificationChannels": [channel],
+    "conditions": [{
+        "displayName": "No pmax_daily_run_success line in 25 hours",
+        "conditionPrometheusQueryLanguage": {
+            "query": "absent_over_time(" + selector + "[25h])",
+            "duration": "0s",
+            "evaluationInterval": "300s",
+            # The metric has no series until the first success line after this
+            # deploy; creation must not wait for it.
+            "disableMetricValidation": True,
+        },
+    }],
+    # No alertStrategy.autoClose: Google documents that PromQL alerts ignore it and
+    # close the larger of 270 seconds and twice the evaluation interval (600 seconds
+    # here) after the condition was last met.
+    "userLabels": {"app": "pmax", "project": project},
+}
+Path(destination).write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
+if plan == "1":
+    query = policy["conditions"][0]["conditionPrometheusQueryLanguage"]["query"]
+    print("PLAN  missed-run policy condition: " + query)
+PY_MISSED_RUN
+upsert_alert_policy run_cmd 'pMax pack missed daily run' "$MISSED_RUN_ALERT"
 
 if [[ "$PLAN" -eq 1 ]]; then
+  # The plan shows the same idle check a fresh drill submission runs first.
+  assert_ladder_idle 90-alert
   print_command gcloud run jobs execute pmax-pack-daily --project="$PROJECT" \
     --region="$REGION" --args=probe --async --format="value(metadata.name)" --quiet
   print_command gcloud run jobs executions describe '<failed-execution>' --project="$PROJECT" \
@@ -75,6 +142,8 @@ capture_cmd SCHEDULER_STATE gcloud scheduler jobs describe pmax-pack-daily \
 ALERT_SUBMISSION_GENERATION="$(alert_record_generation "$ALERT_SUBMISSION_RECORD")" || die "cannot read alert submission record"
 ALERT_SUBMISSION_PREPARED=""
 if [[ "$ALERT_SUBMISSION_GENERATION" != "$LADDER_GENERATION" ]]; then
+  # A new drill execution starts only on an idle ladder.
+  assert_ladder_idle 90-alert
   ALERT_SUBMITTED_AT="$(uv run python -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).isoformat())')"
   capture_cmd ALERT_FAILURE_EXECUTION gcloud run jobs execute pmax-pack-daily --project="$PROJECT" \
     --region="$REGION" --args=probe --async --format="value(metadata.name)" --quiet

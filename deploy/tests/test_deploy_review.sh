@@ -92,6 +92,9 @@ JSON
   run_phase "$PHASES/85-review.sh" deploy none none none </dev/null
 }
 
+# This reads the harness's own case runner instead of running it: whether a
+# case inherits the terminal shows only when the harness is started from one,
+# and make and CI start it with stdin closed.
 # shellcheck disable=SC2016
 if ! sed -n '/^run_review_case() {/,/^test_bound_signed_review_gate() {/p' \
   "${BASH_SOURCE[0]}" | \
@@ -164,6 +167,26 @@ test_bound_signed_review_gate() {
   fi
   assert_contains "$TMP/review-stale-time.out" \
     "signed review reviewed_at predates recorded run start"
+
+  # A review signed after the check runs is refused; five minutes of clock
+  # drift are allowed. The times are taken from this machine's clock.
+  local ahead
+  for ahead in 6 4; do
+    write_review_file "$TMP/review-ahead-$ahead-source.yaml" run-1 \
+      "$current_image" "$current_parity" operator@example.test
+    sed "s/2026-08-27T10:05:00Z/$(uv run python -c 'import sys; from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(minutes=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$ahead")/" \
+      "$TMP/review-ahead-$ahead-source.yaml" >"$TMP/review-ahead-$ahead.yaml"
+  done
+  if run_review_case "$TMP/review-ahead-6.yaml" ahead-6 \
+    >"$TMP/review-ahead-6.out" 2>&1; then
+    fail "phase 85 accepted a reviewed_at six minutes in the future"
+  fi
+  assert_contains "$TMP/review-ahead-6.out" "signed review reviewed_at is in the future"
+  if ! run_review_case "$TMP/review-ahead-4.yaml" ahead-4 \
+    >"$TMP/review-ahead-4.out" 2>&1; then
+    sed -n '1,80p' "$TMP/review-ahead-4.out" >&2
+    fail "phase 85 refused a reviewed_at four minutes ahead, inside the clock allowance"
+  fi
 
   write_review_file "$TMP/review-no-source.yaml" run-1 \
     "$current_image" "$current_parity" operator@example.test
@@ -304,6 +327,21 @@ YAML
     "$current_image" "$current_parity" operator@example.test
   run_review_case "$TMP/review-matching.yaml" matching \
     >"$TMP/review-matching.out"
+
+  # The operator's copy of deploy/review-template.yaml, with each placeholder
+  # replaced, is a review phase 85 accepts.
+  sed -e 's|"<phase-70-run-id>"|"run-1"|' \
+    -e "s|\"<digest-pinned-image-reference>\"|\"$current_image\"|" \
+    -e 's|"gs://<report-bucket>/reports/<deployment>/<run-id>.md"|"gs://test-report-bucket/reports/test-pmax-project/run-1.md"|' \
+    -e "s|\"parity-<account>-<YYYY-MM-DD>\"|\"$current_parity\"|" \
+    -e 's|"<preflight-operator-identity>"|"operator@example.test"|' \
+    -e 's|"<YYYY-MM-DDTHH:MM:SSZ>"|"2026-08-27T10:05:00Z"|' \
+    "$ROOT/deploy/review-template.yaml" >"$TMP/review-template.yaml"
+  if grep -Fq '<' "$TMP/review-template.yaml"; then
+    fail "deploy/review-template.yaml carries a placeholder this case does not fill"
+  fi
+  run_review_case "$TMP/review-template.yaml" template >"$TMP/review-template.out" 2>&1 || \
+    fail "phase 85 refused the filled review template: $(tail -3 "$TMP/review-template.out")"
   local record_dir="$TMP/review-matching-root/deployments/test-pmax-project"
   cmp "$TMP/review-matching.yaml" "$record_dir/signed-review.yaml" || \
     fail "phase 85 did not preserve the validated YAML review"

@@ -22,6 +22,9 @@ EXECUTION_MAX_POLLS="${PMAX_EXECUTION_MAX_POLLS:-360}"
 [[ "$EXECUTION_MAX_POLLS" =~ ^[1-9][0-9]*$ ]] || \
   die "PMAX_EXECUTION_MAX_POLLS must be a positive integer"
 
+# Start the drill only on an idle ladder: Scheduler paused, no live lease,
+# every earlier execution complete.
+assert_ladder_idle 75-lease-drill
 capture_cmd OWNER_EXECUTION gcloud run jobs execute pmax-pack-daily \
   --project="$PROJECT" --region="$REGION" --args=run \
   --update-env-vars="PMAX_RUN_ID=$OWNER_RUN_ID" \
@@ -69,15 +72,15 @@ printf -v LEASE_SQL \
   "$PROJECT" "$DATASET_OPS" "$PROJECT" "$DATASET_OPS"
 
 if [[ "$PLAN" -eq 1 ]]; then
-  print_command bq query --project_id="$PROJECT" --location=EU \
-    --use_legacy_sql=false --format=json \
+  print_command bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
+    --use_legacy_sql=false \
     --parameter=phase_started_at:TIMESTAMP:"$LEASE_PHASE_STARTED_AT" \
     --parameter=owner_run_id::"$OWNER_RUN_ID" \
     --parameter=contender_run_id::"$CONTENDER_RUN_ID" \
     "$LEASE_SQL"
 else
-  LEASE_EVIDENCE="$(bq query --project_id="$PROJECT" --location=EU \
-    --use_legacy_sql=false --format=json \
+  LEASE_EVIDENCE="$(bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
+    --use_legacy_sql=false \
     --parameter=phase_started_at:TIMESTAMP:"$LEASE_PHASE_STARTED_AT" \
     --parameter=owner_run_id::"$OWNER_RUN_ID" \
     --parameter=contender_run_id::"$CONTENDER_RUN_ID" \

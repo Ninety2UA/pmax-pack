@@ -23,8 +23,8 @@ if [[ "$PLAN" -eq 1 ]]; then
     --project="$PROJECT" --location="$REGION" --repository-format=docker \
     --description="pMax Performance Pack images" --quiet
 else
-  if ! gcloud artifacts repositories describe "$AR_REPOSITORY" \
-    --project="$PROJECT" --location="$REGION" --format="value(name)" --quiet >/dev/null 2>&1; then
+  if ! resource_exists "repository $AR_REPOSITORY" gcloud artifacts repositories describe \
+    "$AR_REPOSITORY" --project="$PROJECT" --location="$REGION" --format="value(name)" --quiet; then
     gcloud artifacts repositories create "$AR_REPOSITORY" \
       --project="$PROJECT" --location="$REGION" --repository-format=docker \
       --description="pMax Performance Pack images" --quiet
@@ -108,12 +108,86 @@ fi
 
 bind_ladder_image "$IMAGE_REF"
 
+# A night takes about 4.5 minutes, so the job's own task timeout is 1h and
+# a hung scheduled run stops within the hour. Executions that pass their own
+# --task-timeout keep it: phase 70's first run and backfill (24h) and phase 88's
+# rebuilds (6h). Phase 75's drill runs and phase 90's probe use this 1h default.
+# Every --set-secrets deploy adds a newly named secret volume.
+# gcloud applies mount removal, then volume removal, then the secret, so
+# --clear-volume-mounts must accompany --clear-volumes: without it the old /secrets
+# mount survives its volume and the new secret mount is refused.
 run_cmd gcloud run jobs deploy pmax-pack-daily --project="$PROJECT" \
   --region="$REGION" --image="$IMAGE_REF" --service-account="$RUNTIME_SA" \
   --labels="app=pmax,env=$PMAX_ENV" \
-  --tasks=1 --max-retries=0 --task-timeout=6h --memory=2Gi \
+  --tasks=1 --max-retries=0 --task-timeout=1h --memory=2Gi \
   --set-env-vars="PMAX_CONFIG=$CONFIG_URI,PMAX_REPORT_BUCKET=$REPORT_BUCKET,PMAX_IMAGE_DIGEST=$IMAGE_REF,GOOGLE_ADS_CONFIGURATION_FILE_PATH=/secrets/google-ads.yaml,OTEL_SDK_DISABLED=true" \
+  --clear-volume-mounts --clear-volumes \
   --set-secrets="/secrets/google-ads.yaml=$SECRET_NAME:$SECRET_VERSION" \
   --args=run --quiet
+
+# Read the job back and refuse unless exactly one secret volume serves /secrets
+# from the pinned version of this project's pack secret.
+capture_cmd DEPLOYED_JOB_JSON gcloud run jobs describe pmax-pack-daily \
+  --project="$PROJECT" --region="$REGION" --format=json --quiet
+if [[ "$PLAN" -eq 0 ]]; then
+  uv run python - "$DEPLOYED_JOB_JSON" "$SECRET_NAME" "$SECRET_VERSION" \
+    "$PROJECT" "${PROJECT_NUMBER:-}" <<'PY_SECRET_VOLUME' || \
+    die "deployed job does not carry exactly one pinned secret volume at /secrets"
+from __future__ import annotations
+
+import json
+import sys
+
+job_text, secret_name, secret_version, project, project_number = sys.argv[1:]
+
+
+def refuse(reason: str) -> None:
+    raise SystemExit("job read-back: " + reason)
+
+
+def dicts(value: object, what: str) -> list[dict]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        refuse(what + " is not a list of objects")
+    return value
+
+
+try:
+    task = json.loads(job_text)["spec"]["template"]["spec"]["template"]["spec"]
+except (ValueError, KeyError, TypeError):
+    refuse("the description is not a Cloud Run job")
+if not isinstance(task, dict):
+    refuse("the description is not a Cloud Run job")
+if not secret_version.isdigit():
+    refuse("the secret version must be a pinned number")
+volumes = [item for item in dicts(task.get("volumes"), "volumes") if "secret" in item]
+if len(volumes) != 1:
+    refuse(f"expected exactly one secret volume, found {len(volumes)}")
+volume = volumes[0]
+volume_name = volume.get("name")
+if not isinstance(volume_name, str) or not volume_name:
+    refuse("the secret volume has no name")
+source = volume["secret"]
+if not isinstance(source, dict):
+    refuse("the secret volume has no source")
+# The short name, or this project's full resource name by id or number; never
+# another project's secret of the same name.
+accepted = {secret_name, f"projects/{project}/secrets/{secret_name}"}
+if project_number:
+    accepted.add(f"projects/{project_number}/secrets/{secret_name}")
+if source.get("secretName") not in accepted:
+    refuse("the secret volume does not serve the pack secret")
+items = dicts(source.get("items"), "secret items")
+if [(item.get("key"), item.get("path")) for item in items] != [(secret_version, "google-ads.yaml")]:
+    refuse("the secret volume is not the pinned version at google-ads.yaml")
+mounts = [mount for container in dicts(task.get("containers"), "containers")
+          for mount in dicts(container.get("volumeMounts"), "volume mounts")]
+if [mount.get("mountPath") for mount in mounts if mount.get("name") == volume_name] != ["/secrets"]:
+    refuse("the secret volume is not mounted once at /secrets")
+if [mount for mount in mounts if mount.get("mountPath") == "/secrets" and mount.get("name") != volume_name]:
+    refuse("another volume is mounted at /secrets")
+PY_SECRET_VOLUME
+fi
 
 export AR_REPOSITORY IMAGE_BASE IMAGE_TAG TAGGED_IMAGE IMAGE_INSPECTION IMAGE_DIGEST IMAGE_REF

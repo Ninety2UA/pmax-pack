@@ -268,7 +268,9 @@ def test_production_retry_policy_accumulates_two_minute_window():
         ads_client.RETRY_WAIT(SimpleNamespace(attempt_number=attempt))
         for attempt in range(1, ads_client.RETRY_ATTEMPTS)
     ]
-    assert waits == [10, 20, 40, 60]
+    # Each wait is the exponential step plus up to five seconds of jitter.
+    for wait, base in zip(waits, [10, 20, 40, 60], strict=True):
+        assert base <= wait <= base + 5
     assert sum(waits) >= 120
 
 
@@ -398,3 +400,160 @@ def test_probe_returns_customer_row(monkeypatch):
     assert got["currency_code"] == "EUR"
     assert got["time_zone"] == "Europe/Zagreb"
     assert got["descriptive_name"] == "Example"
+
+
+def _google_ads_exception(status_name: str):
+    """A real GoogleAdsException carrying a gRPC status, as the client raises it."""
+    import grpc
+    from google.ads.googleads.errors import GoogleAdsException
+
+    status = getattr(grpc.StatusCode, status_name)
+
+    class _RpcError(grpc.RpcError):
+        def code(self):
+            return status
+
+    error = _RpcError()
+    return GoogleAdsException(error, error, None, "request-fixture")
+
+
+@pytest.mark.parametrize("status_name", ["INTERNAL", "UNKNOWN", "ABORTED"])
+def test_fetch_retries_transient_google_ads_server_errors(status_name):
+    """One transient server error no longer fails the account."""
+    fetcher = FakeFetcher(
+        rows=[{"account_id": int(ACCOUNT)}],
+        fail_times=1,
+        fail_exc=_google_ads_exception(status_name),
+    )
+    report = fetch_family(
+        fetcher, "SELECT customer.id FROM customer", ACCOUNT, {},
+        retry_wait=tenacity.wait_none(),
+    )
+    assert len(report.to_list(row_type="dict")) == 1
+    assert sum(1 for c in fetcher.calls if c[0] == "fetch") == 2
+
+
+def test_fetch_retries_api_core_transient_server_errors():
+    from google.api_core.exceptions import Aborted, InternalServerError, Unknown
+
+    for exc in (InternalServerError("INTERNAL"), Unknown("UNKNOWN"), Aborted("ABORTED")):
+        fetcher = FakeFetcher(rows=[{"account_id": 1}], fail_times=1, fail_exc=exc)
+        fetch_family(
+            fetcher, "SELECT customer.id FROM customer", ACCOUNT, {},
+            retry_wait=tenacity.wait_none(),
+        )
+        assert sum(1 for c in fetcher.calls if c[0] == "fetch") == 2
+
+
+def test_fetch_does_not_retry_a_google_ads_request_error():
+    fetcher = FakeFetcher(error=_google_ads_exception("INVALID_ARGUMENT"))
+    with pytest.raises(AccountExtractionError):
+        fetch_family(
+            fetcher, "SELECT customer.id FROM customer", ACCOUNT, {},
+            retry_wait=tenacity.wait_none(),
+        )
+    assert sum(1 for c in fetcher.calls if c[0] == "fetch") == 1
+
+
+def test_error_in_the_middle_of_a_stream_refetches_the_whole_report():
+    """A stream that fails after some rows is fetched again from the start;
+    the partial rows of the failed attempt never reach the caller."""
+    attempts: list[int] = []
+
+    class StreamFetcher:
+        def fetch(self, query_specification, customer_ids=None, args=None, **kwargs):
+            attempts.append(1)
+
+            def stream():
+                yield {"account_id": 1, "row": 1}
+                if len(attempts) == 1:
+                    raise _google_ads_exception("INTERNAL")
+                yield {"account_id": 1, "row": 2}
+
+            return [dict(row) for row in stream()]
+
+    report = fetch_family(
+        StreamFetcher(), "SELECT customer.id FROM customer", ACCOUNT, {},
+        retry_wait=tenacity.wait_none(),
+    )
+    assert report == [{"account_id": 1, "row": 1}, {"account_id": 1, "row": 2}]
+    assert len(attempts) == 2
+
+
+def test_build_client_gives_every_stream_a_deadline(monkeypatch):
+    """gaarf calls search_stream with no timeout; the client adds one."""
+    import pmax_pack.ads_client as ads_client
+
+    calls = []
+
+    class Service:
+        def search_stream(self, **kwargs):
+            calls.append(kwargs)
+            return iter(())
+
+        def other(self):
+            return "delegated"
+
+    class FakeApiClient:
+        def __init__(self, path_to_config, version):
+            self.ads_service = Service()
+
+    monkeypatch.setattr("gaarf.api_clients.GoogleAdsApiClient", FakeApiClient)
+    client = ads_client.build_client("unused.yaml", "v25")
+    client.ads_service.search_stream(customer_id="1", query="SELECT customer.id FROM customer")
+    client.ads_service.search_stream(customer_id="1", query="q", timeout=5)
+    assert calls[0]["timeout"] == ads_client.STREAM_DEADLINE_SECONDS
+    assert calls[1]["timeout"] == 5
+    assert client.ads_service.other() == "delegated"
+
+
+def test_batch_parser_is_patched_only_for_queries_with_composite_fields():
+    """The overlay patch goes on only when the query selects one of the
+    composite fields; the fetcher's own parser is back afterwards."""
+    from pmax_pack import ads_client
+
+    def own_parser(parser, batch):
+        yield from ()
+
+    class Fetcher:
+        _parse_batch = staticmethod(own_parser)
+
+        def __init__(self):
+            self.patched = []
+
+        def fetch(self, query, **kwargs):
+            self.patched.append(self._parse_batch is not own_parser)
+            return []
+
+    fetcher = Fetcher()
+    ads_client.fetch_family(fetcher, "SELECT campaign.id FROM campaign", "1", {})
+    ads_client.fetch_family(
+        fetcher,
+        "SELECT campaign.id, campaign.asset_automation_settings FROM campaign",
+        "1", {},
+    )
+    assert fetcher.patched == [False, True]
+    assert fetcher._parse_batch is own_parser
+
+
+def test_paths_without_google_ads_do_not_import_gaarf():
+    """Rebuild, retention and report import extract (and so this module)
+    but never call Google Ads; gaarf and google.ads cost about a second of a
+    cold start, so they load only where a fetch happens."""
+    import subprocess
+    import sys
+
+    product = Path(__file__).resolve().parents[2]
+    probe_code = (
+        "import sys; sys.path.insert(0, 'src'); "
+        "import pmax_pack.cli, pmax_pack.extract, pmax_pack.pipeline, "
+        "pmax_pack.ledger, pmax_pack.loader, pmax_pack.observe, "
+        "pmax_pack.report, pmax_pack.retention, pmax_pack.ads_client; "
+        "print(sorted(m for m in sys.modules "
+        "if m.split('.')[0] == 'gaarf' or m.startswith('google.ads')))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(product), capture_output=True, text=True, check=True,
+    )
+    assert result.stdout.strip() == "[]"

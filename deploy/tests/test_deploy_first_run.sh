@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 source_root, phases, deploy = map(Path, sys.argv[1:])
 source = deploy.read_text()
-helper_names = ("die", "print_command", "run_cmd", "capture_cmd", "_ladder_continuation",
+helper_names = ("die", "print_command", "run_cmd", "capture_cmd", "resource_exists", "_ladder_continuation",
                 "image_record_key", "ladder_image_ref",
                 "prepare_ladder_continuation", "resolve_ladder_image", "record_observation_baseline",
                 "bind_ladder_image", "load_ladder_observation_state", "detect_first_deploy_continuation",
@@ -57,7 +57,7 @@ class BaselineDigestContracts(unittest.TestCase):
                     "RUNTIME_SA": "runtime@example.test", "BUILD_SA": "build@example.test",
                     "SECRET_NAME": "test-secret", "SECRET_VERSION": "1",
                     "FAKE_CALL_LOG": str(self.log), "FAKE_ROWS": "10", "FAKE_BUILD_DIGEST": "built",
-                    "FAKE_SOURCE_COMMIT": "a" * 40,
+                    "FAKE_SOURCE_COMMIT": "a" * 40, "FAKE_PRODUCT_TREE": "d" * 40,
                     "CONFIG_LOCAL": str(self.config), "WORK_DIR": str(self.root),
                     "OAUTH_STATUS": "production", "OPERATOR_IDENTITY": "operator@example.test",
                     "DATASET_OPS": "pmax_ops", "DATASET_REPORTING": "pmax_reporting",
@@ -67,16 +67,31 @@ class BaselineDigestContracts(unittest.TestCase):
                     "PMAX_ALERT_CONFIRMED": "1", "PMAX_SKIPPED_ALERT_SILENT": "1",
                     "REVIEW_RECORDED": "1", "ALERT_PROVEN": "1",
                     "PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}
-        self.shim("git", '''[[ "$1" == -C && "$3 $4" == "rev-parse HEAD" ]] || exit 97
-printf '%s\\n' "$FAKE_SOURCE_COMMIT"''')
+        self.shim("git", '''[[ "$1" == -C && "$3" == rev-parse && "$#" == 4 ]] || exit 97
+case "$4" in
+  HEAD) printf '%s\\n' "$FAKE_SOURCE_COMMIT" ;;
+  HEAD:./) printf '%s\\n' "$FAKE_PRODUCT_TREE" ;;
+  *) exit 97 ;;
+esac''')
         self.shim("gcloud", '''printf 'gcloud %s\\n' "$*" >>"$FAKE_CALL_LOG"
 case "$*" in
+  "run jobs deploy "*" --clear-volumes "*)
+    # The fixture job already mounts /secrets: clearing volumes needs the mounts cleared too.
+    [[ " $* " == *" --clear-volume-mounts "* ]] || {
+      echo "Cannot update mount [/secrets] because its mounted volume is of a different source type" >&2; exit 1; } ;;
   "scheduler jobs pause "*|"scheduler jobs resume "*|"artifacts repositories describe "*|"run jobs deploy "*|"storage cp "*) ;;
   "storage objects describe "*) printf '%s\\n' '{"generation":"1"}' ;;
   "storage cat "*) cat "$CONFIG_LOCAL" ;;
   "scheduler jobs describe "*) printf '%s\\n' PAUSED ;;
+  "scheduler jobs update http "*) ;;
+  # value(name,enabled) answers as gcloud prints it: the name, a tab, True.
+  "monitoring policies list "*"value(name,enabled)"*) printf 'projects/test-pmax-project/alertPolicies/1\\tTrue\\n' ;;
+  "monitoring policies list "*) printf '%s\\n' projects/test-pmax-project/alertPolicies/1 ;;
   "run jobs execute "*) printf '%s\\n' first-execution ;;
   "run jobs executions describe "*) printf '2026-08-20T08:04:00Z\\t1\\t0\\n' ;;
+  "run jobs describe "*" --format=json "*)
+    printf '{"spec":{"template":{"spec":{"template":{"spec":{"volumes":[{"name":"vol-1","%s":{"secretName":"%s","items":[{"key":"%s","path":"google-ads.yaml"}]}}],"containers":[{"volumeMounts":[{"name":"vol-1","mountPath":"/secrets"}]}]}}}}}}\\n' \\
+      "secret" "$SECRET_NAME" "$SECRET_VERSION" ;;
   "run jobs describe "*) printf '%s\\n' "europe-west1-docker.pkg.dev/test-pmax-project/pmax-pack/pmax-pack@sha256:previous" ;;
   "artifacts docker images describe "*)
     case "$5" in *@sha256:*) printf '%s\\n' "${5##*@}" ;; *) printf 'sha256:%s\\n' "$FAKE_BUILD_DIGEST" ;; esac ;;
@@ -84,7 +99,8 @@ case "$*" in
   *) echo "unknown gcloud leaf: $*" >&2; exit 97 ;;
 esac''')
         self.shim("bq", '''printf 'bq %s\\n' "$*" >>"$FAKE_CALL_LOG"
-[[ "$1" == query ]] || exit 97
+# Global flags first, then the subcommand.
+[[ "$1" == --headless=true && "$2" == --project_id=* && "$3" == --location=* && "$4" == --format=json && "$5" == query ]] || exit 97
 if [[ "$*" == *"WITH latest AS"* ]]; then
   [[ "${FAKE_EVIDENCE_FAILURE:-0}" != 1 ]] || { echo "temporary evidence read failure" >&2; exit 65; }
   if [[ -n "${FAKE_RUN_SEQUENCE:-}" ]]; then
@@ -158,7 +174,11 @@ esac''')
         self.assertEqual(gate["after"]["row_count"], "22")
         self.assertEqual(current.read_bytes(), current_bytes)
         self.assertEqual(original.read_bytes(), original_bytes)
-        self.assertIn("scheduler jobs resume ", self.log.read_text())
+        log = self.log.read_text()
+        self.assertIn("scheduler jobs resume ", log)
+        # The retries are set right before the resume, never by phase 60.
+        self.assertLess(log.index("gcloud scheduler jobs update http pmax-pack-daily "),
+                        log.index("gcloud scheduler jobs resume "))
 
     def test_first_deploy_interrupted_after_config_resumes_initial_run_and_keeps_evidence(self):
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", "65-config.sh", UPGRADE="0"))
@@ -271,7 +291,7 @@ esac''')
         self.successful(result)
         self.assertNotIn("\ndocker ", "\n" + self.log.read_text())
         self.assertIn("reusing partial-pass image", result.stdout)
-        self.assertEqual(self.log.read_text().count("bq query "), 1)
+        self.assertEqual(self.log.read_text().count(" query --use_legacy_sql"), 1)
         self.assertEqual(json.loads(pointer.read_text())[0]["row_count"], "12")
         self.assertEqual(first.read_bytes(), original)
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh",
@@ -287,19 +307,76 @@ esac''')
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh",
                                        PMAX_IMAGE_REF=image_base + "@sha256:built", PMAX_SIGNED_REVIEW="signed", FAKE_ROWS="2"))
         self.assertEqual(json.loads(second.read_text())[0]["row_count"], "14")
-        self.assertEqual(self.log.read_text().count("bq query "), 1)
+        self.assertEqual(self.log.read_text().count(" query --use_legacy_sql"), 1)
         self.assertEqual(json.loads(pointer.read_text())[0]["row_count"], "2")
         self.assertEqual(first.read_bytes(), original)
 
-    def test_existing_untracked_baseline_refuses_overwrite(self):
+    def test_malformed_untracked_baseline_refuses_and_stays(self):
         self.successful(self.run_phases(extra="prepare_ladder_continuation", PMAX_IMAGE_REF=image_base + "@sha256:built"))
         first = self.baseline()
-        first.write_text('[{"row_count":"99","observed_days":"2","latest_observed_day":"2026-08-20"}]\n')
+        first.write_text('[{"row_count":"99"')
         original = first.read_bytes()
         result = self.run_phases("25-dry-run.sh", PMAX_IMAGE_REF=image_base + "@sha256:built")
-        self.assertNotEqual(result.returncode, 0, "phase25 accepted an existing baseline overwrite")
-        self.assertIn("refusing to overwrite observation baseline", result.stdout + result.stderr)
+        self.assertNotEqual(result.returncode, 0, "phase25 took a malformed baseline")
+        self.assertIn("unrecorded observation baseline is malformed", result.stdout + result.stderr)
         self.assertEqual(first.read_bytes(), original)
+
+    def stop_after_capture_write(self, **env):
+        """Phase 25 as it stands after a stop between the baseline write and the state save."""
+        state_path = self.records / "ladder-continuation.json"
+        self.successful(self.run_phases(extra="prepare_ladder_continuation", **env))
+        prepared = state_path.read_bytes()
+        self.successful(self.run_phases("25-dry-run.sh", FAKE_ROWS="10", **env))
+        state_path.write_bytes(prepared)
+        (self.records / "observation-before.json").unlink()
+
+    def test_retry_after_stop_between_baseline_write_and_state_save(self):
+        self.stop_after_capture_write()
+        pending = list(self.records.glob("observation-before-pending-*-pass1.json"))
+        self.assertEqual(len(pending), 1)
+        original = pending[0].read_bytes()
+        self.log.write_text("")
+        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", FAKE_ROWS="2"))
+        # The pass keeps the first reading as its baseline, as it would without the stop.
+        first = self.baseline()
+        self.assertEqual(first.read_bytes(), original)
+        self.assertEqual(json.loads(first.read_text())[0]["row_count"], "10")
+        state = json.loads((self.records / "ladder-continuation.json").read_text())
+        self.assertEqual(state["baselines"], {"1": first.name})
+        self.assertEqual(json.loads((self.records / "observation-before.json").read_text())[0]["row_count"], "2")
+        self.assertIn("--image=" + image_base + "@sha256:built", self.log.read_text())
+
+    def test_retry_after_stop_between_state_save_and_active_write(self):
+        self.successful(self.run_phases("25-dry-run.sh", FAKE_ROWS="10"))
+        pending = list(self.records.glob("observation-before-pending-*-pass1.json"))
+        original = pending[0].read_bytes()
+        (self.records / "observation-before.json").unlink()
+        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", FAKE_ROWS="2"))
+        self.assertEqual(self.baseline().read_bytes(), original)
+
+    def test_signed_pass_takes_a_pass1_baseline_left_by_a_stop(self):
+        self.stop_after_capture_write(PMAX_IMAGE_REF=image_base + "@sha256:built")
+        first = self.baseline()
+        original = first.read_bytes()
+        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh",
+                                       PMAX_IMAGE_REF=image_base + "@sha256:built", PMAX_SIGNED_REVIEW="signed",
+                                       FAKE_ROWS="2"))
+        state = json.loads((self.records / "ladder-continuation.json").read_text())
+        self.assertEqual(state["pass_number"], 2)
+        self.assertEqual(state["baselines"]["1"], first.name)
+        self.assertEqual(first.read_bytes(), original)
+
+    def test_retry_after_stop_between_bind_link_and_state_save(self):
+        self.successful(self.run_phases("25-dry-run.sh", FAKE_ROWS="10"))
+        pending = list(self.records.glob("observation-before-pending-*-pass1.json"))
+        original = pending[0].read_bytes()
+        # The bind's first step, linking the pending baseline under the digest name, done; its save not.
+        os.link(pending[0], self.baseline())
+        self.successful(self.run_phases("50-build-deploy.sh"))
+        state = json.loads((self.records / "ladder-continuation.json").read_text())
+        self.assertEqual(state["baselines"], {"1": self.baseline().name})
+        self.assertEqual(self.baseline().read_bytes(), original)
+        self.assertFalse(pending[0].exists())
 
     def test_partial_phase50_record_reused_without_build(self):
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh"))
@@ -337,7 +414,7 @@ esac''')
         first = self.baseline()
         self.assertEqual(first.read_bytes(), original)
         self.assertFalse(pending[0].exists())
-        self.assertEqual(self.log.read_text().count("bq query "), 1)
+        self.assertEqual(self.log.read_text().count(" query --use_legacy_sql"), 1)
         self.assertEqual(json.loads((self.records / "observation-before.json").read_text())[0]["row_count"], "2")
 
     def test_binding_pending_baseline_refuses_existing_digest_baseline(self):
@@ -466,21 +543,45 @@ esac''')
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh"))
         state = json.loads((self.records / "ladder-continuation.json").read_text())
         self.assertEqual(state.get("repository_head_commit"), "a" * 40)
+        self.assertEqual(state.get("product_tree"), "d" * 40)
         self.log.write_text("")
         self.successful(self.run_phases("50-build-deploy.sh"))
         self.assertNotIn("\ndocker ", "\n" + self.log.read_text())
 
-    def test_changed_checkout_refuses_reuse_and_force_starts_fresh(self):
+    def test_commit_outside_the_product_folder_keeps_the_unfinished_image(self):
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh"))
         self.log.write_text("")
+        # HEAD moved, the product folder's tree did not.
         result = self.run_phases("50-build-deploy.sh", FAKE_SOURCE_COMMIT="b" * 40)
-        self.assertNotEqual(result.returncode, 0, "different source checkout reused an unfinished image")
+        self.successful(result)
+        self.assertIn("reusing partial-pass image", result.stdout)
+        self.assertNotIn("builds submit", self.log.read_text())
+        self.assertIn("--image=" + image_base + "@sha256:built", self.log.read_text())
+
+    def test_changed_product_tree_refuses_reuse_and_force_starts_fresh(self):
+        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh"))
+        self.log.write_text("")
+        result = self.run_phases("50-build-deploy.sh", FAKE_SOURCE_COMMIT="b" * 40, FAKE_PRODUCT_TREE="e" * 40)
+        self.assertNotEqual(result.returncode, 0, "a changed product tree reused an unfinished image")
+        self.assertIn("different product tree", result.stdout + result.stderr)
         self.assertIn("PMAX_FORCE_BUILD=1", result.stdout + result.stderr)
         self.assertNotIn("run jobs deploy", self.log.read_text())
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", FAKE_SOURCE_COMMIT="b" * 40,
-                                       PMAX_FORCE_BUILD="1", FAKE_BUILD_DIGEST="forced"))
+                                       FAKE_PRODUCT_TREE="e" * 40, PMAX_FORCE_BUILD="1",
+                                       FAKE_BUILD_DIGEST="forced"))
         state = json.loads((self.records / "ladder-continuation.json").read_text())
         self.assertEqual(state["repository_head_commit"], "b" * 40)
+        self.assertEqual(state["product_tree"], "e" * 40)
+
+    def test_generation_without_a_product_tree_refuses_reuse(self):
+        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh"))
+        state_path = self.records / "ladder-continuation.json"
+        state = json.loads(state_path.read_text())
+        state.pop("product_tree", None)
+        state_path.write_text(json.dumps(state))
+        result = self.run_phases("50-build-deploy.sh")
+        self.assertNotEqual(result.returncode, 0, "a generation without a product tree reused its image")
+        self.assertIn("PMAX_FORCE_BUILD=1", result.stdout + result.stderr)
 
     def test_older_than_seven_days_refuses_reuse_and_force_starts_fresh(self):
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh"))
@@ -569,7 +670,7 @@ esac''')
         self.assertEqual(self.log.read_text(), "")
 
 
-unittest.main(argv=[sys.argv[0]], verbosity=2)
+unittest.main(argv=[sys.argv[0], *os.environ.get("PMAX_TEST_BASELINE_CASES", "").split()], verbosity=2)
 PYBASELINE
 [[ "${PMAX_TEST_BASELINE_DIGEST_ONLY:-0}" != 1 ]] || exit 0
 
@@ -583,6 +684,8 @@ import shlex
 import sys
 
 root = Path(sys.argv[1])
+# This reads the two build files instead of running the upload: only `gcloud
+# builds submit` applies .gcloudignore, and the harness never calls the cloud.
 patterns = [line.strip() for line in (root / ".gcloudignore").read_text().splitlines()
             if line.strip() and not line.strip().startswith("#")]
 if not patterns or patterns[0] != "/*":
@@ -607,16 +710,6 @@ if missing:
     sys.exit("FAIL: .gcloudignore allowlist must re-include every build input: " + ", ".join(missing))
 print("PASS: .gcloudignore allowlist re-includes every Dockerfile build input")
 PYUPLOAD
-
-poll_helper="$PHASES/execution-poll.sh"
-[[ -f "$poll_helper" ]] || fail "shared execution poll helper is missing"
-assert_contains "$PHASES/70-first-run.sh" "execution-poll.sh"
-assert_contains "$PHASES/75-lease-drill.sh" "execution-poll.sh"
-assert_contains "$poll_helper" \
-  'for ((poll = 1; poll <= max_polls; poll++))'
-if grep -Fq 'while true' "$poll_helper"; then
-  fail "execution poll helper lost its bounded-loop fence"
-fi
 
 run_first_run_case() {
   local upgrade="$1"
@@ -702,7 +795,7 @@ from pathlib import Path
 source = Path(sys.argv[1]).read_text()
 Path(sys.argv[2]).write_text("\n".join(
     re.search(r"^" + name + r"\(\) \{\n.*?^\}", source, re.M | re.S)[0]
-    for name in ("die", "print_command", "run_cmd", "capture_cmd")))
+    for name in ("die", "print_command", "run_cmd", "capture_cmd", "assert_ladder_idle")))
 PYHELPERS
   mkdir -p "$TMP/plan-bin"
   for leaf in gcloud bq; do
@@ -730,9 +823,12 @@ SHUV
   CONFIG_LOCAL="$TMP/config.yaml" STORAGE=incremental START_DATE=2020-01-01 \
   RUN_DAY=2026-08-20 UPGRADE="$upgrade" PMAX_FIRST_RUN_MAX_EXECUTIONS=2 \
   IMAGE_REF=europe-west1-docker.pkg.dev/test/repo/image@sha256:current \
+  REPORT_BUCKET=test-report-bucket WORK_DIR="$TMP" \
   bash -c 'set -euo pipefail; source "$1"; source "$2"' bash \
     "$phase70_helpers" "$PHASES/70-first-run.sh" >"$TMP/$label.out" 2>&1
   assert_contains "$TMP/$label.out" "--args=run"
+  # Every planned execution is preceded by the idle assertion's leaves.
+  assert_contains "$TMP/$label.out" "70-first-run refuses unless PAUSED, no live lease, and every execution has a completion time"
   assert_contains "$TMP/$label.out" "--update-env-vars=PMAX_LEASE_MODE=first_run"
   assert_contains "$TMP/$label.out" "repeat supervised run while backfill pending_after > 0, at most 2 executions"
   uv run python - "$TMP/$label.out" "$upgrade" <<'PYORDER'
@@ -748,7 +844,7 @@ assert arguments[-2] == "--args=run", arguments
 assert len(arguments) == (3 if sys.argv[2] == "1" else 2), arguments
 queries = [shlex.split(line.removeprefix("PLAN  "))
            for line in Path(sys.argv[1]).read_text().splitlines()
-           if line.startswith("PLAN  bq query ")]
+           if line.startswith("PLAN  bq --headless=true ") and " query " in line]
 assert len(queries) == len(commands), queries
 for query in queries:
     for flag in ("--label=app:pmax", "--label=env:prod", "--label=stage:ladder-70",
@@ -854,7 +950,8 @@ from pmax_pack.parity import PARITY_API_VERSION, REFERENCE_COMMIT, reference_que
 row = {"run_id": f"parity-1234567890-{sys.argv[2]}", "status": "SUCCESS",
        "detail": json.dumps({"image_digest": "europe-west1-docker.pkg.dev/test/repo/image@sha256:current",
                              "query_hash": reference_query_hash(),
-                             "reference_commit": REFERENCE_COMMIT, "api_version": PARITY_API_VERSION})}
+                             "reference_commit": REFERENCE_COMMIT, "api_version": PARITY_API_VERSION,
+                             "result": {"matched_metrics": 3}})}
 Path(sys.argv[1]).write_text(json.dumps([row]) + "\n")
 PYPARITY
   : >"$TMP/$label-parity-count"
@@ -1203,6 +1300,27 @@ if grep -Fq 'run jobs execute pmax-pack-daily' "$TMP/adopt-gcloud.log"; then
 fi
 assert_contains "$TMP/adopt-gcloud.log" \
   "run jobs executions describe pmax-pack-daily-existing"
+# An adopted in-flight execution is this phase's own; no idle check runs.
+if grep -Fq 'assert_ladder_idle' "$TMP/adopt-gcloud.log"; then
+  fail "phase 70 ran the idle assertion against its own adopted execution"
+fi
+# A fresh execution starts only after the idle assertion, and a busy
+# ladder stops phase 70 before any execution starts.
+first_idle="$(grep -n '^assert_ladder_idle 70-first-run$' "$TMP/initial-gcloud.log" | head -1 | cut -d: -f1 || true)"
+first_execute="$(grep -n '^run jobs execute pmax-pack-daily' "$TMP/initial-gcloud.log" | head -1 | cut -d: -f1 || true)"
+[[ -n "$first_idle" && -n "$first_execute" && "$first_idle" -lt "$first_execute" ]] || \
+  fail "phase 70 started an execution before the idle assertion"
+[[ "$(grep -c '^assert_ladder_idle 70-first-run$' "$TMP/initial-gcloud.log")" -eq \
+   "$(grep -c '^run jobs execute pmax-pack-daily' "$TMP/initial-gcloud.log")" ]] || \
+  fail "phase 70 started an execution without its own idle assertion"
+if FAKE_LADDER_BUSY=1 run_first_run_case 0 "$TMP/adopt-sequence.jsonl" 1 busy70 \
+  >"$TMP/busy70.out" 2>&1; then
+  fail "phase 70 started on a busy ladder"
+fi
+assert_contains "$TMP/busy70.out" "70-first-run refuses a running execution"
+if grep -Fq 'run jobs execute' "$TMP/busy70-gcloud.log"; then
+  fail "phase 70 started an execution on a busy ladder"
+fi
 assert_contains "$TMP/adopt-bq.log" \
   "--parameter=started_at:TIMESTAMP:2026-08-20T07:55:00Z"
 [[ ! -e "$adopt_record" ]] || \
@@ -1574,5 +1692,30 @@ run_lease_case \
   lease-describe-tolerant 3 5 >"$TMP/lease-describe-tolerant.out"
 [[ "$(<"$TMP/lease-describe-tolerant-execution-status-count")" == 5 ]] || \
   fail "lease drill did not recover after three transient describe errors"
+# Phase 75 waits through the same bounded poll as phase 70 (adopt-timeout
+# above): reads that never answer stop the drill at EXECUTION_MAX_POLLS.
+if run_lease_case \
+  '[{"success_runs":"1","skipped_runs":"1","failed_runs":"0","matched_runs":"2"}]' \
+  lease-poll-bound 9 2 >"$TMP/lease-poll-bound.out" 2>&1; then
+  fail "lease drill exceeded the execution poll bound"
+fi
+[[ "$(<"$TMP/lease-poll-bound-execution-status-count")" == 2 ]] || \
+  fail "lease drill did not stop at EXECUTION_MAX_POLLS"
+[[ ! -s "$TMP/lease-poll-bound-bq.log" ]] || \
+  fail "lease drill read the ledger after the execution poll bound"
+
+# The drill starts only after the idle assertion; a busy ladder stops it.
+first_idle="$(grep -n '^assert_ladder_idle 75-lease-drill$' "$TMP/lease-good-gcloud.log" | head -1 | cut -d: -f1 || true)"
+first_execute="$(grep -n '^run jobs execute pmax-pack-daily' "$TMP/lease-good-gcloud.log" | head -1 | cut -d: -f1 || true)"
+[[ -n "$first_idle" && -n "$first_execute" && "$first_idle" -lt "$first_execute" ]] || \
+  fail "lease drill started an execution before the idle assertion"
+if FAKE_LADDER_BUSY=1 run_lease_case \
+  '[{"success_runs":"1","skipped_runs":"1","failed_runs":"0","matched_runs":"2"}]' \
+  lease-busy >"$TMP/lease-busy.out" 2>&1; then
+  fail "lease drill started on a busy ladder"
+fi
+if grep -Fq 'run jobs execute' "$TMP/lease-busy-gcloud.log"; then
+  fail "lease drill started an execution on a busy ladder"
+fi
 
 echo "PASS: deploy first-run and lease contracts"

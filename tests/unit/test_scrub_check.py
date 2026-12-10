@@ -159,26 +159,20 @@ def test_a2_assignment_in_txt_is_hit(tmp_path: Path):
     assert planted not in blob
 
 
-def test_oidc_permission_in_trusted_workflow_is_allowed(tmp_path: Path):
-    workflow = tmp_path / ".github" / "workflows" / "trusted.yml"
-    workflow.parent.mkdir(parents=True)
-    oidc_permission = "id-token" + ": write"
-    workflow.write_text(f"permissions:\n  {oidc_permission}\n", encoding="utf-8")
-    result = _run([str(tmp_path)])
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
 @pytest.mark.parametrize(
     ("relative_path", "line"),
     [
+        (".github/workflows/trusted.yml", "id-token" + ": write"),
         (".github/workflows/trusted.yml", "id-token" + ": planted-value"),
         ("notes.yml", "id-token" + ": write"),
         (".github/workflows/trusted.yml", "api_token" + ": planted-value"),
     ],
 )
-def test_oidc_exception_does_not_allow_token_assignments(
+def test_retired_trusted_workflow_keeps_no_token_exception(
     tmp_path: Path, relative_path: str, line: str
 ):
+    # The trusted workflow is retired, so its OIDC permission exception is
+    # gone and every token-shaped assignment is a hit, in any path.
     path = tmp_path / relative_path
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(line + "\n", encoding="utf-8")
@@ -187,7 +181,105 @@ def test_oidc_exception_does_not_allow_token_assignments(
     assert "credential_assignment" in result.stdout + result.stderr
 
 
-def test_a3_denylist_terms_match_case_insensitively(tmp_path: Path):
+def _png(*chunks: tuple[bytes, bytes]) -> bytes:
+    """A PNG byte string with the given (kind, body) chunks and an IEND."""
+    import struct
+    import zlib
+
+    out = b"\x89PNG\r\n\x1a\n"
+    for kind, body in (*chunks, (b"IEND", b"")):
+        out += struct.pack(">I", len(body)) + kind + body
+        out += struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+    return out
+
+
+def test_denylist_term_inside_a_binary_file_is_a_hit(tmp_path: Path):
+    scan = tmp_path / "scan"
+    scan.mkdir()
+    terms = tmp_path / "terms.txt"
+    terms.write_text("acmefakebankclient\n", encoding="utf-8")
+    image = scan / "diagram.png"
+    # Invalid UTF-8 bytes around a term in mixed case, as image metadata would hold it.
+    image.write_bytes(_png((b"tEXt", b"Author\0AcmeFakeBankClient \xff\xfe")))
+    result = _run([str(scan), "--terms", str(terms)])
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "denylist-term (binary)" in result.stdout + result.stderr
+    image.write_bytes(_png((b"tEXt", b"Author\0nobody \xff\xfe")))
+    clean = _run([str(scan), "--terms", str(terms)])
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+
+
+def _credential_cases() -> list[tuple[str, bytes]]:
+    # Assembled at runtime so this file never holds a contiguous shape.
+    shape = ("1" + "//0") + "A" * 40
+    header = "-----BEGIN " + "PRIVATE KEY-----"
+    return [("refresh_token", shape.encode()), ("private_key_block", header.encode())]
+
+
+@pytest.mark.parametrize("label,planted", _credential_cases())
+def test_credential_inside_a_binary_file_fails_the_scrub(
+    tmp_path: Path, label: str, planted: bytes
+):
+    scan = tmp_path / "scan"
+    scan.mkdir()
+    for name, data in (
+        ("asset.bin", b"\x00\xff\xfe header " + planted + b" \x80\x81 tail"),
+        ("asset.png", _png((b"IDAT", b"\x00\xff" + planted + b"\x80"))),
+    ):
+        path = scan / name
+        path.write_bytes(data)
+        result = _run([str(scan)])
+        blob = result.stdout + result.stderr
+        assert result.returncode == 1, blob
+        assert f"{label} (binary)" in blob
+        assert planted.decode() not in blob
+        path.unlink()
+
+
+def test_png_compressed_text_chunks_are_inflated_and_scanned(tmp_path: Path):
+    import zlib
+
+    scan = tmp_path / "scan"
+    scan.mkdir()
+    terms = tmp_path / "terms.txt"
+    terms.write_text("acmefakebankclient\n", encoding="utf-8")
+    shape = (("1" + "//0") + "B" * 40).encode()
+    image = scan / "chart.png"
+    for chunk, label in (
+        ((b"zTXt", b"Comment\0\0" + zlib.compress(b"by AcmeFakeBankClient")), "denylist-term"),
+        ((b"iTXt", b"Comment\0\1\0en\0\0" + zlib.compress(b"key " + shape)), "refresh_token"),
+        ((b"iTXt", b"Title\0\0\0\0\0" + "ACMEFAKEBANKCLIENT".encode()), "denylist-term"),
+    ):
+        image.write_bytes(_png((b"IHDR", b"\x00" * 13), chunk))
+        result = _run([str(scan), "--terms", str(terms)])
+        blob = result.stdout + result.stderr
+        assert result.returncode == 1, blob
+        assert f"{label} (png text chunk)" in blob
+        assert "AcmeFakeBankClient" not in blob
+    image.write_bytes(_png((b"zTXt", b"Comment\0\0" + zlib.compress(b"plain words"))))
+    assert _run([str(scan), "--terms", str(terms)]).returncode == 0
+    image.write_bytes(_png((b"zTXt", b"Comment\0\0not zlib at all")))
+    damaged = _run([str(scan), "--terms", str(terms)])
+    assert damaged.returncode == 1
+    assert "scan-error (png text chunk)" in damaged.stdout
+
+
+@pytest.mark.parametrize("encoding,offset", [
+    ("utf-16-le", b""), ("utf-16-be", b""), ("utf-16-le", b"\x00"), ("utf-16-be", b"\x00"),
+])
+def test_private_term_in_utf16_is_a_hit(tmp_path: Path, encoding: str, offset: bytes):
+    scan = tmp_path / "scan"
+    scan.mkdir()
+    terms = tmp_path / "terms.txt"
+    terms.write_text("acmefakebankclient\n", encoding="utf-8")
+    (scan / "meta.bin").write_bytes(
+        b"\xff\xfe\x80" + offset + "XMP author AcmeFakeBankClient".encode(encoding))
+    result = _run([str(scan), "--terms", str(terms)])
+    assert result.returncode == 1, result.stdout
+    assert "denylist-term (utf-16" in result.stdout
+
+
+def test_denylist_terms_match_case_insensitively(tmp_path: Path):
     scan = tmp_path / "scan"
     scan.mkdir()
     terms = tmp_path / "terms.txt"
@@ -396,3 +488,36 @@ def test_scan_root_parent_named_plans_still_scans_files(tmp_path: Path):
     assert result.returncode == 1, blob
     assert "note.md" in blob
     assert "1//abc" not in blob
+
+
+def test_figure_term_matches_a_whole_number_only(tmp_path: Path):
+    """A figure in the term list hits the figure itself, in a CSV row or in
+    prose, and not a longer number that contains its digits."""
+    terms = tmp_path / "terms.txt"
+    terms.write_text("4,321.75\n87.65\n", encoding="utf-8")
+    scan = tmp_path / "scan"
+    scan.mkdir()
+    longer = scan / "coordinates.svg"
+    longer.write_text(
+        '<path d="M 187.65 14,321.75 L 87.651 4,321.756 0.87.65"/>\n', encoding="utf-8"
+    )
+    assert _run([str(scan), "--terms", str(terms)]).returncode == 0
+
+    row = scan / "fixture.csv"
+    row.write_text('Enabled,Alpha,12.00,87.65,"4,321.75",3\n', encoding="utf-8")
+    result = _run([str(scan), "--terms", str(terms)])
+    assert result.returncode == 1
+    assert (result.stdout + result.stderr).count("fixture.csv:1: denylist-term") == 2
+
+    row.write_text("the total was 87.65.\n", encoding="utf-8")
+    assert _run([str(scan), "--terms", str(terms)]).returncode == 1
+
+
+def test_word_term_still_matches_inside_a_longer_word(tmp_path: Path):
+    terms = tmp_path / "terms.txt"
+    terms.write_text("acmefake\n", encoding="utf-8")
+    scan = tmp_path / "scan"
+    scan.mkdir()
+    (scan / "note.md").write_text("see AcmeFakeBankClient\n", encoding="utf-8")
+    assert _run([str(scan), "--terms", str(terms)]).returncode == 1
+

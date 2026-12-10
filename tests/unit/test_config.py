@@ -354,8 +354,57 @@ def test_storage_rejects_unknown_modes(storage: object) -> None:
         parse_config(_valid_raw(storage=storage))
 
 
-def test_cohort_days_accepts_zero() -> None:
-    assert parse_config(_valid_raw(cohort_days=[0])).cohort_days == [0]
+def test_cohort_days_accepts_zero_beside_a_positive_rung() -> None:
+    assert parse_config(_valid_raw(cohort_days=[0, 1])).cohort_days == [0, 1]
+
+
+def test_default_ladder_is_accepted_with_the_default_reporting_window() -> None:
+    cfg = parse_config(_valid_raw())
+    assert cfg.cohort_days == [0, 1, 3, 5, 7, 14, 30]
+    assert cfg.reporting_window_days == 90
+
+
+@pytest.mark.parametrize(
+    ("ladder", "window"),
+    [([0], 90), ([0], 30), ([30], 28), ([0, 30], 29), ([14, 21], 13)],
+)
+def test_ladder_without_an_age_inside_the_reporting_window_is_refused(
+    ladder: list[int], window: int,
+) -> None:
+    with pytest.raises(ValueError) as exc:
+        parse_config(_valid_raw(cohort_days=ladder, reporting_window_days=window))
+    message = str(exc.value)
+    assert message.startswith("cohort_days:")
+    assert "reporting_window_days" in message
+    assert str(window) in message
+
+
+@pytest.mark.parametrize(
+    ("ladder", "window"), [([30], 30), ([0, 14], 14), ([1], 1), ([0, 1, 30], 28)],
+)
+def test_ladder_with_one_age_inside_the_reporting_window_is_accepted(
+    ladder: list[int], window: int,
+) -> None:
+    cfg = parse_config(_valid_raw(cohort_days=ladder, reporting_window_days=window))
+    assert (cfg.cohort_days, cfg.reporting_window_days) == (ladder, window)
+
+
+def test_trimmed_ladder_with_an_age_inside_the_window_still_only_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A rung past the reporting window keeps the warning it had before."""
+    with caplog.at_level("WARNING", logger="pmax_pack.config"):
+        cfg = parse_config(_valid_raw(
+            cohort_days=[1, 30], restatement_margin_days=7, reporting_window_days=30,
+        ))
+    assert cfg.cohort_days == [1, 30]
+    [warning] = caplog.records
+    assert warning.levelname == "WARNING"
+    assert warning.getMessage() == (
+        "reporting_window_days: 30 is below the largest cohort_days rung plus "
+        "one plus restatement_margin_days (38); some cohort readings will be "
+        "unavailable"
+    )
 
 
 @pytest.mark.parametrize("rung", [-1, 15, 28])
@@ -388,8 +437,8 @@ def test_reporting_window_requires_positive_integer(window: object) -> None:
         (30, 7, 39, False),
         (14, 0, 14, True),
         (14, 0, 15, False),
-        (0, 7, 7, True),
-        (0, 7, 8, False),
+        (1, 7, 8, True),
+        (1, 7, 9, False),
     ],
 )
 def test_reporting_window_warning_boundary(
@@ -426,7 +475,7 @@ def test_non_boundary_reporting_window_warns_without_refusing(
 ) -> None:
     with caplog.at_level("WARNING", logger="pmax_pack.config"):
         config = parse_config(_valid_raw(
-            cohort_days=[0], restatement_margin_days=0,
+            cohort_days=[1], restatement_margin_days=0,
             reporting_window_days=window,
         ))
     assert config.reporting_window_days == window
@@ -444,11 +493,15 @@ def test_boundary_reporting_window_has_no_boundary_warning(
 ) -> None:
     with caplog.at_level("WARNING", logger="pmax_pack.config"):
         config = parse_config(_valid_raw(
-            cohort_days=[0], restatement_margin_days=0,
+            cohort_days=[1], restatement_margin_days=0,
             reporting_window_days=window,
         ))
     assert config.reporting_window_days == window
-    assert not caplog.records
+    # A one-day window is below rung 1 plus one, which has its own warning.
+    assert not [
+        record for record in caplog.records
+        if "not a lag bucket boundary" in record.getMessage()
+    ]
 
 
 @pytest.mark.parametrize("missing_start", [None, ""])
@@ -730,3 +783,52 @@ def test_example_yaml_ships_config_contract() -> None:
     assert cfg.env == "prod"
     assert cfg.editors == cfg.looker_service_agents == []
     assert cfg.cohort_days == [0, 1, 3, 5, 7, 14, 30]
+
+
+
+def test_duplicate_accounts_are_refused_by_key_name():
+    """A repeated customer id fails at parse time instead of running twice."""
+    with pytest.raises(ValueError, match="accounts: duplicate customer id 1234567890"):
+        parse_config(_valid_raw(accounts=["1234567890", 1234567890]))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "named"),
+    [
+        ({"reporting_windw_days": 30}, "reporting_windw_days"),
+        ({"tolerances": {"cross_grian": 0.1}}, "tolerances.cross_grian"),
+        (
+            {"deployment": {"project": "your-project-id", "regoin": "x"}},
+            "deployment.regoin",
+        ),
+        ({"datasets": {"mart": "pmax_marts_x"}}, "datasets.mart"),
+        (
+            {"buckets": {"report_bucket": "a", "config_bucket": "b", "reports": "c"}},
+            "buckets.reports",
+        ),
+    ],
+)
+def test_misspelled_keys_are_named_in_a_warning(overrides, named, caplog):
+    """A misspelled key is named instead of silently taking the default;
+    it stays a warning so unknown keys remain rollback-safe."""
+    with caplog.at_level("WARNING", logger="pmax_pack.config"):
+        parse_config(_valid_raw(**overrides))
+    assert f"{named}: unknown key ignored" in caplog.text
+
+
+def test_shipped_example_config_has_only_known_keys():
+    import yaml
+    from pathlib import Path
+
+    example = Path(__file__).resolve().parents[2] / "config" / "example.yaml"
+    parse_config(yaml.safe_load(example.read_text(encoding="utf-8")))
+
+
+
+def test_bigquery_location_is_one_configured_value():
+    """The BigQuery location comes from config, defaulting to EU."""
+    assert parse_config(_valid_raw()).deployment.bigquery_location == "EU"
+    cfg = parse_config(_valid_raw(deployment={
+        "project": "your-project-id", "bigquery_location": "US",
+    }))
+    assert cfg.deployment.bigquery_location == "US"

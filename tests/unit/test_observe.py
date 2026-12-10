@@ -1,10 +1,10 @@
 """Observation log and seeding tests. Failure paths first (U13)."""
 from __future__ import annotations
 
-import inspect
 import io
 import logging
 import re
+import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -13,9 +13,9 @@ import duckdb
 import pytest
 from fastavro import parse_schema, reader, writer
 from google.cloud import bigquery
-from sqlglot import transpile
 
-from conftest import FakeBQClient, FakeQueryJob
+from fakes import FakeBQClient, FakeQueryJob
+from sql.harness import create_table, duckdb_sql
 from pmax_pack.ledger import DEFAULT_MAXIMUM_BYTES_BILLED, Ledger
 from pmax_pack.observe import (
     DEFAULT_EXPORT_TIMEOUT_SECONDS,
@@ -36,7 +36,6 @@ from pmax_pack.pipeline import (
     stages_for_mode,
 )
 from pmax_pack.redact import redact
-from pmax_pack.runner import run_query
 from pmax_pack.schema import OBSERVATION_TABLE, TableSpec
 
 CANARY_REFRESH = "1/" + "/0canaryCANARY0canaryCANARY0000"
@@ -66,45 +65,12 @@ def _select_sql() -> str:
     return observation_select_sql(PROJECT, RAW, OPS)
 
 
-def _localize_tables(sql: str) -> str:
-    return re.sub(
-        r"`[^`]+\.([A-Za-z_][A-Za-z0-9_]*)`",
-        lambda match: f"`{match.group(1)}`",
-        sql,
-    )
-
-
 def _duckdb_sql(sql: str, params: dict[str, Any]) -> str:
-    localized = _localize_tables(sql)
-    for name, value in params.items():
-        placeholder = f"@{name}"
-        if isinstance(value, date) and not isinstance(value, datetime):
-            replacement = f"DATE '{value.isoformat()}'"
-        elif isinstance(value, int) and not isinstance(value, bool):
-            replacement = str(value)
-        else:
-            replacement = f"'{value}'"
-        localized = re.sub(rf"{placeholder}\b", replacement, localized)
-    statements = transpile(localized, read="bigquery", write="duckdb")
-    assert len(statements) == 1
-    return statements[0]
+    return duckdb_sql(sql, params)
 
 
-def _create_table(
-    connection: duckdb.DuckDBPyConnection,
-    name: str,
-    columns: list[tuple[str, str]],
-    rows: list[tuple[Any, ...]] | None = None,
-) -> None:
-    definition = ", ".join(f'"{column}" {kind}' for column, kind in columns)
-    connection.execute(f'DROP TABLE IF EXISTS "{name}"')
-    connection.execute(f'CREATE TABLE "{name}" ({definition})')
-    if rows:
-        placeholders = ", ".join("?" for _ in columns)
-        connection.executemany(
-            f'INSERT INTO "{name}" VALUES ({placeholders})',
-            rows,
-        )
+def _create_table(connection, name, columns, rows=None) -> None:
+    create_table(connection, name, columns, rows, replace=True)
 
 
 def _obs_columns() -> list[tuple[str, str]]:
@@ -668,21 +634,53 @@ def test_orphaned_first_snapshot_is_ignored_and_retry_becomes_seed(
     assert ledger.first_snapshot_date(ACCOUNT) == retry_day
 
 
-def test_cohort_seed_marker_requires_matching_account_observe_success() -> None:
-    sql = (
-        Path(__file__).resolve().parents[2]
-        / "src"
-        / "pmax_pack"
-        / "sql"
-        / "int"
-        / "int_observation_cells.sql"
-    ).read_text(encoding="utf-8")
-    assert "INNER JOIN observe_success AS s" in sql
-    assert "s.run_id = f.run_id" in sql
-    assert "s.account_id = f.account_id" in sql
-    assert (
-        "event_ts >= TIMESTAMP(DATE_SUB(@as_of, INTERVAL 37 MONTH))" in sql
-    )
+@pytest.fixture(scope="module")
+def spend_days():
+    """tests/sql/test_cohort_spend_days.py: the production cohort chain on an
+    invented two-account world in DuckDB."""
+    sql_tests = str(Path(__file__).resolve().parents[1] / "sql")
+    if sql_tests not in sys.path:
+        sys.path.insert(0, sql_tests)
+    import test_cohort_spend_days
+
+    return test_cohort_spend_days
+
+
+@pytest.mark.parametrize(
+    ("proof", "marker_unknown"),
+    [("own_account", False), ("other_account_only", True), ("run_level", False)],
+)
+def test_first_snapshot_marker_is_proven_by_its_own_account_or_the_whole_run(
+    spend_days, proof: str, marker_unknown: bool,
+) -> None:
+    """Both accounts' markers name run obs-0801. A success row of that run
+    for account 2 alone does not prove account 1's marker, so account 1's
+    asset D0 cells stay `first snapshot unknown`; its own success row or the
+    run-level row (no account id) proves it."""
+    connection = duckdb.connect()
+    spend_days._seed_world(connection)
+    if proof == "other_account_only":
+        connection.execute(
+            "DELETE FROM stages WHERE run_id = 'obs-0801' AND account_id = 1")
+    if proof == "run_level":
+        connection.execute("DELETE FROM stages WHERE run_id = 'obs-0801'")
+        connection.execute(
+            "INSERT INTO stages (run_id, account_id, stage, status, event_ts) VALUES "
+            "('obs-0801', NULL, 'observe', 'SUCCESS', TIMESTAMP '2026-08-01 04:00:00')")
+    spend_days._build(connection)
+    cells = spend_days._rows(connection, """
+        SELECT account_id, unavailable_reason FROM int_observation_cells
+        WHERE grain = 'asset' AND cohort_day = 0""")
+    reasons = {
+        account: {row["unavailable_reason"] for row in cells if row["account_id"] == account}
+        for account in (1, 2)
+    }
+    assert reasons[1] and reasons[2]
+    if marker_unknown:
+        assert reasons[1] == {"first snapshot unknown"}
+    else:
+        assert "first snapshot unknown" not in reasons[1]
+    assert "first snapshot unknown" not in reasons[2]
 
 
 def test_crashed_run_partial_row_set_is_not_selected():
@@ -716,10 +714,13 @@ def test_crashed_run_partial_row_set_is_not_selected():
     conversions = {row[OBSERVATION_COLUMNS.index("conversions")] for row in rows}
     assert run_ids == {"run-1"}
     assert 99.0 not in conversions
-    assert "event_ts" not in sql
-    assert "winning_runs" in sql
-    assert "MAX(o.run_id)" in sql
-    assert "sortable" in (selected_observations_sql.__doc__ or "").lower()
+    # The stages table here has no event_ts column, so the query running at
+    # all shows the selection never orders by a timestamp. Once run-2
+    # succeeds, the greater run id wins the day.
+    connection.execute("UPDATE stages SET status = 'SUCCESS' WHERE run_id = 'run-2'")
+    rows = connection.execute(rendered).fetchall()
+    assert {row[0] for row in rows} == {"run-2"}
+    assert {row[OBSERVATION_COLUMNS.index("conversions")] for row in rows} == {99.0}
 
 
 def test_winning_run_keeps_complete_three_row_set():
@@ -840,7 +841,6 @@ def test_same_day_rerun_after_seed_does_not_create_carry_sources():
     assert selected[0][0] == "run-2"
     observed_date = selected[0][OBSERVATION_COLUMNS.index("observed_date")]
     assert observed_date == first_snapshot
-    assert "seed" not in selected_observations_sql(PROJECT, RAW, OPS)
 
 
 def test_partial_family_d_day_does_not_materialize_removed_zeros():
@@ -877,9 +877,6 @@ def test_partial_family_d_day_does_not_materialize_removed_zeros():
         ],
         [("run-today", ACCOUNT_ID, AS_OF)],
     )
-    sql = _select_sql()
-    assert "REMOVED" not in sql
-    assert "inferred_removed" not in sql
     rows = _execute_select(connection, _params(run_id="run-today"))
     zeros = [
         row
@@ -1147,9 +1144,60 @@ def test_prior_nonzero_on_two_dates_yields_one_synthetic_zero():
         and row[OBSERVATION_COLUMNS.index("conversions")] == 0
     ]
     assert len(zeros) == 1
+
+
+def test_observation_log_scans_stop_at_the_window_start_with_unchanged_rows():
+    """Both scans of the observation log and the MAX(run_id) read are
+    bounded by the window start; readings observed earlier cannot reach a
+    click day in the window, so the inserted rows are the same."""
     sql = _select_sql()
-    assert "SELECT DISTINCT" in sql
-    assert "prior_nonzero" in sql
+    # The bound limits the partitions BigQuery scans, which DuckDB cannot
+    # show, so the text is the only place to see that both scans carry it.
+    # The rows below show the bound changes no inserted row.
+    assert sql.count("o.observed_date >= @window_start") == 2
+    unbounded = sql.replace(" AND o.observed_date >= @window_start", "").replace(
+        "  WHERE o.observed_date >= @window_start\n", "",
+    )
+    assert "observed_date >= @window_start" not in unbounded
+    connection = duckdb.connect(":memory:")
+    _seed_empty_sources(connection)
+    before = WINDOW_START - timedelta(days=3)
+    _create_table(
+        connection,
+        "raw_observations",
+        _obs_columns(),
+        [
+            # Observed before the window: its click day is older still.
+            _obs_row(run_id="run-old", observed_date=before,
+                     click_date=before - timedelta(days=2), conversions=4.0, asset_id=33),
+            # Observed inside the window, a click day inside it: carried as a zero.
+            _obs_row(run_id="run-a", observed_date=date(2026, 8, 30),
+                     click_date=date(2026, 8, 20), conversions=6.0, asset_id=33),
+            _obs_row(run_id="run-a", observed_date=date(2026, 8, 30),
+                     click_date=WINDOW_START, conversions=2.0, asset_id=34),
+        ],
+    )
+    _create_table(
+        connection,
+        "stages",
+        _stage_columns(),
+        [
+            ("run-old", "observe", "SUCCESS", ACCOUNT_ID),
+            ("run-a", "observe", "SUCCESS", ACCOUNT_ID),
+        ],
+    )
+    _complete_asset_snapshot(connection, "run-today", AS_OF, [33, 34])
+    params = _params(run_id="run-today")
+    bounded_rows = _execute_select(connection, params)
+    assert sorted(bounded_rows, key=repr) == sorted(
+        _execute_select(connection, params, unbounded), key=repr,
+    )
+    zeros = {
+        row[OBSERVATION_COLUMNS.index("asset_id")]
+        for row in bounded_rows
+        if row[OBSERVATION_COLUMNS.index("conversions")] == 0
+    }
+    assert zeros == {33, 34}
 
 
 def test_prior_zero_observation_does_not_spawn_a_new_zero():
@@ -1197,9 +1245,11 @@ def test_avro_export_request_and_restore_drill_matches_fixture_rows(bq_client):
     ]
     assert len(exports) == 1
     sql, job_config = exports[0]
-    assert "WHERE observed_date = @observed_date" in sql
-    assert "AND account_id = @account_id" in sql
-    assert "$" not in sql.split("OPTIONS", 1)[1]  # no partition decorator in a query FROM (round-2 F1)
+    # EXPORT DATA runs only in BigQuery, so its options are read as text:
+    # Avro to this account's object, from the table without a partition
+    # decorator (a query FROM refuses one). Which rows it exports is run in
+    # test_account_filtered_export_isolates_each_account.
+    assert "$" not in sql.split("OPTIONS", 1)[1]
     assert "format='AVRO'" in sql
     assert observation_export_uri(BUCKET, ACCOUNT, AS_OF) in sql
     assert observation_export_source(PROJECT, RAW, AS_OF) in sql
@@ -1291,30 +1341,102 @@ def test_observation_table_fills_placeholder():
     assert by_name["lag"].field_type in {"INT64", "INTEGER"}
 
 
-def test_insert_sql_is_one_parameterized_job_without_wall_clock():
-    sql = _insert_sql()
-    assert sql.startswith("INSERT INTO")
-    assert "SELECT" in sql
-    assert sql.count("INSERT INTO") == 1
-    assert "CREATE OR REPLACE" not in sql
-    assert "DELETE" not in sql
-    assert "MERGE" not in sql
-    assert "TRUNCATE" not in sql
-    assert FORBIDDEN_VOLATILE.search(sql) is None
-    assert "DATE_DIFF(@observed_date," in sql
-    assert "@run_id" in sql
-    assert "@account_id" in sql
-    assert "@window_start" in sql
-    assert "@window_end" in sql
-    assert "CURRENT_DATE" not in sql
-    assert str(ACCOUNT_ID) not in sql
-    assert "2026-09-01" not in sql
-    assert "PRIMARY" in sql
-    assert "ALL_CONVERSIONS" in sql
-    assert "CONVERSION_ACTION" in sql
-    assert "volume_campaign" in sql
-    assert "volume_asset" in sql
-    assert "conv_asset" in sql
+def _family_a_and_b_sources(
+    connection: duckdb.DuckDBPyConnection, click: date, run_ids: tuple[str, ...],
+) -> None:
+    """One click day per grain, account and loading run: family A reports 3
+    primary and 5 all conversions, family B two actions of 1 each."""
+    actions = ("customers/1/conversionActions/8", "customers/1/conversionActions/9")
+    pairs = [(run_id, account) for run_id in run_ids for account in (ACCOUNT_ID, ACCOUNT_B_ID)]
+    for grain, keys in (
+        ("campaign", ()), ("asset_group", (22,)), ("asset", (22, 33, "HEADLINE")),
+    ):
+        _create_table(connection, f"volume_{grain}", _volume_columns(grain), [
+            (run_id, account, 11, *keys, click, "SEARCH", 3.0, 30.0, 5.0, 50.0)
+            for run_id, account in pairs
+        ])
+        _create_table(connection, f"conv_{grain}", _conv_columns(grain), [
+            (run_id, account, 11, *keys, click, "SEARCH", 1.0, 10.0, 1.0, 10.0,
+             action, "Purchase")
+            for run_id, account in pairs
+            for action in actions
+        ])
+
+
+def _table_contents(connection: duckdb.DuckDBPyConnection) -> dict[str, list[tuple]]:
+    names = [row[0] for row in connection.execute("SHOW TABLES").fetchall()]
+    return {
+        name: sorted(connection.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr)
+        for name in names
+    }
+
+
+def test_insert_stamps_rows_from_its_parameters_and_only_appends():
+    """The INSERT is one parameterized job: run twice with other parameters
+    it stamps each row set with that run, account and observed day, keeps
+    the rows already in the log, and changes no other table."""
+    connection = duckdb.connect(":memory:")
+    _seed_empty_sources(connection)
+    click = date(2026, 8, 20)
+    _family_a_and_b_sources(connection, click, ("run-a", "run-b"))
+    earlier = _obs_row(run_id="run-earlier", observed_date=date(2026, 8, 25),
+                       click_date=click, conversions=4.0)
+    _create_table(connection, "raw_observations", _obs_columns(), [earlier])
+    before = _table_contents(connection)
+    calls = [
+        _params(run_id="run-a"),
+        _params(run_id="run-b", account_id=ACCOUNT_B_ID,
+                observed_date=AS_OF + timedelta(days=1)),
+    ]
+    landed: list[tuple] = []
+    for params in calls:
+        _execute_insert(connection, params)
+        rows = connection.execute(
+            "SELECT * FROM raw_observations WHERE run_id = ?", [params["run_id"]],
+        ).fetchall()
+        # Three grains, each with two bases and two actions, from this run's
+        # rows of this account only.
+        assert len(rows) == 12
+        column = OBSERVATION_COLUMNS.index
+        for row in rows:
+            assert row[column("account_id")] == params["account_id"]
+            assert row[column("observed_date")] == params["observed_date"]
+            assert row[column("lag")] == (params["observed_date"] - click).days
+        assert {
+            (row[column("grain")], row[column("metric_basis")]) for row in rows
+        } == {
+            (grain, basis)
+            for grain in ("campaign", "asset_group", "asset")
+            for basis in ("PRIMARY", "ALL_CONVERSIONS", "CONVERSION_ACTION")
+        }
+        landed.extend(rows)
+    after = _table_contents(connection)
+    assert after.pop("raw_observations") == sorted([earlier, *landed], key=repr)
+    before.pop("raw_observations")
+    assert after == before
+
+
+def test_family_a_not_summed_from_family_b():
+    """PRIMARY and ALL_CONVERSIONS come from the volume rows (3 and 5), never
+    from the sum of the action rows (2 and 2); each action keeps its own row."""
+    connection = duckdb.connect(":memory:")
+    _seed_empty_sources(connection)
+    click = date(2026, 8, 20)
+    _family_a_and_b_sources(connection, click, ("run-seed",))
+    column = OBSERVATION_COLUMNS.index
+    rows = _execute_select(connection, _params())
+    for grain in ("campaign", "asset_group", "asset"):
+        readings = sorted(
+            (row[column("metric_basis")], row[column("conversion_action")],
+             row[column("conversions")], row[column("conversions_value")])
+            for row in rows if row[column("grain")] == grain
+        )
+        assert readings == [
+            ("ALL_CONVERSIONS", None, 5.0, 50.0),
+            ("CONVERSION_ACTION", "customers/1/conversionActions/8", 1.0, 10.0),
+            ("CONVERSION_ACTION", "customers/1/conversionActions/9", 1.0, 10.0),
+            ("PRIMARY", None, 3.0, 30.0),
+        ], grain
 
 
 def test_observe_calls_run_query_with_real_signature(bq_client, monkeypatch):
@@ -1344,9 +1466,6 @@ def test_observe_calls_run_query_with_real_signature(bq_client, monkeypatch):
         )
         return type("R", (), {"bytes_processed": 0, "rows": iter(()), "job_id": "j1"})()
 
-    assert inspect.signature(fake_run_query).parameters.keys() == inspect.signature(
-        run_query
-    ).parameters.keys()
     monkeypatch.setattr("pmax_pack.observe.run_query", fake_run_query)
     local_date = AS_OF + timedelta(days=1)
     _observe(
@@ -1452,25 +1571,6 @@ def test_first_snapshot_write_once_on_successful_observe(bq_client):
     assert len(first_inserts) == 1
 
 
-def test_extract_table_fake_has_no_catch_all_kwargs():
-    kinds = [
-        p.kind
-        for p in inspect.signature(FakeBQClient.extract_table).parameters.values()
-    ]
-    assert inspect.Parameter.VAR_KEYWORD not in kinds
-    params = list(inspect.signature(FakeBQClient.extract_table).parameters)
-    assert params[1:3] == ["source", "destination_uris"]
-
-
-def test_family_a_not_summed_from_family_b():
-    sql = _select_sql()
-    assert "SUM(" not in sql
-    assert "conv_campaign" in sql
-    assert "volume_campaign" in sql
-    assert "all_conversions" in sql
-    assert sql.count("UNION ALL") >= 8
-
-
 def test_landed_includes_primary_all_conversions_and_named_action():
     connection = duckdb.connect(":memory:")
     _seed_empty_sources(connection)
@@ -1551,15 +1651,28 @@ def test_account_filtered_export_isolates_each_account(bq_client):
         if "EXPORT DATA" in query
     ]
     assert len(exports) == 2
+    connection = duckdb.connect(":memory:")
+    click = date(2026, 8, 20)
+    _create_table(connection, "raw_observations", _obs_columns(), [
+        _obs_row(run_id="run-seed", observed_date=day, click_date=click,
+                 conversions=1.0, account_id=account)
+        for account in (ACCOUNT_ID, ACCOUNT_B_ID)
+        for day in (AS_OF - timedelta(days=1), AS_OF)
+    ])
     by_account: dict[int, str] = {}
     for sql, job_config in exports:
-        assert "WHERE observed_date = @observed_date" in sql
-        assert "AND account_id = @account_id" in sql
-        # no partition decorator in a query FROM (round-2 F1)
-        assert "$" not in sql.split("OPTIONS", 1)[1]
         params = {p.name: p.value for p in job_config.query_parameters}
         account_id = int(params["account_id"])
         by_account[account_id] = sql
+        rows = connection.execute(
+            _duckdb_sql(sql.split(") AS\n", 1)[1], params)).fetchall()
+        assert {
+            (row[OBSERVATION_COLUMNS.index("account_id")],
+             row[OBSERVATION_COLUMNS.index("observed_date")]) for row in rows
+        } == {(account_id, AS_OF)}
+        # EXPORT DATA runs only in BigQuery, so its target object and the
+        # absence of a partition decorator are read as text.
+        assert "$" not in sql.split("OPTIONS", 1)[1]
         assert observation_export_uri(BUCKET, str(account_id), AS_OF) in sql
         assert observation_export_sql(
             PROJECT, RAW, BUCKET, str(account_id), AS_OF
@@ -1626,8 +1739,6 @@ def test_first_snapshot_marker_precedes_success_and_export(bq_client):
     assert stage_rows[0]["status"] == "SUCCESS"
     assert stage_rows[0]["account_id"] == ACCOUNT_ID
     assert stage_rows[0]["stage"] == "observe"
-    params = list(inspect.signature(Ledger.stage_finished).parameters)
-    assert params[1:5] == ["run_id", "stage", "status", "account_id"]
 
 
 def test_non_returning_export_job_warns_and_run_succeeds(bq_client, caplog):
@@ -1764,14 +1875,9 @@ def test_per_account_observed_dates_change_params_and_lags(
     assert _lag(rows_a) == (day_a - click).days
     assert _lag(rows_b) == (day_b - click).days
     assert _lag(rows_a) != _lag(rows_b)
-    doc = observe_accounts.__doc__ or ""
-    assert "entities_customer" in doc
-    assert "snapshot is the caller's obligation" in doc
-    assert "function does not read customer timezones" in doc
-    assert "timezone" in doc.lower()
 
 def test_selection_requires_the_accounts_own_success_event():
-    """Round-2 F3: SUCCESS for account A only must select only A's rows even
+    """SUCCESS for account A only must select only A's rows even
     when the run also landed rows for account B (per-account event keying)."""
     con = duckdb.connect()
     _seed_empty_sources(con)
@@ -1811,7 +1917,7 @@ def test_selection_requires_the_accounts_own_success_event():
 
 
 def test_binder_override_map_changes_an_accounts_observed_date(bq_client):
-    """Round-2 F4: the documented observed_date_by_account override is honored."""
+    """The documented observed_date_by_account override is honored."""
     from datetime import date as _date
 
     from pmax_pack.pipeline import RunContext, bind_observe_stage
@@ -1883,7 +1989,7 @@ def test_binder_future_local_day_keeps_explicit_utc_snapshot_date(bq_client):
 
 
 def test_two_account_exports_both_carry_bounded_timeouts(bq_client):
-    """Round-2 F5: every account's export result() is bounded, not just the first."""
+    """Every account's export result() is bounded, not just the first."""
     _observe(
         bq_client,
         accounts=[ACCOUNT, ACCOUNT_B],
@@ -1895,19 +2001,46 @@ def test_two_account_exports_both_carry_bounded_timeouts(bq_client):
         assert job.result_timeouts == [DEFAULT_EXPORT_TIMEOUT_SECONDS]
 
 
+def test_export_holds_only_this_runs_row_set_when_the_partition_has_two(bq_client):
+    """An earlier run's rows in the same partition stay out of the archive."""
+    _observe(bq_client, run_id="run-2")
+    exports = [
+        (query, config)
+        for query, config in zip(bq_client.queries, bq_client.job_configs)
+        if "EXPORT DATA" in query
+    ]
+    assert len(exports) == 1
+    sql, job_config = exports[0]
+    params = {p.name: p.value for p in job_config.query_parameters}
+    connection = duckdb.connect(":memory:")
+    click = date(2026, 8, 20)
+    _create_table(
+        connection,
+        "raw_observations",
+        _obs_columns(),
+        [
+            _obs_row(run_id="run-1", observed_date=AS_OF, click_date=click, conversions=5.0),
+            _obs_row(run_id="run-2", observed_date=AS_OF, click_date=click, conversions=7.0),
+        ],
+    )
+    select = sql.split(") AS\n", 1)[1]
+    rows = connection.execute(_duckdb_sql(select, params)).fetchall()
+    assert {row[OBSERVATION_COLUMNS.index("run_id")] for row in rows} == {"run-2"}
+    assert len(rows) == 1
+
+
 def test_export_projection_matches_observation_columns():
-    """Round-2 F6: the export SELECT list is exactly OBSERVATION_COLUMNS, so
+    """The export SELECT list is exactly OBSERVATION_COLUMNS, so
     the fastavro drill (built from OBSERVATION_COLUMNS) cannot drift from the
     export SQL silently."""
     sql = observation_export_sql(PROJECT, RAW, BUCKET, ACCOUNT, AS_OF)
-    body = sql.split(") AS", 1)[1]
-    select_list = body.split("FROM", 1)[0]
-    projected = [
-        c.strip().rstrip(",")
-        for c in select_list.replace("SELECT", "").strip().splitlines()
-        if c.strip()
-    ]
-    assert projected == list(OBSERVATION_COLUMNS)
+    connection = duckdb.connect(":memory:")
+    # The log's columns in another order: the export must name its own.
+    _create_table(connection, "raw_observations", list(reversed(_obs_columns())))
+    cursor = connection.execute(_duckdb_sql(
+        sql.split(") AS\n", 1)[1],
+        {"observed_date": AS_OF, "account_id": ACCOUNT_ID, "run_id": "run-seed"}))
+    assert [column[0] for column in cursor.description] == list(OBSERVATION_COLUMNS)
 
 
 def test_binder_observation_bound_uses_each_accounts_local_day(bq_client):

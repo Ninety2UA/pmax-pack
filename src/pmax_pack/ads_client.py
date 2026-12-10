@@ -11,19 +11,27 @@ import hashlib
 import logging
 import operator
 import os
+import random
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import tenacity
-from google.ads.googleads.errors import GoogleAdsException
 from google.api_core.exceptions import (
+    Aborted,
     DeadlineExceeded,
+    InternalServerError,
     ResourceExhausted,
     ServiceUnavailable,
+    Unknown,
 )
-from gaarf.api_clients import GoogleAdsApiClient
-from gaarf.report_fetcher import AdsReportFetcher
+
+# The gaarf and google.ads packages are imported where they are used. They cost
+# about a second on a cold start, and rebuild, retention and report import this
+# module (through extract) without calling Google Ads.
+if TYPE_CHECKING:
+    from gaarf.api_clients import GoogleAdsApiClient
+    from gaarf.report_fetcher import AdsReportFetcher
 
 from pmax_pack.config import Config
 from pmax_pack.redact import redact
@@ -32,7 +40,42 @@ log = logging.getLogger(__name__)
 
 DEFAULT_SECRET_PATH = "/secrets/google-ads.yaml"
 RETRY_ATTEMPTS = 5
-RETRY_WAIT = tenacity.wait_exponential(multiplier=10, min=10, max=60)
+# Deadline for one search_stream, reading included.
+STREAM_DEADLINE_SECONDS = 600
+
+
+class _JitteredExponentialWait(tenacity.wait_exponential):
+    """Exponential wait plus a uniform jitter, so pooled workers that fail
+    together do not retry in lockstep."""
+
+    def __init__(self, *, jitter: float, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.jitter = jitter
+
+    def __call__(self, retry_state: Any) -> float:
+        return super().__call__(retry_state) + random.uniform(0, self.jitter)
+
+
+RETRY_WAIT = _JitteredExponentialWait(multiplier=10, min=10, max=60, jitter=5)
+
+# Transient gRPC statuses: quota, unavailable and deadline, plus the server-side
+# INTERNAL, UNKNOWN and ABORTED that Google Ads documents as safe to retry.
+_RETRYABLE_EXCEPTIONS = (
+    ResourceExhausted,
+    ServiceUnavailable,
+    DeadlineExceeded,
+    InternalServerError,
+    Unknown,
+    Aborted,
+)
+_RETRYABLE_STATUS_NAMES = frozenset({
+    "RESOURCE_EXHAUSTED",
+    "UNAVAILABLE",
+    "DEADLINE_EXCEEDED",
+    "INTERNAL",
+    "UNKNOWN",
+    "ABORTED",
+})
 
 PROBE_QUERY = """
 SELECT
@@ -159,18 +202,44 @@ def PathBytes(path: str) -> bytes:
         return handle.read()
 
 
+class _StreamDeadline:
+    """GoogleAdsService proxy that gives every search_stream a deadline.
+
+    gaarf calls ``search_stream`` with no timeout, and the pinned transport
+    default is none, so a stalled stream could hold a run for hours. The gRPC
+    deadline covers the whole stream; DEADLINE_EXCEEDED is retried.
+    """
+
+    def __init__(self, service: Any, seconds: float) -> None:
+        self._service = service
+        self._seconds = seconds
+
+    def search_stream(self, *args: Any, **kwargs: Any) -> Any:
+        kwargs.setdefault("timeout", self._seconds)
+        return self._service.search_stream(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._service, name)
+
+
 def build_client(credential_path: str | None, api_version: str) -> GoogleAdsApiClient:
     """Construct a gaarf GoogleAdsApiClient pinned to api_version."""
+    from gaarf.api_clients import GoogleAdsApiClient
+
     path = resolve_credential_path(credential_path)
     log.info("building Google Ads client api_version=%s", api_version)
     try:
-        return GoogleAdsApiClient(path_to_config=path, version=api_version)
+        client = GoogleAdsApiClient(path_to_config=path, version=api_version)
     except Exception:
         log.exception("client construction failed")
         raise
+    client.ads_service = _StreamDeadline(client.ads_service, STREAM_DEADLINE_SECONDS)
+    return client
 
 
 def _report_fetcher(client: Any) -> AdsReportFetcher:
+    from gaarf.report_fetcher import AdsReportFetcher
+
     return AdsReportFetcher(api_client=client)
 
 
@@ -181,6 +250,8 @@ def worker_fetcher(fetcher: Any) -> Any:
     per worker keeps the temporary composite-field patch isolated. Injected
     test adapters are shallow-copied so their recording sinks stay shared.
     """
+    from gaarf.report_fetcher import AdsReportFetcher
+
     if isinstance(fetcher, AdsReportFetcher):
         return AdsReportFetcher(api_client=fetcher.api_client, parallel_threshold=1)
     return copy.copy(fetcher)
@@ -239,25 +310,21 @@ def _grpc_code(exc: BaseException) -> Any:
     return code
 
 
-def _is_retryable(exc: BaseException) -> bool:
-    if isinstance(exc, (ResourceExhausted, ServiceUnavailable, DeadlineExceeded)):
-        return True
-    if isinstance(exc, GoogleAdsException):
-        code = _grpc_code(exc)
-        name = str(code) if code is not None else ""
-        if "RESOURCE_EXHAUSTED" in name or "UNAVAILABLE" in name or "DEADLINE" in name:
-            return True
-        try:
-            import grpc
+def _status_name(code: Any) -> str:
+    """Name of a grpc.StatusCode, or of its string form such as StatusCode.X."""
+    name = getattr(code, "name", None)
+    if isinstance(name, str):
+        return name
+    return str(code).rsplit(".", 1)[-1] if code is not None else ""
 
-            if code in (
-                grpc.StatusCode.RESOURCE_EXHAUSTED,
-                grpc.StatusCode.UNAVAILABLE,
-                grpc.StatusCode.DEADLINE_EXCEEDED,
-            ):
-                return True
-        except Exception:
-            return "RESOURCE_EXHAUSTED" in name
+
+def _is_retryable(exc: BaseException) -> bool:
+    if isinstance(exc, _RETRYABLE_EXCEPTIONS):
+        return True
+    from google.ads.googleads.errors import GoogleAdsException
+
+    if isinstance(exc, GoogleAdsException):
+        return _status_name(_grpc_code(exc)) in _RETRYABLE_STATUS_NAMES
     return False
 
 
@@ -280,7 +347,7 @@ def fetch_family(
     *,
     retry_wait: Any | None = None,
 ) -> Any:
-    """Fetch one account with retries for quota, unavailable, and deadline only."""
+    """Fetch one account, retrying only the transient statuses named above."""
     acct = _as_customer_id(account)
     args = {"macro": dict(macros or {})}
 
@@ -291,7 +358,13 @@ def fetch_family(
             args=args,
         )
 
-    original_parse_batch = getattr(fetcher, "_parse_batch", None)
+    # Only a query that selects one of the composite fields needs the
+    # overlay; gaarf's own _parse_batch is parse_ads_row per row, which is
+    # what the patch yields for every other query.
+    needs_overlay = any(path in query_text for path in COMPOSITE_SUBFIELDS)
+    original_parse_batch = (
+        getattr(fetcher, "_parse_batch", None) if needs_overlay else None
+    )
 
     def _parse_batch_preserving(parser: Any, batch: Any):
         for proto_row in batch:

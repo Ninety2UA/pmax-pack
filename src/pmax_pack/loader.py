@@ -6,7 +6,6 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from tempfile import TemporaryFile
-from threading import Lock
 import json
 import logging
 from datetime import date, datetime, timedelta, timezone
@@ -22,13 +21,18 @@ from pmax_pack.runner import (
     run_query,
 )
 from pmax_pack.schema import RAW_TABLES, TableSpec
+from pmax_pack.termination import RunTerminated, cancel_quietly, check_stop
 
 log = logging.getLogger(__name__)
 
-POOL_SIZE = 8
+# One worker per raw table (17), so every table loads at once.
+POOL_SIZE = 17
 DEFAULT_LOAD_TIMEOUT_SECONDS = 300
 LANDING_PREFIX = "_pmax_landing_"
 LANDING_MARKER = "pmax_landing"
+# int_complete_snapshot_days counts a snapshot day complete from this table
+# alone, so flush_staged writes it after every other staged write.
+COMPLETE_SNAPSHOT_MARKER = "entities_customer"
 _LOAD_POOL = ThreadPoolExecutor(max_workers=POOL_SIZE, thread_name_prefix="pmax-load")
 
 
@@ -58,10 +62,12 @@ def ensure_table(
     dataset: str,
 ) -> Any:
     table_id = f"{project}.{dataset}.{spec.name}"
+    check_stop()
     try:
         return client.get_table(table_id)
     except NotFound:
         pass
+    check_stop()
     tbl = bigquery.Table(table_id, schema=spec.fields)
     tbl.time_partitioning = bigquery.TimePartitioning(
         type_=bigquery.TimePartitioningType.DAY,
@@ -102,8 +108,13 @@ def _load_file(
     labels: Mapping[str, str],
     timeout_seconds: float,
     row_count: int,
+    before_submit: Callable[[], None] | None = None,
 ) -> int:
-    """Submit a file from a load-pool worker and bound its result wait."""
+    """Submit a file from a load-pool worker and bound its result wait.
+
+    ``before_submit`` (the lease check) runs right before the submission,
+    after the rows are on disk, and no load starts after SIGTERM.
+    """
     partitioning_kwargs: dict[str, Any] = {
         "type_": bigquery.TimePartitioningType.DAY,
     }
@@ -116,7 +127,7 @@ def _load_file(
         time_partitioning=bigquery.TimePartitioning(**partitioning_kwargs),
         ignore_unknown_values=False,
         labels=dict(labels),
-        job_timeout_ms=int(timeout_seconds * 1000),
+        job_timeout_ms=max(1, int(timeout_seconds * 1000)),
     )
     if clustering_fields:
         job_config.clustering_fields = list(clustering_fields)
@@ -125,10 +136,17 @@ def _load_file(
         client.accounting.labels()["stage"]
         if isinstance(client, InstrumentedClient) else None
     )
+    if before_submit is not None:
+        before_submit()
+    check_stop()
     job = client.load_table_from_file(
         spool, destination, job_config=job_config, rewind=True,
     )
-    job.result(timeout=timeout_seconds)
+    try:
+        job.result(timeout=timeout_seconds)
+    except TimeoutError:
+        cancel_quietly(client, job)
+        raise
     if stage is not None:
         output_rows = getattr(job, "output_rows", None)
         client.accounting.loaded(
@@ -144,39 +162,50 @@ def _write_row(spool: BinaryIO, row: Mapping[str, Any]) -> None:
 
 @contextmanager
 def _fact_file(
-    by_day: list[tuple[date, Iterable[dict[str, Any]]]], window_start: date,
-) -> Iterator[tuple[BinaryIO, date, int]]:
+    by_day: list[tuple[date, Iterable[dict[str, Any]]]],
+    window_start: date,
+    window_end: date,
+    table: str,
+) -> Iterator[tuple[BinaryIO, int, int]]:
     """Borrow a complete extraction spool; merge legacy day inputs if needed.
 
-    Append-time metadata validates a spool without re-parsing its rows. Other
-    callers can still supply NULL or out-of-window rows, which need filtering.
+    Yields the file, its row count and the rejected count. Append-time
+    metadata validates a spool without re-parsing its rows. Rows without a
+    date, or dated outside the requested window, are rejected here, before the
+    landing load, so they can never widen the swap's delete range; they are
+    counted for the stage detail and the report, never dropped silently.
     The extraction caller retains ownership of any borrowed file.
     """
     from pmax_pack.extract import RowSpool
 
-    end = max(day for day, _ in by_day)
     if len(by_day) == 1:
         rows = by_day[0][1]
         if (
             isinstance(rows, RowSpool)
             and rows.null_date_count == 0
             and (rows.min_day is None or rows.min_day >= window_start)
+            and (rows.max_day is None or rows.max_day <= window_end)
         ):
-            yield rows.file, max(end, rows.max_day or end), len(rows)
+            yield rows.file, len(rows), 0
             return
     with TemporaryFile(mode="w+b") as spool:
         row_count = 0
+        rejected = 0
         for _, rows in by_day:
             for row in rows:
                 raw_day = row.get("date")
-                if not raw_day:
-                    continue
-                day = date.fromisoformat(str(raw_day)[:10])
-                end = max(end, day)
-                if day >= window_start:
+                day = date.fromisoformat(str(raw_day)[:10]) if raw_day else None
+                if day is not None and window_start <= day <= window_end:
                     _write_row(spool, row)
                     row_count += 1
-        yield spool, end, row_count
+                else:
+                    rejected += 1
+        if rejected:
+            log.warning(
+                "load: rejected %d %s row(s) without a date or dated outside %s..%s",
+                rejected, table, window_start, window_end,
+            )
+        yield spool, row_count, rejected
 
 
 def _load_partition(
@@ -190,7 +219,20 @@ def _load_partition(
     clustering_fields: list[str] | None,
     labels: Mapping[str, str],
     timeout_seconds: float,
+    before_submit: Callable[[], None] | None = None,
 ) -> int:
+    from pmax_pack.extract import RowSpool
+
+    if isinstance(rows, RowSpool):
+        # The extraction spool is NDJSON already; upload it as it is
+        # instead of parsing every line and writing a second file.
+        return _load_file(
+            client, _partition_decorator(table_ref, partition_date), rows.file, schema,
+            write_disposition=write_disposition, partition_field=partition_field,
+            clustering_fields=clustering_fields, labels=labels,
+            timeout_seconds=timeout_seconds, row_count=len(rows),
+            before_submit=before_submit,
+        )
     with TemporaryFile(mode="w+b") as spool:
         row_count = 0
         for row in rows:
@@ -201,6 +243,7 @@ def _load_partition(
             write_disposition=write_disposition, partition_field=partition_field,
             clustering_fields=clustering_fields, labels=labels,
             timeout_seconds=timeout_seconds, row_count=row_count,
+            before_submit=before_submit,
         )
 
 
@@ -304,13 +347,24 @@ def flush_staged(
     before_swap: Callable[[], None] | None = None,
     chunk: str = "daily",
     stage: str = "load",
+    location: str = "EU",
+    window_end: date | None = None,
+    rejected: dict[str, int] | None = None,
 ) -> int:
     """Land and atomically replace each fact range; pool entity snapshots too.
 
     Group references to spools, never merged row dictionaries. The replacement
-    ends at max(fetched day, staged day), preserving empty-day and trailing-day
-    behavior. Callers must finish every required account before calling this.
-    Permanent landing DDL stays outside the transaction, with DROP after COMMIT.
+    covers the requested window: ``window_end`` when given, else the latest
+    staged key (extraction keys fact spools by the end it requested). A row
+    dated outside the window is rejected, never a reason to widen the delete
+    range; ``rejected`` receives the count per fact table, zero
+    included. Callers must finish every required account before calling
+    this. Permanent landing DDL stays outside the transaction, with DROP after
+    COMMIT. ``before_swap`` runs before every replacement, fact swap or entity
+    partition, so a run whose lease was taken over replaces nothing.
+    The ``entities_customer`` partition marks a snapshot day complete for the
+    entity models, so it is written last and only after every other write
+    succeeded: a partial load leaves no complete day behind.
     """
     if storage not in {"window", "incremental"}:
         raise ValueError("storage must be window or incremental")
@@ -328,16 +382,33 @@ def flush_staged(
             grouped.setdefault(table, []).append((day, rows))
     if not grouped:
         return 0
-    ensure_dataset(client, project, dataset, location="EU")
+    ensure_dataset(client, project, dataset, location=location)
     clock = now_fn or (lambda: datetime.now(timezone.utc))
-    renew_lock = Lock()
+
+    def check_lease() -> None:
+        # The Lease serialises its own checks and writes across workers.
+        if before_swap is not None:
+            before_swap()
+
+    def load_entity(table: str, rows: Any, spec: TableSpec, day: date) -> int:
+        return _load_partition(
+            client, f"{project}.{dataset}.{table}", rows, spec.fields, day,
+            write_disposition, spec.partition_field, spec.clustering_fields,
+            labels, timeout_seconds, before_submit=check_lease,
+        )
 
     def load_fact(table: str, by_day: list, spec: TableSpec, target: Any) -> int:
         target_ref = f"{project}.{dataset}.{table}"
         landing_ref = f"{project}.{dataset}.{_landing_name(table, run_id, chunk)}"
-        with _fact_file(by_day, window_start) as (spool, end, row_count):
-            if end < window_start:
-                return 0
+        end = window_end if window_end is not None else max(day for day, _ in by_day)
+        if end < window_start:
+            return 0
+        with _fact_file(by_day, window_start, end, table) as (
+            spool, row_count, rejected_count,
+        ):
+            if rejected is not None:
+                # One worker per fact table: no two workers share a key.
+                rejected[table] = rejected.get(table, 0) + rejected_count
             landing = bigquery.Table(landing_ref, schema=spec.fields)
             landing.time_partitioning = bigquery.TimePartitioning(
                 type_=bigquery.TimePartitioningType.DAY, field=spec.partition_field,
@@ -354,15 +425,12 @@ def flush_staged(
                 clustering_fields=spec.clustering_fields, labels=labels,
                 timeout_seconds=timeout_seconds, row_count=row_count,
             )
-        # A shared Lease has mutable generation state. Serialize its conditional
-        # renewal, then check the wall clock immediately before submitting DML.
-        with renew_lock:
-            if before_swap is not None:
-                before_swap()
-            if storage == "window" and clock().astimezone(timezone.utc).date() > as_of:
-                raise RuntimeError(
-                    f"UTC-date rule: refusing {table} swap after as_of {as_of}"
-                )
+        # Check the lease, then the wall clock, immediately before the DML.
+        check_lease()
+        if storage == "window" and clock().astimezone(timezone.utc).date() > as_of:
+            raise RuntimeError(
+                f"UTC-date rule: refusing {table} swap after as_of {as_of}"
+            )
         run_query(
             client, _swap_sql(
                 target_ref, landing_ref, spec, window_mode=storage == "window",
@@ -374,30 +442,65 @@ def flush_staged(
         return 2
 
     # Complete fallible metadata work before workers can consume any spool.
-    targets = {
-        table: ensure_table(client, table_specs[table], project=project, dataset=dataset)
+    # The per-table metadata calls run side by side in the load pool
+    # (they were 17 calls in a row); every one finishes before a load starts,
+    # and the first failure in table order is the one raised, as before.
+    lookups = {
+        table: _LOAD_POOL.submit(
+            ensure_table, client, table_specs[table], project=project, dataset=dataset,
+        )
         for table in grouped
     }
+    targets = {}
+    lookup_failure = None
+    try:
+        for table, lookup in lookups.items():
+            try:
+                targets[table] = lookup.result()
+            except Exception as exc:
+                lookup_failure = lookup_failure or exc
+    except RunTerminated:
+        # SIGTERM: queued lookups never start and running ones stop before
+        # their next call; nothing waits for them here.
+        for lookup in lookups.values():
+            lookup.cancel()
+        raise
+    if lookup_failure is not None:
+        raise lookup_failure
+
+    def drain(futures: list) -> int:
+        total = 0
+        failure = None
+        try:
+            for future in futures:
+                try:
+                    total += future.result()
+                except Exception as exc:
+                    failure = failure or exc
+        except RunTerminated:
+            # SIGTERM: queued loads never start, running ones stop before
+            # their next submission, and nothing waits for them here.
+            for future in futures:
+                future.cancel()
+            raise
+        if failure is not None:
+            raise failure
+        return total
+
     futures = []
+    markers = []
     for table, by_day in grouped.items():
         spec = table_specs[table]
         target = targets[table]
         if spec.partition_field == "snapshot_date":
             for day, rows in by_day:
-                futures.append(_LOAD_POOL.submit(
-                    _load_partition, client, f"{project}.{dataset}.{table}", rows,
-                    spec.fields, day, write_disposition, spec.partition_field,
-                    spec.clustering_fields, labels, timeout_seconds,
-                ))
+                if table == COMPLETE_SNAPSHOT_MARKER:
+                    markers.append((table, rows, spec, day))
+                    continue
+                futures.append(_LOAD_POOL.submit(load_entity, table, rows, spec, day))
         else:
             futures.append(_LOAD_POOL.submit(load_fact, table, by_day, spec, target))
-    total = 0
-    failure = None
-    for future in futures:
-        try:
-            total += future.result()
-        except Exception as exc:
-            failure = failure or exc
-    if failure is not None:
-        raise failure
-    return total
+    total = drain(futures)
+    return total + drain([
+        _LOAD_POOL.submit(load_entity, *marker) for marker in markers
+    ])

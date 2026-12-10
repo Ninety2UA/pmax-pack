@@ -35,6 +35,13 @@ TRUTH_MEASURES = (
     "impressions", "clicks", "cost", "conversions", "conversions_value",
     "all_conversions", "all_conversions_value",
 )
+# asset_performance and campaign_truth publish from the performance marts;
+# their former copy marts are retired. Every other table has its own mart.
+SOURCE_MART = {
+    **{table: f"mart_{table}" for table in TABLES},
+    "asset_performance": "mart_performance_asset",
+    "campaign_truth": "mart_performance_campaign",
+}
 
 
 def _measures(table: str) -> tuple[str, ...]:
@@ -43,18 +50,8 @@ def _measures(table: str) -> tuple[str, ...]:
     return TRUTH_MEASURES if table == "campaign_truth" else PERFORMANCE_MEASURES
 
 
-def _read_columns(columns: list[str]) -> str:
-    """Read fixture UTC instants without DuckDB's optional zoned-Python dependency."""
-    return ", ".join(
-        "observed_through AT TIME ZONE 'UTC' AS observed_through"
-        if column == "observed_through" else column
-        for column in columns
-    )
-
-
 def _snapshot(connection: duckdb.DuckDBPyConnection, table: str) -> list[tuple]:
-    columns = [row[0] for row in connection.execute(f"DESCRIBE {table}").fetchall()]
-    return connection.execute(f"SELECT {_read_columns(columns)} FROM {table} ORDER BY ALL").fetchall()
+    return connection.execute(f"SELECT * FROM {table} ORDER BY ALL").fetchall()
 
 
 def _grain(manifest: Manifest, config: Any, ctx: Any, table: str) -> list[str]:
@@ -103,14 +100,6 @@ def _insert_rows(connection: duckdb.DuckDBPyConnection, table: str, rows: list[d
 
 
 
-def test_insert_empty_rows_preserves_fixture_table() -> None:
-    with duckdb.connect() as connection:
-        connection.execute("CREATE TABLE empty_batch (value BIGINT)")
-        connection.execute("INSERT INTO empty_batch VALUES (7)")
-        _insert_rows(connection, "empty_batch", [])
-        assert connection.execute("SELECT value FROM empty_batch").fetchall() == [(7,)]
-
-
 def _source_rows(connection: duckdb.DuckDBPyConnection, table: str, as_of: date) -> list[dict]:
     """Distinguish dimension columns and rows while retaining duplicate source grains."""
     schema = connection.execute(f"DESCRIBE mart_{table}").fetchall()
@@ -144,10 +133,35 @@ def _source_rows(connection: duckdb.DuckDBPyConnection, table: str, as_of: date)
                 row.update(cohort_day=7, is_window_rung=False, window_days=45,
                            cohort_counting="arp_calendar" if table == "cohort_asset" else "google_lag")
             result.append(row)
-            if sample == 1:
-                # Duplicate a complete source grain so reporting must still SUM.
-                result.append(dict(row))
+    # No duplicate source grain: publish copies rows without grouping,
+    # because the HARD key checks prove one row per key before publish runs.
     return result
+
+
+def _create_retired_oracle_marts(connection: duckdb.DuckDBPyConnection) -> None:
+    """Rebuild the two retired copy marts as input for the archived views only.
+
+    The archived v_asset_performance and v_campaign_truth read these names. They
+    are derived here exactly as the retired marts were (a copy of the asset mart,
+    and the NETWORK rows of the campaign mart with unprefixed measures), so the
+    retired views stay an independent grain and ratio oracle.
+    """
+    connection.execute(
+        "CREATE TABLE mart_asset_performance AS SELECT * FROM mart_performance_asset"
+    )
+    connection.execute("""
+        CREATE TABLE mart_campaign_truth AS
+        SELECT date, account_id, campaign_id, campaign_name, campaign_status,
+          ad_network_type, network_impressions AS impressions,
+          network_clicks AS clicks, network_cost AS cost,
+          network_conversions AS conversions,
+          network_conversions_value AS conversions_value,
+          network_all_conversions AS all_conversions,
+          network_all_conversions_value AS all_conversions_value,
+          currency_code, attribute_provenance, run_id
+        FROM mart_performance_campaign
+        WHERE metric_basis = 'NETWORK'
+    """)
 
 
 @pytest.fixture
@@ -159,9 +173,18 @@ def reporting_fixture():
         connection.execute("SET TimeZone = 'UTC'")
         sources = {}
         for table in TABLES:
+            if SOURCE_MART[table] != f"mart_{table}":
+                continue
             execute_reporting_step(connection, manifest, config, ctx, f"mart_{table}")
             sources[table] = _source_rows(connection, table, ctx.as_of)
             _insert_rows(connection, f"mart_{table}", sources[table])
+        sources["asset_performance"] = sources["performance_asset"]
+        sources["campaign_truth"] = [
+            {**row, **{measure: row[f"network_{measure}"] for measure in TRUTH_MEASURES}}
+            for row in sources["performance_campaign"]
+            if row["metric_basis"] == "NETWORK"
+        ]
+        _create_retired_oracle_marts(connection)
         initialize_reporting_tables(connection, manifest, config, ctx)
         yield connection, manifest, config, ctx, sources
 
@@ -196,7 +219,7 @@ def test_reporting_reconciles_all_90_complete_days_and_additive_measures(reporti
         dimensions.append("cohort_counting")
     expected = _expected_rows(manifest, config, ctx, table, sources[table])
     columns = dimensions + list(_measures(table))
-    rows = connection.execute(f"SELECT {_read_columns(columns)}, as_of, run_id FROM {table}").fetchall()
+    rows = connection.execute(f"SELECT {', '.join(columns)}, as_of, run_id FROM {table}").fetchall()
     assert len(rows) == len(expected) == 270
     actual = {row[:len(dimensions)]: list(row[len(dimensions):-2]) for row in rows}
     assert actual == expected
@@ -258,10 +281,12 @@ def test_publish_is_one_explicit_transaction_and_reporting_only(reporting_fixtur
         assert {item.name for item in statement.this.expressions} >= {"as_of", "run_id"}
     for table in TABLES:
         ddl = _step(manifest, table)
-        source = _step(manifest, f"mart_{table}")
+        source = _step(manifest, SOURCE_MART[table])
         assert ddl.partition_field == source.partition_field
         assert ddl.clustering_fields == source.clustering_fields
         rendered = render(ddl, config, ctx).lower()
+        # Partition expiration and a required partition filter are BigQuery
+        # table options with no DuckDB counterpart, so the DDL text is read.
         assert "expiration" not in rendered
         assert "require_partition_filter" not in rendered
 
@@ -283,7 +308,7 @@ def test_asset_reasons_uses_distinct_flattened_alias(reporting_fixture) -> None:
         if item.alias == "asset_primary_status_reasons_text"
     )
     assert flattened.this.find(exp.ArrayToString) is not None
-    assert {item.name for item in query.args["group"].expressions} >= {"asset_primary_status_reasons_text"}
+    assert query.args.get("group") is None
 
 
 @pytest.mark.parametrize("table", ("cohort_campaign", "cohort_asset_group", "cohort_asset"))
@@ -385,3 +410,35 @@ def test_explicit_inserts_tolerate_trailing_column_and_flatten_asset_reasons(rep
             "SELECT DISTINCT asset_primary_status_reasons_text FROM asset_performance",
         ).fetchall()
     } == expected_reasons
+
+
+def test_campaign_truth_publishes_only_network_rows(reporting_fixture) -> None:
+    """campaign_truth reads the campaign mart, so it must keep NETWORK rows only.
+
+    In production a non-NETWORK row has NULL network columns, but a day with
+    only per-action rows would still add a campaign_truth row of NULL totals.
+    These rows carry values, so only the metric_basis filter keeps the totals.
+    """
+    connection, manifest, config, ctx, sources = reporting_fixture
+    extra = [
+        dict(row, metric_basis=basis, conversion_action_id=7)
+        for row in sources["performance_campaign"][:3]
+        for basis in ("CONVERSION_ACTION", "PRIMARY")
+    ]
+    _insert_rows(connection, "mart_performance_campaign", extra)
+    execute_reporting_step(connection, manifest, config, ctx, "publish_reporting")
+    expected = _expected_rows(manifest, config, ctx, "campaign_truth", sources["campaign_truth"])
+    for index, measure in enumerate(TRUTH_MEASURES):
+        total = sum(values[index] for values in expected.values())
+        assert connection.execute(f"SELECT SUM({measure}) FROM campaign_truth").fetchone()[0] == total
+    assert connection.execute("SELECT COUNT(*) FROM campaign_truth").fetchone()[0] == 270
+
+
+def test_asset_performance_is_published_from_the_asset_mart(reporting_fixture) -> None:
+    """asset_performance totals equal the performance_asset totals by measure."""
+    connection, manifest, config, ctx, _ = reporting_fixture
+    execute_reporting_step(connection, manifest, config, ctx, "publish_reporting")
+    for measure in PERFORMANCE_MEASURES:
+        published = connection.execute(f"SELECT SUM({measure}) FROM asset_performance").fetchone()[0]
+        performance = connection.execute(f"SELECT SUM({measure}) FROM performance_asset").fetchone()[0]
+        assert published == performance

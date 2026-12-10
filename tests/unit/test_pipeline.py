@@ -109,7 +109,7 @@ def test_lease_held_exits_skipped_before_any_stage(bq_client, storage_client):
         r for t, r in events if t == "runs" and r.get("event") == "STARTED"
     ]
     assert started == []
-    # Round-2 F1: the loser writes nothing to storage. The holder's lease
+    # The loser writes nothing to storage. The holder's lease
     # object body and generation are byte-identical to its acquire.
     assert storage_client.store["lease.json"] == holder_entry
 
@@ -186,8 +186,10 @@ def test_successful_stages_write_started_success_and_renew_lease(
     assert exits[-1]["status"] == "SUCCESS"
     assert exits[-1]["stage_reached"] == "load"
     assert "lease.json" not in storage_client.store
-    assert gens == [2, 3]
-    assert expiries[1] > expiries[0]
+    # Stage starts inside the write throttle only check ownership: one object
+    # write per few seconds at most (Cloud Storage allows one per second).
+    assert gens == [1, 1]
+    assert expiries[1] == expiries[0]
     event_ts = [
         r["event_ts"]
         for t, r in _events(bq_client)
@@ -214,26 +216,20 @@ def test_stages_by_mode_literal_ordered_lists_match_packet_table():
         "load",
         "observe",
         "backfill",
-        "score",
-        "lag",
-        "cohort",
+        "build",
         "validate",
         "publish",
         "report",
     )
     assert STAGES_BY_MODE["rebuild"] == (
-        "score",
-        "lag",
-        "cohort",
+        "build",
         "validate",
         "publish",
         "report",
     )
     assert STAGES_BY_MODE["backfill"] == (
         "backfill",
-        "score",
-        "lag",
-        "cohort",
+        "build",
         "validate",
         "publish",
         "report",
@@ -246,17 +242,13 @@ def test_stages_by_mode_literal_ordered_lists_match_packet_table():
         "load",
         "observe",
         "backfill",
-        "score",
-        "lag",
-        "cohort",
+        "build",
         "validate",
         "publish",
         "report",
     ]
     assert list(stages_for_mode("rebuild")) == [
-        "score",
-        "lag",
-        "cohort",
+        "build",
         "validate",
         "publish",
         "report",
@@ -364,7 +356,8 @@ def test_bound_backfill_preserves_resolved_union_and_reports_plan_accounts(
     assert captured["plan_accounts"] == [account_a]
     assert captured["lease"] is lease
     assert result == {"load_path_jobs": 4, "plan_accounts": [account_a],
-                      "pending_before": 1, "pending_after": 0}
+                      "pending_before": 1, "pending_after": 0,
+                      "rejected_rows": {}}
 
 
 def test_probe_and_report_write_no_ledger_events(bq_client, storage_client):
@@ -589,7 +582,8 @@ def test_runtime_accounting_counts_pooled_queries_loads_exports_and_ledger(
         _export_partition(
             client, project=PROJECT, raw_dataset="pmax_raw",
             report_bucket="report-bucket", account_id=ACCOUNT,
-            observed_date=ctx.as_of, timeout_seconds=30, labels={},
+            observed_date=ctx.as_of, run_id=ctx.run_id, timeout_seconds=30,
+            labels={},
             maximum_bytes_billed=100,
         )
         ledger._query("SELECT 'ledger'")
@@ -966,3 +960,219 @@ def test_instrumented_query_default_config_has_cap_and_labels(bq_client):
         "app": "pmax", "env": "ci", "run_id": "guard-run", "stage": "report",
     }
     assert accounting.snapshot("report")["total_jobs"] == 1
+
+
+# --- run engine: takeover, SIGTERM and exit rows ---
+
+
+def test_lease_lost_between_stages_stops_before_the_next_stage(
+    bq_client, storage_client, storage_store
+):
+    """A takeover during one stage fails the run at the next renewal."""
+    from pmax_pack.ledger import LeaseLost
+
+    ledger, lease = _harness(bq_client, storage_client)
+    ran: list[str] = []
+
+    def taken_over(ctx: RunContext) -> None:
+        ran.append("extract")
+        # Another run rewrites the object, as a takeover after expiry would.
+        storage_client.bucket("report-bucket").blob("lease.json").upload_from_string(
+            json.dumps({"run_id": "thief"}),
+            if_generation_match=storage_store["lease.json"]["generation"],
+        )
+
+    with pytest.raises(LeaseLost):
+        run_stages(
+            [
+                Stage("extract", taken_over),
+                Stage("load", lambda c: ran.append("load")),
+                Stage("observe", lambda c: ran.append("observe")),
+            ],
+            _ctx(), ledger, lease, now_fn=lambda: NOW,
+        )
+    assert ran == ["extract"]
+    exits = [r for t, r in _events(bq_client) if t == "runs" and r["event"] == "EXITED"]
+    assert exits[-1]["status"] == "FAILED"
+    assert exits[-1]["stage_reached"] == "load"
+    # The thief's lease survives: release is conditional on our generation.
+    assert "thief" in storage_store["lease.json"]["data"]
+
+
+def test_run_terminated_writes_exit_row_and_releases_before_any_failure_hook(
+    bq_client, storage_client
+):
+    """SIGTERM unwinds through FAILED rows and the release, no report wait."""
+    from pmax_pack.runner import RunTerminated
+
+    ledger, lease = _harness(bq_client, storage_client)
+    hooks: list[BaseException] = []
+
+    def terminated(ctx: RunContext) -> None:
+        raise RunTerminated("terminated by SIGTERM (cancel or task timeout)")
+
+    with pytest.raises(RunTerminated):
+        run_stages(
+            [Stage("score", terminated), Stage("lag", lambda c: None)],
+            _ctx(), ledger, lease, now_fn=lambda: NOW, on_failure=hooks.append,
+        )
+    assert hooks == []
+    events = _events(bq_client)
+    failed = [r for t, r in events if t == "stages" and r["status"] == "FAILED"]
+    assert [r["stage"] for r in failed] == ["score"]
+    exits = [r for t, r in events if t == "runs" and r["event"] == "EXITED"]
+    assert exits[-1]["status"] == "FAILED"
+    assert exits[-1]["stage_reached"] == "score"
+    assert "SIGTERM" in exits[-1]["error"]
+    assert "lease.json" not in storage_client.store
+    assert [r["event"] for t, r in events if t == "lease_events"][-1] == "RELEASED"
+
+
+def test_run_terminated_in_prepare_writes_exit_row_and_releases(
+    bq_client, storage_client
+):
+    from pmax_pack.runner import RunTerminated
+
+    ledger, lease = _harness(bq_client, storage_client)
+
+    def prepare(ctx: RunContext) -> None:
+        raise RunTerminated("terminated by SIGTERM (cancel or task timeout)")
+
+    with pytest.raises(RunTerminated):
+        run_stages([Stage("score", lambda c: None)], _ctx(), ledger, lease,
+                   now_fn=lambda: NOW, prepare=prepare)
+    exits = [r for t, r in _events(bq_client) if t == "runs" and r["event"] == "EXITED"]
+    assert exits[-1]["status"] == "FAILED"
+    assert exits[-1]["stage_reached"] is None
+    assert "lease.json" not in storage_client.store
+
+
+def test_load_stage_checks_the_lease_and_passes_the_requested_end(
+    monkeypatch, bq_client, storage_client, storage_store
+):
+    """The nightly load verifies ownership before replacing raw."""
+    from pmax_pack.ledger import LeaseLost
+    from pmax_pack.pipeline import bind_load_stage
+
+    _, lease = _harness(bq_client, storage_client)
+    assert lease.acquire("r1", "run", NOW)
+    seen: dict = {}
+
+    def flush(*args, **kwargs):
+        seen.update(kwargs)
+        kwargs["before_swap"]()
+        return 2
+
+    monkeypatch.setattr("pmax_pack.loader.sweep_landing_tables", lambda *a, **k: 0)
+    monkeypatch.setattr("pmax_pack.loader.flush_staged", flush)
+    stage = bind_load_stage(
+        bq_client=object(), staging={}, project=PROJECT, dataset="pmax_raw",
+        now_fn=lambda: NOW, lease=lease,
+    )
+    ctx = _ctx()
+    assert stage.fn(ctx) == {"load_path_jobs": 2, "rejected_rows": {}}
+    assert seen["window_end"] == ctx.window_end
+    storage_store["lease.json"]["generation"] += 1
+    with pytest.raises(LeaseLost, match="taken over"):
+        stage.fn(ctx)
+
+
+class _UnfinishedLedger:
+    def __init__(self, rows, fail: bool = False):
+        self.rows = rows
+        self.fail = fail
+        self.exits: list[dict] = []
+
+    def unfinished_runs(self):
+        if self.fail:
+            raise RuntimeError("ops dataset unavailable")
+        return self.rows
+
+    def run_exited(self, **kwargs):
+        self.exits.append(kwargs)
+
+
+def test_close_unfinished_runs_closes_only_runs_that_cannot_be_running():
+    """The next run writes the exit row a killed run never wrote."""
+    from types import SimpleNamespace
+
+    from pmax_pack.pipeline import close_unfinished_runs
+
+    def row(run_id: str, hours: float) -> dict:
+        return {
+            "run_id": run_id, "mode": "run", "status": "RUNNING",
+            "as_of_date": date(2026, 8, 25), "accounts_configured": [1234567890],
+            "accounts_resolved": [1234567890], "window_start": date(2026, 5, 27),
+            "window_end": date(2026, 8, 25), "image_digest": "sha256:abc",
+            "credential_fingerprint": "deadbeef0123", "checkpoint_hash": "hash1",
+            "event_ts": NOW - timedelta(hours=hours),
+        }
+
+    ledger = _UnfinishedLedger([
+        row("crashed", 8), row("stale", 26), row("other-live", 1), row("r1", 0),
+    ])
+    lease = SimpleNamespace(crashed_run={"run_id": "crashed"})
+    closed = close_unfinished_runs(ledger, _ctx(), lease, lambda: NOW)
+    assert closed == ["crashed", "stale"]
+    assert [e["run_id"] for e in ledger.exits] == ["crashed", "stale"]
+    assert all(e["status"] == "FAILED" for e in ledger.exits)
+    assert all(e["error"] == "ended without an exit row; closed by run r1" for e in ledger.exits)
+    assert ledger.exits[0]["as_of_date"] == date(2026, 8, 25)
+
+
+def test_close_unfinished_runs_never_fails_the_run():
+    from types import SimpleNamespace
+
+    from pmax_pack.pipeline import close_unfinished_runs
+
+    ledger = _UnfinishedLedger([], fail=True)
+    assert close_unfinished_runs(
+        ledger, _ctx(), SimpleNamespace(crashed_run=None), lambda: NOW,
+    ) == []
+
+
+@pytest.mark.parametrize("stage_name", ["load", "backfill"])
+def test_rejected_counts_survive_a_later_failure_and_reach_the_stage_detail(
+    monkeypatch, stage_name,
+):
+    """Both stages record rejected rows; a table that loaded before
+    a later one failed keeps its count for the report."""
+    from types import SimpleNamespace
+
+    from pmax_pack.pipeline import bind_backfill_stage, bind_load_stage
+
+    def partial(*args, **kwargs):
+        kwargs["rejected"]["volume_campaign"] = 3
+        raise RuntimeError("a later table failed")
+
+    shared: dict[str, int] = {"conv_campaign": 1}
+    if stage_name == "load":
+        monkeypatch.setattr("pmax_pack.loader.sweep_landing_tables", lambda *a, **k: 0)
+        monkeypatch.setattr("pmax_pack.loader.flush_staged", partial)
+        stage = bind_load_stage(
+            bq_client=object(), staging={}, project=PROJECT, dataset="pmax_raw",
+            now_fn=lambda: NOW, rejected_rows=shared,
+        )
+    else:
+        monkeypatch.setattr("pmax_pack.extract.run_backfill", partial)
+        monkeypatch.setattr(
+            "pmax_pack.extract.backfill_plan", lambda *a, **k: SimpleNamespace(pending=[]),
+        )
+        stage = bind_backfill_stage(
+            config=object(), ledger=object(), fetcher=object(), bq_client=object(),
+            loaded_at_fn=lambda: NOW, lease=object(), rejected_rows=shared,
+        )
+    with pytest.raises(RuntimeError, match="later table"):
+        stage.fn(_ctx())
+    assert shared == {"conv_campaign": 1, "volume_campaign": 3}
+
+    def clean(*args, **kwargs):
+        kwargs["rejected"]["volume_campaign"] = 2
+        return 1
+
+    monkeypatch.setattr(
+        "pmax_pack.loader.flush_staged" if stage_name == "load"
+        else "pmax_pack.extract.run_backfill", clean,
+    )
+    assert stage.fn(_ctx())["rejected_rows"] == {"volume_campaign": 2}
+    assert shared["volume_campaign"] == 5

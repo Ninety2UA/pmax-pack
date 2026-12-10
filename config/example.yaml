@@ -32,6 +32,7 @@ looker_service_agents: []
 tolerances:
   campaign_reconciliation: 0.01
   asset_vs_campaign: 0.0
+  # Unused: no check reads it any more. Accepted so older config files load.
   cross_grain: 0.0
   parity: 0.01
 
@@ -41,6 +42,8 @@ timezone_override: "Europe/Berlin"
 deployment:
   project: your-project-id
   region: europe-west1
+  # BigQuery location of every dataset phase 20 creates; separate from the Cloud Run region.
+  bigquery_location: EU
 
 datasets:
   raw: pmax_raw

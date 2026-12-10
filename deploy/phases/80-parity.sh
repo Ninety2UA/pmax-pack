@@ -1,9 +1,22 @@
 #!/usr/bin/env bash
 # Real-data parity is operator-run only. CI never reaches this phase.
 
+PARITY_ACCOUNT="${PMAX_PARITY_ACCOUNT:-${ACCOUNTS_CSV%%,*}}"
+PARITY_DATE="${PMAX_PARITY_DATE:-$RUN_DAY}"
+# Before any cloud call, parity proves this deployment only for one of its configured accounts.
+case ",$ACCOUNTS_CSV," in
+  *",$PARITY_ACCOUNT,"*) [[ -n "$PARITY_ACCOUNT" ]] || die "parity account is empty" ;;
+  *) die "parity account $PARITY_ACCOUNT is not in the configured accounts" ;;
+esac
+
 # Check live labels, retaining only pack values and a count of other keys.
 # Never persist foreign label values, dataset metadata, or access entries.
-RESOURCE_LABELS="$(uv run python - "$CONFIG_LOCAL" "$PLAN" <<'PY'
+# Phase 20 set the dataset and bucket labels earlier in this pass and phase 50
+# deployed the job with its labels, but neither keeps a record: their exit codes
+# only say the write returned. These describes read the labels back and are the
+# one recorded proof, kept in the parity evidence that the RUNBOOK's Go/No-Go
+# table names for labels, so they stay.
+RESOURCE_LABELS="$(uv run python - "$CONFIG_LOCAL" "$PLAN" "$DATASETS_CSV" <<'PY'
 from datetime import datetime, timezone
 import json
 import shlex
@@ -21,7 +34,9 @@ result = {"datasets": {}, "buckets": {}, "jobs": {}}
 def labels(command: list[str], *, job: bool = False) -> dict:
     """Retain only the live labels from a resource describe response."""
     if plan:
-        print("PLAN  " + shlex.join(command), file=sys.stderr)
+        # Stdout is this capture's JSON; the shell prints these lines on its
+        # own stdout below, where every other phase's plan lines go.
+        result.setdefault("plan", []).append("PLAN  " + shlex.join(command))
         return {}
     response = subprocess.run(command, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, check=False)
@@ -40,9 +55,10 @@ def labels(command: list[str], *, job: bool = False) -> dict:
             "other_label_count": len(set(value) - {"app", "env"})}
 
 
-for dataset in dict.fromkeys(vars(config.datasets).values()):
+# The datasets phase 00 exported for phase 20 to create and label.
+for dataset in dict.fromkeys(sys.argv[3].split(",")):
     result["datasets"][dataset] = labels([
-        "bq", "show", "--dataset", f"--project_id={project}", "--format=json",
+        "bq", "--headless=true", f"--project_id={project}", "--format=json", "show", "--dataset",
         f"{project}:{dataset}",
     ])
 for bucket in (config.buckets.report_bucket, config.buckets.config_bucket):
@@ -58,9 +74,11 @@ result["observed_at"] = datetime.now(timezone.utc).isoformat()
 print(json.dumps(result))
 PY
 )" || die "parity resource label capture failed"
+if [[ "$PLAN" -eq 1 ]]; then
+  uv run python -c 'import json, sys; print("\n".join(json.loads(sys.argv[1]).get("plan", [])))' \
+    "$RESOURCE_LABELS"
+fi
 
-PARITY_ACCOUNT="${PMAX_PARITY_ACCOUNT:-${ACCOUNTS_CSV%%,*}}"
-PARITY_DATE="${PMAX_PARITY_DATE:-$RUN_DAY}"
 BT=$'\x60'
 printf 'LOCAL '
 printf '%q ' env "PMAX_CONFIG=$CONFIG_URI" \
@@ -73,13 +91,13 @@ printf -v PARITY_SQL \
   "SELECT run_id, status, detail FROM ${BT}%s.%s.stages${BT} WHERE run_id = 'parity-%s-%s' AND stage = 'parity' QUALIFY ROW_NUMBER() OVER (ORDER BY event_ts DESC) = 1" \
   "$PROJECT" "$DATASET_OPS" "$PARITY_ACCOUNT" "$PARITY_DATE"
 if [[ "$PLAN" -eq 1 ]]; then
-  print_command bq query --project_id="$PROJECT" --location=EU \
-    --use_legacy_sql=false --format=json "$PARITY_SQL"
+  print_command bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
+    --use_legacy_sql=false "$PARITY_SQL"
 else
   [[ "${PMAX_PARITY_LOCAL_CONFIRMED:-0}" == 1 ]] || \
     die "run the printed local parity command as $OPERATOR_IDENTITY, then set PMAX_PARITY_LOCAL_CONFIRMED=1"
-  PARITY_EVIDENCE="$(bq query --project_id="$PROJECT" --location=EU \
-    --use_legacy_sql=false --format=json "$PARITY_SQL")"
+  PARITY_EVIDENCE="$(bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
+    --use_legacy_sql=false "$PARITY_SQL")"
   PARITY_RUN_ID="parity-${PARITY_ACCOUNT}-${PARITY_DATE}"
   RECORD_DIR="$ROOT/deployments/$PROJECT"
   IMAGE_RECORD_KEY="${IMAGE_REF##*@}"
@@ -87,11 +105,14 @@ else
   PARITY_RECORD="$RECORD_DIR/parity-evidence-$IMAGE_RECORD_KEY.json"
   mkdir -p "$RECORD_DIR"
   # The operator checkout's installed package is the accepted authority for
-  # the packaged parity pins.
-  PACKAGED_PARITY_PINS="$(uv run python -c 'import json; from pmax_pack.parity import PARITY_API_VERSION, REFERENCE_COMMIT, reference_query_hash; print(json.dumps({"query_hash": reference_query_hash(), "reference_commit": REFERENCE_COMMIT, "api_version": PARITY_API_VERSION}))')"
+  # the packaged parity pins. The parity run records the validated config's
+  # api_version, so the expected pin comes from that config, not the default.
+  PACKAGED_PARITY_PINS="$(uv run python -c 'import json, sys; from pmax_pack.config import load_config; from pmax_pack.parity import REFERENCE_COMMIT, reference_query_hash; print(json.dumps({"query_hash": reference_query_hash(), "reference_commit": REFERENCE_COMMIT, "api_version": load_config(sys.argv[1]).api_version}))' "$CONFIG_LOCAL")"
+  VALIDATION_RECORD="$RECORD_DIR/signed-review-validation-$IMAGE_RECORD_KEY.json"
   uv run python - "$PARITY_EVIDENCE" "$IMAGE_REF" "$PARITY_RUN_ID" \
     "$PARITY_DATE" "$PARITY_RECORD" "${RUN_RECORD_PRESERVED:-0}" \
-    "$PACKAGED_PARITY_PINS" "$RESOURCE_LABELS" <<'PY'
+    "$PACKAGED_PARITY_PINS" "$RESOURCE_LABELS" "$VALIDATION_RECORD" \
+    "${FIRST_DEPLOY_CONTINUATION:-0}" <<'PY'
 from __future__ import annotations
 
 import json
@@ -125,6 +146,11 @@ for field in pin_fields:
         raise SystemExit(
             f"operator-run local parity {field} mismatch: expected {expected}, got {actual}"
         )
+# A SUCCESS row that compared nothing proves nothing.
+result = detail.get("result")
+matched = result.get("matched_metrics") if isinstance(result, dict) else None
+if type(matched) is not int or matched <= 0:
+    raise SystemExit("operator-run local parity compared no metrics (matched_metrics must be positive)")
 record = {
     "parity_run_id": expected_run_id,
     "date": sys.argv[4],
@@ -141,10 +167,36 @@ if path.exists() and preserve_existing:
         raise SystemExit(f"existing parity evidence is invalid: {exc}") from None
     if not isinstance(existing, dict) or existing.get("image_digest") != image_ref:
         raise SystemExit("existing parity evidence does not match current image")
-    existing.update({field: detail[field] for field in pin_fields})
-    existing["resource_labels"] = json.loads(sys.argv[8])
-    record = existing
-    print(f"preserving unvalidated parity evidence identity: {path}")
+    # A same-digest upgrade reuses the digest-keyed record of an earlier
+    # generation. An identity that an earlier signed review already validated
+    # is consumed: carrying it forward would make phase 85 demand that old
+    # parity instead of this generation's. A first-deployment continuation
+    # keeps its identity until phase 95 records completion (mirrors phase 70).
+    validated_parity_run_id = None
+    validation_path = Path(sys.argv[9])
+    if validation_path.exists():
+        try:
+            validation = json.loads(validation_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"existing review validation is invalid: {exc}") from None
+        if isinstance(validation, dict) and validation.get("validated") is True:
+            validated_parity_run_id = validation.get("parity_run_id")
+    first_deploy_continuation = sys.argv[10] == "1"
+    identity_consumed = (
+        validated_parity_run_id is not None
+        and existing.get("parity_run_id") == validated_parity_run_id
+        and not first_deploy_continuation
+    )
+    if identity_consumed:
+        print(
+            f"existing parity identity {existing.get('parity_run_id')} already validated "
+            f"by an earlier signed review; binding fresh parity {expected_run_id}"
+        )
+    else:
+        existing.update({field: detail[field] for field in pin_fields})
+        existing["resource_labels"] = json.loads(sys.argv[8])
+        record = existing
+        print(f"preserving unvalidated parity evidence identity: {path}")
 temporary = path.with_suffix(path.suffix + ".tmp")
 temporary.write_text(
     json.dumps(record, indent=2, sort_keys=True) + "\n",

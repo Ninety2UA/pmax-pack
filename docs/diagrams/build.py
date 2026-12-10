@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Build the README diagrams through the Excalidraw canvas REST API.
 
-The canvas frontend performs the image export. Its SVG exporter normally
+The canvas frontend performs the image export: every export request names
+`"renderer": "browser"`, because newer canvas servers otherwise render on the
+server and embed the whole TTF font instead. Its SVG exporter normally
 embeds a glyph-subsetted WOFF2 as a data URL. We verify that property on every
 SVG. If a canvas version omits it, set PMAX_EXCALIFONT_SOURCE to an Excalifont
 WOFF2 and ensure pyftsubset is on PATH; the fallback subsets the exact diagram
@@ -10,6 +12,12 @@ labels and injects that WOFF2 into the SVG. No external font fetch is allowed.
 The existing canvas is saved to a temporary JSON file and restored in a
 finally block. Diagram elements are generated from a compact grid: rectangles
 first, arrows last, with rectangle width derived from label length.
+
+`--excalidraw-only` writes only the editable .excalidraw scenes, offline: the
+arrows are routed the way the canvas routes them (centre to centre, clipped at
+each box with an 8 px gap), so an unchanged diagram comes out as the canvas
+wrote it, to within float rounding. The SVG and PNG images still need the
+canvas export.
 """
 
 from __future__ import annotations
@@ -77,6 +85,9 @@ class Diagram:
     name: str
     nodes: tuple[Node, ...]
     edges: tuple[Edge, ...]
+    # Column pitch; a diagram with a wider label than GRID_X - BOX_GAP allows
+    # sets its own, so the other diagrams keep their committed layout.
+    grid_x: int = GRID_X
 
 
 # Scene content also specifies the Excalidraw rendering.
@@ -111,18 +122,16 @@ DIAGRAMS = (
         (
             Node("api", "Google Ads API\nGAQL families A-D", 0, 0, "source"),
             Node("raw", "pmax_raw\nlanded source rows\n+ observation diary", 1, 0, "data"),
-            Node("staging", "Staging\nlatest row per key", 2, 0, "data"),
             Node("reporting", "pmax_reporting\nlast R full days\nadditive measures", 0, 1, "output"),
             Node("marts", "Additive marts\nperformance, cohorts\nentities and scores", 1, 1, "runtime"),
-            Node("intermediate", "Intermediate\ntyped history\nlineage + provenance", 2, 1, "data"),
+            Node("intermediate", "Intermediate\nlatest row per key\ntyped history + lineage", 2, 0, "data"),
             Node("looker", "Looker Studio\nSUM over SUM\nselected grain", 0, 2, "output"),
             Node("rules", "Explicit rules\nmapping", 1, 2, "control"),
             Node("reference", "Pinned pMaximizer\nreference + parity", 2, 2, "source"),
         ),
         (
             Edge("api", "raw"),
-            Edge("raw", "staging"),
-            Edge("staging", "intermediate"),
+            Edge("raw", "intermediate"),
             Edge("intermediate", "marts"),
             Edge("marts", "reporting"),
             Edge("reporting", "looker"),
@@ -163,7 +172,7 @@ DIAGRAMS = (
             Node("extract", "Extract + load\npooled GAQL\nlanding + swap", 1, 0, "source"),
             Node("observe", "Observe\nappend readings\n+ Avro copies", 2, 0, "data"),
             Node("validate", "Validate\nHARD failure stops\nbefore publish", 0, 1, "control"),
-            Node("transform", "Score, lag, cohort\nready dependencies\nrun concurrently", 1, 1, "runtime"),
+            Node("transform", "Build (score, lag, cohort)\nready dependencies\nrun concurrently", 1, 1, "runtime"),
             Node("backfill", "Backfill\nwindow: no chunks\nincremental: resume", 2, 1, "data"),
             Node("publish", "Publish\neight tables\none transaction", 0, 2, "runtime"),
             Node("report", "Report\nPASS or FAIL\nbudget + gaps", 1, 2, "output"),
@@ -180,6 +189,8 @@ DIAGRAMS = (
             Edge("validate", "report", True),
             Edge("report", "previous", True),
         ),
+        # "Build (score, lag, cohort)" is a 360 px box; 410 keeps BOX_GAP.
+        grid_x=410,
     ),
     Diagram(
         "storage-tiers",
@@ -213,7 +224,7 @@ DIAGRAMS = (
             Node("retention", "89: retention\noperator confirms\nvalue + deadline", 1, 1, "control"),
             Node("pass2", "Pass 2: pinned image\n85 signature check\n88 twin + probes", 2, 1, "runtime"),
             Node("rollback", "Rollback: pause\nclear expiry first\nrestore anchor shape", 1, 2, "control"),
-            Node("frozen", "Anchor runs\nreporting stays at\nlast candidate as_of", 2, 2, "data"),
+            Node("frozen", "Anchor runs\nrepublishes the\nrecorded as_of", 2, 2, "data"),
         ),
         (
             Edge("prepare", "pass1"),
@@ -328,12 +339,12 @@ def _label_height(label: str) -> int:
     return max(BOX_HEIGHT, len(label.splitlines()) * 28 + 32)
 
 
-def _box(node: Node) -> dict[str, Any]:
+def _box(node: Node, grid_x: int = GRID_X) -> dict[str, Any]:
     background, stroke = PALETTE[node.kind]
     return {
         "id": node.id,
         "type": "rectangle",
-        "x": ORIGIN_X + node.col * GRID_X,
+        "x": ORIGIN_X + node.col * grid_x,
         "y": ORIGIN_Y + node.row * GRID_Y,
         "width": _label_width(node.label),
         "height": _label_height(node.label),
@@ -366,7 +377,7 @@ def _arrow(index: int, edge: Edge) -> dict[str, Any]:
 
 
 def _elements(diagram: Diagram) -> list[dict[str, Any]]:
-    nodes = [_box(node) for node in diagram.nodes]
+    nodes = [_box(node, diagram.grid_x) for node in diagram.nodes]
     arrows = [_arrow(index, edge) for index, edge in enumerate(diagram.edges)]
     return nodes + arrows
 
@@ -671,6 +682,83 @@ def _inject_subset(svg: str, labels: str) -> str:
     return svg[: marker + 1] + style + svg[marker + 1 :]
 
 
+ARROW_GAP = 8.0
+
+
+def _border_distance(box: dict[str, Any], ux: float, uy: float) -> float:
+    """Distance from a box centre to its border along the unit vector."""
+    reaches = []
+    if ux:
+        reaches.append(float(box["width"]) / 2 / abs(ux))
+    if uy:
+        reaches.append(float(box["height"]) / 2 / abs(uy))
+    return min(reaches)
+
+
+def _route_arrows(elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Give each REST arrow the straight route the canvas computes for it."""
+    boxes = {str(e["id"]): e for e in elements if e.get("type") == "rectangle"}
+    routed = []
+    for element in elements:
+        if element.get("type") != "arrow":
+            routed.append(element)
+            continue
+        source = boxes[element["start"]["id"]]
+        target = boxes[element["end"]["id"]]
+        sx = source["x"] + source["width"] / 2
+        sy = source["y"] + source["height"] / 2
+        tx = target["x"] + target["width"] / 2
+        ty = target["y"] + target["height"] / 2
+        length = ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5
+        ux, uy = (tx - sx) / length, (ty - sy) / length
+        start = _border_distance(source, ux, uy) + ARROW_GAP
+        end = length - _border_distance(target, -ux, -uy) - ARROW_GAP
+        x0, y0 = sx + ux * start, sy + uy * start
+        x1, y1 = sx + ux * end - x0, sy + uy * end - y0
+        routed.append({**element, "x": _js_number(x0), "y": _js_number(y0),
+                       "points": [[0, 0], [_js_number(x1), _js_number(y1)]]})
+    return routed
+
+
+def _js_number(value: float) -> float | int:
+    # The canvas serializes whole numbers without a fraction, as JSON from JS does.
+    return int(value) if float(value).is_integer() else value
+
+
+def _write_scene(output_dir: Path, diagram: Diagram, native_elements: list[dict[str, Any]]) -> None:
+    envelope = {
+        "type": "excalidraw",
+        "version": 2,
+        "source": "pmax-pack",
+        "elements": native_elements,
+        "appState": {"viewBackgroundColor": "#ffffff", "exportBackground": True},
+        "files": {},
+    }
+    (output_dir / f"{diagram.name}.excalidraw").write_text(
+        json.dumps(envelope, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def offline_scene(diagram: Diagram) -> list[dict[str, Any]]:
+    """The native scene of one diagram, built without the canvas."""
+    elements = _route_arrows(_elements(diagram))
+    _qa_grid(diagram, elements)
+    return _native_scene_elements(elements)
+
+
+def build_scenes(output_dir: Path, names: list[str] | None = None) -> None:
+    known = {diagram.name for diagram in DIAGRAMS}
+    unknown = sorted(set(names or ()) - known)
+    if unknown:
+        raise CanvasError(f"unknown diagram(s): {', '.join(unknown)}")
+    for diagram in DIAGRAMS:
+        if names and diagram.name not in names:
+            continue
+        _write_scene(output_dir, diagram, offline_scene(diagram))
+        print(f"built {diagram.name}: excalidraw only (regenerate svg and png with the canvas)")
+
+
 def _write_diagram(
     base_url: str,
     output_dir: Path,
@@ -690,25 +778,14 @@ def _write_diagram(
     _qa_grid(diagram, scene_elements)
     native_elements = _native_scene_elements(scene_elements)
 
-    envelope = {
-        "type": "excalidraw",
-        "version": 2,
-        "source": "pmax-pack",
-        "elements": native_elements,
-        "appState": {"viewBackgroundColor": "#ffffff", "exportBackground": True},
-        "files": {},
-    }
-    (output_dir / f"{diagram.name}.excalidraw").write_text(
-        json.dumps(envelope, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    _write_scene(output_dir, diagram, native_elements)
 
     _health(base_url)
     svg_result = _request(
         base_url,
         "POST",
         "/api/export/image",
-        {"format": "svg", "background": True},
+        {"format": "svg", "background": True, "renderer": "browser"},
     )
     svg = _extract_image(svg_result, "svg")
     if "<svg" not in svg:
@@ -724,7 +801,7 @@ def _write_diagram(
         base_url,
         "POST",
         "/api/export/image",
-        {"format": "png", "background": True},
+        {"format": "png", "background": True, "renderer": "browser"},
     )
     try:
         png = base64.b64decode(_extract_image(png_result, "png"), validate=True)
@@ -814,8 +891,17 @@ def main() -> int:
         type=Path,
         default=Path(__file__).resolve().parent,
     )
+    parser.add_argument(
+        "--excalidraw-only",
+        nargs="*",
+        metavar="DIAGRAM",
+        help="write only the .excalidraw scenes offline (all, or the named diagrams)",
+    )
     args = parser.parse_args()
     try:
+        if args.excalidraw_only is not None:
+            build_scenes(args.output_dir.resolve(), args.excalidraw_only or None)
+            return 0
         build(args.canvas_url, args.output_dir.resolve())
     except CanvasError as error:
         print(f"build.py: {error}", file=sys.stderr)

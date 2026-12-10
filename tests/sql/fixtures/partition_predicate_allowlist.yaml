@@ -41,56 +41,44 @@ allowlist:
   build_int_performance_asset:
     sources: [pmax_marts.v_int_entities_asset, pmax_marts.v_int_entities_customer, pmax_marts.v_int_entities_conversion_action]
     reason: Entity joins select attributes from full snapshot history for each performance day.
-  int_lookback_windows:
-    sources: [pmax_marts.int_entities_conversion_action]
-    reason: Full action history resolves the window in force on each click day and pre-snapshot defaults.
   build_int_entities_campaign:
-    sources: [pmax_marts.int_complete_snapshot_days]
-    reason: int_complete_snapshot_days identifies complete campaign snapshots and the first complete day after a campaign was last observed.
+    sources: [pmax_marts.int_complete_snapshot_days, pmax_raw.entities_campaign]
+    reason: int_complete_snapshot_days identifies complete campaign snapshots and the first complete day after a campaign was last observed. The raw snapshot history up to the run day (an upper bound only) sets first-seen and last-seen.
   build_int_entities_asset_group:
-    sources: [pmax_marts.int_complete_snapshot_days]
-    reason: int_complete_snapshot_days identifies complete asset-group snapshots and the first complete day after an asset group was last observed.
+    sources: [pmax_marts.int_complete_snapshot_days, pmax_raw.entities_asset_group]
+    reason: int_complete_snapshot_days identifies complete asset-group snapshots and the first complete day after an asset group was last observed. The raw snapshot history up to the run day (an upper bound only) sets first-seen and last-seen.
   build_int_entities_asset:
-    sources: [pmax_marts.int_complete_snapshot_days, pmax_marts.stg_entities_asset_group_asset, pmax_marts.stg_entities_asset]
-    reason: int_complete_snapshot_days identifies complete days; stg_entities_asset_group_asset and stg_entities_asset supply link and attribute history for asset bounds and tombstones.
+    sources: [pmax_marts.int_complete_snapshot_days, pmax_raw.entities_asset, pmax_raw.entities_asset_group_asset]
+    reason: int_complete_snapshot_days identifies complete asset snapshots and the first complete day after an asset link was last observed. The raw snapshot history up to the run day (an upper bound only) sets first-seen and last-seen.
   build_int_entities_asset_group_signal:
-    sources: [pmax_marts.int_complete_snapshot_days]
-    reason: int_complete_snapshot_days identifies complete signal snapshots and the first complete day after an asset-group signal was last observed.
+    sources: [pmax_marts.int_complete_snapshot_days, pmax_raw.entities_asset_group_signal]
+    reason: int_complete_snapshot_days identifies complete signal snapshots and the first complete day after an asset-group signal was last observed. The raw snapshot history up to the run day (an upper bound only) sets first-seen and last-seen.
   build_int_entities_campaign_asset:
-    sources: [pmax_marts.int_complete_snapshot_days]
-    reason: int_complete_snapshot_days identifies complete campaign-asset snapshots and the first complete day after a campaign asset was last observed.
+    sources: [pmax_marts.int_complete_snapshot_days, pmax_raw.entities_campaign_asset]
+    reason: int_complete_snapshot_days identifies complete campaign-asset snapshots and the first complete day after a campaign asset was last observed. The raw snapshot history up to the run day (an upper bound only) sets first-seen and last-seen.
   build_int_entities_customer_asset:
     sources: [pmax_marts.int_complete_snapshot_days]
     reason: int_complete_snapshot_days joins customer assets on account and snapshot date to exclude incomplete customer-asset snapshots.
   build_int_entities_conversion_action:
-    sources: [pmax_marts.int_complete_snapshot_days]
-    reason: int_complete_snapshot_days identifies complete conversion-action snapshots and the first complete day after an action was last observed.
+    sources: [pmax_marts.int_complete_snapshot_days, pmax_raw.entities_conversion_action]
+    reason: int_complete_snapshot_days identifies complete conversion-action snapshots and the first complete day after an action was last observed. The raw snapshot history up to the run day (an upper bound only) sets first-seen and last-seen.
   build_int_entities_customer:
     sources: [pmax_marts.int_complete_snapshot_days]
-    reason: int_complete_snapshot_days limits customer bounds and current customer rows to complete snapshots.
+    reason: int_complete_snapshot_days limits current customer rows to complete snapshots.
 
-  int_observation_cells:
-    sources: [pmax_ops.first_snapshot]
-    reason: The once-written per-account first-run marker is keyed by account_id; its set_at partition is not knowable to the reader.
+  build_int_lookback_windows:
+    sources: [pmax_marts.int_entities_conversion_action]
+    reason: Each click date takes the action settings of the snapshot in force on it, so the whole action history up to the run day is read (an upper bound only).
+
+  build_int_observation_cells:
+    sources: [pmax_ops.first_snapshot, pmax_ops.stages]
+    reason: The once-written per-account first-run marker is keyed by account_id; its set_at partition is not knowable to the reader, and the observe success row that proves it is looked up near that set_at, however old.
   assert_required_tables_nonempty:
     sources: [pmax_ops.first_snapshot]
     reason: The once-written per-account first-run marker is keyed by account_id; its set_at partition is not knowable to the reader.
 
 # These are real warnings, not exemptions. The production test pins their exact
 # reader/source/alias/column set and requires a reason for each deferred fix.
-deferred_warnings:
-  - reader: mart_bp_campaign
-    source: pmax_marts.mart_entities_asset_group
-    alias: g
-    column: snapshot_date
-    reason: The USING join has no WHERE predicate on g.snapshot_date; the plan defers this bound.
-  - reader: mart_bp_asset_group
-    source: pmax_marts.mart_entities_campaign
-    alias: c
-    column: snapshot_date
-    reason: The USING join has no WHERE predicate on c.snapshot_date; the plan defers this bound.
-  - reader: mart_bp_extended
-    source: pmax_marts.mart_entities_asset_group
-    alias: g
-    column: snapshot_date
-    reason: The USING join has no WHERE predicate on g.snapshot_date; the plan defers this bound.
+# The set is empty: the three best-practice marts bound their joined
+# snapshot_date partitions.
+deferred_warnings: []

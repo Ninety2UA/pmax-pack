@@ -1,5 +1,4 @@
 -- step: transform
--- write_mode: {{ write_mode }}
 SELECT
   event_date,
   account_id,

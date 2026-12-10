@@ -13,10 +13,11 @@ if [[ "$PLAN" -eq 0 ]]; then
 fi
 
 SECRET_NAME="${SECRET_NAME:-pmax-google-ads}"
-if [[ "$PLAN" -eq 1 ]]; then
-  CANDIDATE_FINGERPRINT="PLAN_FINGERPRINT"
-else
-  capture_readonly CANDIDATE_FINGERPRINT uv run python - "$CREDENTIAL_FILE" <<'PY'
+
+# The first 12 hex digits of a file's SHA-256: the candidate file and every
+# decrypted secret version are compared through this one function.
+file_fingerprint() {
+  uv run python - "$1" <<'PY'
 from __future__ import annotations
 
 import hashlib
@@ -25,6 +26,25 @@ from pathlib import Path
 
 print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest()[:12])
 PY
+}
+
+# Fingerprint one secret version through a decrypted copy that is deleted on
+# every path before this returns.
+secret_version_fingerprint() {
+  local version="$1" copy="$WORK_DIR/$2" fingerprint status=0
+  gcloud secrets versions access "$version" --secret "$SECRET_NAME" \
+    --project="$PROJECT" --out-file="$copy" --quiet || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    fingerprint="$(file_fingerprint "$copy")" || status=$?
+  fi
+  rm -f "$copy"
+  [[ "$status" -eq 0 ]] || return "$status"
+  printf '%s\n' "$fingerprint"
+}
+if [[ "$PLAN" -eq 1 ]]; then
+  CANDIDATE_FINGERPRINT="PLAN_FINGERPRINT"
+else
+  capture_readonly CANDIDATE_FINGERPRINT file_fingerprint "$CREDENTIAL_FILE"
 fi
 if [[ "$PLAN" -eq 1 ]]; then
   print_command gcloud secrets describe "$SECRET_NAME" --project="$PROJECT" \
@@ -32,8 +52,8 @@ if [[ "$PLAN" -eq 1 ]]; then
   print_command gcloud secrets create "$SECRET_NAME" --project="$PROJECT" \
     --replication-policy=automatic --quiet
 else
-  if gcloud secrets describe "$SECRET_NAME" --project="$PROJECT" \
-    --format="value(name)" --quiet >/dev/null 2>&1; then
+  if resource_exists "secret $SECRET_NAME" gcloud secrets describe "$SECRET_NAME" \
+    --project="$PROJECT" --format="value(name)" --quiet; then
     echo "secret exists: $SECRET_NAME"
   else
     run_cmd gcloud secrets create "$SECRET_NAME" --project="$PROJECT" \
@@ -42,7 +62,9 @@ else
 fi
 
 PINNED_SECRET_VERSION=""
-if [[ "${UPGRADE:-0}" -eq 1 && "$PLAN" -eq 0 ]]; then
+# A first deploy resumed before phase 65 has no deployment record yet; it takes
+# the first-deploy path below.
+if [[ "${UPGRADE:-0}" -eq 1 && "${FIRST_DEPLOY_CONFIG_PENDING:-0}" -eq 0 && "$PLAN" -eq 0 ]]; then
   DEPLOYMENT_RECORD="$ROOT/deployments/$PROJECT/deployment.yaml"
   [[ -f "$DEPLOYMENT_RECORD" ]] || die "upgrade requires the private deployment record"
   capture_readonly PINNED_SECRET_VERSION uv run python - "$DEPLOYMENT_RECORD" "$SECRET_NAME" <<'PY'
@@ -61,24 +83,47 @@ if not version.isdigit():
     raise SystemExit("deployment record does not contain a numeric pinned secret version")
 print(version)
 PY
-  PINNED_SECRET_FILE="$WORK_DIR/pinned-secret.yaml"
-  gcloud secrets versions access "$PINNED_SECRET_VERSION" --secret "$SECRET_NAME" \
-    --project="$PROJECT" --out-file="$PINNED_SECRET_FILE" --quiet
-  capture_readonly PINNED_FINGERPRINT uv run python - "$PINNED_SECRET_FILE" <<'PY'
-from __future__ import annotations
+  PINNED_FINGERPRINT="$(secret_version_fingerprint "$PINNED_SECRET_VERSION" pinned-secret.yaml)" || \
+    die "could not read the pinned secret version"
+fi
 
-import hashlib
+# An aborted first deploy or rotation may already hold this credential in
+# a newer enabled version. Reuse the latest enabled version when its bytes
+# match the candidate instead of adding another copy.
+LATEST_ENABLED_VERSION=""
+LATEST_FINGERPRINT=""
+if [[ "$PLAN" -eq 1 ]]; then
+  print_command gcloud secrets versions list "$SECRET_NAME" --project="$PROJECT" \
+    --filter=state:ENABLED --format="value(name)" --quiet
+elif [[ -z "$PINNED_SECRET_VERSION" || "$CANDIDATE_FINGERPRINT" != "$PINNED_FINGERPRINT" ]]; then
+  ENABLED_VERSIONS="$(gcloud secrets versions list "$SECRET_NAME" --project="$PROJECT" \
+    --filter=state:ENABLED --format="value(name)" --quiet)" || \
+    die "could not list the enabled secret versions"
+  LATEST_ENABLED_VERSION="$(uv run python - "$ENABLED_VERSIONS" <<'PY'
 import sys
-from pathlib import Path
 
-print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest()[:12])
+numbers = []
+for line in sys.argv[1].splitlines():
+    number = line.strip().rsplit("/", 1)[-1]
+    if not number.isdigit():
+        raise SystemExit("secret version list has an unreadable name")
+    numbers.append(int(number))
+print(max(numbers) if numbers else "")
 PY
+)" || die "could not read the latest enabled secret version"
+  if [[ -n "$LATEST_ENABLED_VERSION" && "$LATEST_ENABLED_VERSION" != "$PINNED_SECRET_VERSION" ]]; then
+    LATEST_FINGERPRINT="$(secret_version_fingerprint "$LATEST_ENABLED_VERSION" latest-secret.yaml)" || \
+      die "could not read the latest enabled secret version"
+  fi
 fi
 
 if [[ -n "$PINNED_SECRET_VERSION" && "$CANDIDATE_FINGERPRINT" == "$PINNED_FINGERPRINT" ]]; then
   SECRET_VERSION="$PINNED_SECRET_VERSION"
   PINNED_CREDENTIAL_FINGERPRINT="$PINNED_FINGERPRINT"
   echo "candidate credential matches the pinned secret version; no version added"
+elif [[ -n "$LATEST_FINGERPRINT" && "$CANDIDATE_FINGERPRINT" == "$LATEST_FINGERPRINT" ]]; then
+  SECRET_VERSION="$LATEST_ENABLED_VERSION"
+  echo "candidate credential matches the latest enabled secret version; no version added"
 else
   capture_cmd SECRET_VERSION gcloud secrets versions add "$SECRET_NAME" \
     --project="$PROJECT" --data-file="$CREDENTIAL_FILE" \
@@ -90,19 +135,22 @@ fi
 if [[ "$PLAN" -eq 0 ]]; then
   SECRET_PROBE="$WORK_DIR/secret-probe.yaml"
   gcloud secrets versions access "$SECRET_VERSION" --secret "$SECRET_NAME" \
-    --project="$PROJECT" --out-file="$SECRET_PROBE" --quiet
+    --project="$PROJECT" --out-file="$SECRET_PROBE" --quiet || {
+    rm -f "$SECRET_PROBE"
+    die "could not read secret version $SECRET_VERSION for the probe"
+  }
   IFS=',' read -r -a _pmax_accounts <<<"$ACCOUNTS_CSV"
   uv run pmax-pack probe --credential-file "$SECRET_PROBE" \
-    --account "${_pmax_accounts[0]}" >/dev/null
-  capture_readonly PINNED_CREDENTIAL_FINGERPRINT uv run python - "$SECRET_PROBE" <<'PY'
-from __future__ import annotations
-
-import hashlib
-import sys
-from pathlib import Path
-
-print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest()[:12])
-PY
+    --account "${_pmax_accounts[0]}" >/dev/null || {
+    rm -f "$SECRET_PROBE"
+    die "secret version $SECRET_VERSION failed the credential probe"
+  }
+  PINNED_CREDENTIAL_FINGERPRINT="$(file_fingerprint "$SECRET_PROBE")" || {
+    rm -f "$SECRET_PROBE"
+    die "could not fingerprint secret version $SECRET_VERSION"
+  }
+  # The decrypted copy lives only for its probe.
+  rm -f "$SECRET_PROBE"
   [[ "$PINNED_CREDENTIAL_FINGERPRINT" == "$CANDIDATE_FINGERPRINT" ]] || \
     die "pinned secret fingerprint differs from the probed candidate"
 else

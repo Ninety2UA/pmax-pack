@@ -1,6 +1,7 @@
 [project]
 name = "pmax-pack"
-version = "0.1.0"
+# The latest release tag (docs/releases/); each release bumps it with the tag.
+version = "2.2.0"
 description = "Google Ads Performance Max data engine: gaarf extraction to BigQuery marts"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -10,10 +11,14 @@ dependencies = [
     "google-ads==31.4.0",
     "google-ads-api-report-fetcher==1.18.3",
     "google-cloud-bigquery==3.44.0",
-    "google-cloud-storage",
-    "pyyaml",
-    "jinja2",
-    "tenacity",
+    "google-cloud-storage>=3.13.1,<4",
+    "pyyaml>=6.0.3,<7",
+    "jinja2>=3.1.6,<4",
+    "tenacity>=9.1.4,<10",
+    # Imported directly by the package, so declared rather than inherited.
+    "python-dateutil>=2.9.0.post0,<3",
+    "google-api-core>=2.34.0,<3",
+    "grpcio>=1.83.0,<2",
 ]
 
 [project.scripts]
@@ -31,6 +36,11 @@ dev = [
     "pytest",
     "sqlglot",
     "pyyaml",
+]
+# The pull-request dependency audit runs the locked, hashed auditor from this
+# group; it is never installed into the image.
+audit = [
+    "pip-audit==2.10.1",
 ]
 
 [tool.hatch.build.targets.wheel]

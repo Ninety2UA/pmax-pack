@@ -1,7 +1,6 @@
 """Ledger, ops schema, lease, and checkpoint tests. Proof-first for U11-fix."""
 from __future__ import annotations
 
-import inspect
 import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -9,7 +8,8 @@ from pathlib import Path
 import pytest
 from google.api_core.exceptions import NotFound, PreconditionFailed
 
-from conftest import FakeBlob, FakeBQClient
+from fakes import CheckpointBQ
+from sql.harness import DuckDBQueryClient
 from pmax_pack.ledger import LEASE_BUDGET, Ledger, Lease
 from pmax_pack.redact import redact
 from pmax_pack.schema import OBSERVATION_TABLE, OPS_TABLES, TableSpec
@@ -231,6 +231,33 @@ def test_assertion_result_streams_hard_soft(bq_client):
     assert row["passed"] is False
 
 
+def test_assertion_results_share_one_streaming_insert(bq_client):
+    """One insert, each row with its own values; the event times step
+    in the order given, so a reader that sorts by event time and then by name
+    lists the checks in manifest order."""
+    ledger = _ledger(bq_client)
+    ledger.assertion_results("r1", [], now=NOW)
+    assert bq_client.inserts == []
+    ledger.assertion_results("r1", [
+        {"assertion": "z_first", "severity": "HARD", "passed": True,
+         "observed": 0, "expected": 0, "detail": None},
+        {"assertion": "a_second", "severity": "SOFT", "passed": False,
+         "observed": 3, "expected": None, "detail": "three rows"},
+    ], now=NOW)
+    assert len(bq_client.inserts) == 1
+    rows = bq_client.inserts[0][1]
+    assert [(r["assertion"], r["severity"], r["passed"], r["observed"],
+             r["expected"], r["detail"]) for r in rows] == [
+        ("z_first", "HARD", True, "0", "0", None),
+        ("a_second", "SOFT", False, "3", None, "three rows"),
+    ]
+    by_reader = sorted(rows, key=lambda r: (r["event_ts"], r["assertion"]))
+    assert [r["assertion"] for r in by_reader] == ["z_first", "a_second"]
+    first, second = (datetime.fromisoformat(r["event_ts"]) for r in rows)
+    assert second - first == timedelta(microseconds=1)
+    assert {r["run_id"] for r in rows} == {"r1"}
+
+
 def test_central_insert_redacts_free_text_canaries(bq_client):
     ledger = _ledger(bq_client)
     planted = _REFRESH_LINE()
@@ -303,39 +330,13 @@ def test_lease_event_streams_append_only_row(bq_client):
 # --- readers ---
 
 
-def test_latest_run_state_query_is_latest_per_run_id(bq_client):
-    ledger = _ledger(bq_client)
-    bq_client.query_rows = [{"run_id": "r1", "status": "RUNNING", "event": "STARTED"}]
-    state = ledger.latest_run_state("r1")
-    assert state["status"] == "RUNNING"
-    sql = bq_client.queries[0]
-    assert "pmax_ops.runs" in sql
-    assert "run_id" in sql
-    assert "ROW_NUMBER" in sql.upper() or "QUALIFY" in sql.upper()
-    assert "event_ts" in sql
-    assert "INSERT" not in sql.upper()
-    assert "UPDATE" not in sql.upper()
-    assert "DELETE" not in sql.upper()
-    assert "ORDER BY event_ts DESC" in sql
-    assert "CASE event WHEN 'EXITED' THEN 0 ELSE 1 END" in sql
-    config = bq_client.job_configs[0]
-    import pmax_pack.ledger as ledger_mod
-
-    assert config.maximum_bytes_billed == ledger_mod.DEFAULT_MAXIMUM_BYTES_BILLED
-    assert _params(config)["run_id"] == "r1"
-
-
 def test_unfinished_runs_query_filters_latest_running(bq_client):
     ledger = _ledger(bq_client)
     bq_client.query_rows = [{"run_id": "r9", "status": "RUNNING"}]
     rows = ledger.unfinished_runs()
     assert rows[0]["run_id"] == "r9"
-    sql = bq_client.queries[0]
-    assert "RUNNING" in sql
-    assert "ROW_NUMBER" in sql.upper() or "QUALIFY" in sql.upper()
-    assert "ORDER BY event_ts DESC" in sql
-    assert "CASE event WHEN 'EXITED' THEN 0 ELSE 1 END" in sql
-    assert "DATE(event_ts) >= @lookback_start" in sql
+    # Which runs count as unfinished is run in DuckDB in
+    # test_unfinished_runs_reads_the_ops_ledger_and_keeps_runs_still_running.
     config = bq_client.job_configs[0]
     import pmax_pack.ledger as ledger_mod
 
@@ -362,9 +363,6 @@ def test_checkpoint_written_under_different_hash_is_ignored(bq_client):
         required_families=FAMILIES,
     )
     assert pending == ["2026-06", "2026-07"]
-    sql = bq_client.queries[0]
-    assert "load_checkpoints" in sql
-    assert "account_id" in sql
 
 
 def test_hash_change_with_wall_past_chunk_reports_frozen(bq_client):
@@ -493,37 +491,29 @@ def test_pending_torn_write_a_b_only_leaves_month_pending(bq_client):
     assert pending == ["2026-06"]
 
 
-def test_latest_checkpoints_partition_includes_hash_so_a_history_survives(
-    bq_client,
-):
-    ledger = _ledger(bq_client)
-    bq_client.query_rows = [
-        {
-            "chunk": "2026-06",
-            "family": family,
-            "checkpoint_hash": "hash-a",
-            "completed_at": NOW,
-        }
-        for family in FAMILIES
-    ] + [
-        {
-            "chunk": "2026-06",
-            "family": family,
-            "checkpoint_hash": "hash-b",
-            "completed_at": NOW + timedelta(hours=1),
-        }
-        for family in FAMILIES
-    ]
-    pending = ledger.pending_chunks(
-        ACCOUNT,
-        wall_start=date(2023, 1, 1),
-        checkpoint_hash="hash-a",
-        configured_chunks=["2026-06"],
-        required_families=FAMILIES,
+def test_latest_checkpoints_partition_includes_hash_so_a_history_survives() -> None:
+    """A chunk completed under hash-a and later under hash-b is still
+    complete for hash-a: the latest checkpoint is taken per hash."""
+    client = DuckDBQueryClient()
+    client.connection.execute(
+        "CREATE TABLE load_checkpoints (account_id BIGINT, chunk VARCHAR, "
+        "family VARCHAR, checkpoint_hash VARCHAR, run_id VARCHAR, completed_at TIMESTAMP)"
     )
-    assert pending == []
-    sql = bq_client.queries[0]
-    assert "PARTITION BY account_id, chunk, family, checkpoint_hash" in sql
+    client.connection.execute("INSERT INTO load_checkpoints VALUES " + ", ".join(
+        f"({ACCOUNT}, '2026-06', '{family}', '{digest}', 'r', TIMESTAMP '{at}')"
+        for family in FAMILIES
+        for digest, at in (("hash-a", "2026-08-01 00:00:00"), ("hash-b", "2026-08-01 01:00:00"))
+    ))
+    ledger = Ledger(client, PROJECT, "pmax_ops", now_fn=lambda: NOW)
+    for digest in ("hash-a", "hash-b"):
+        assert ledger.pending_chunks(
+            ACCOUNT, wall_start=date(2023, 1, 1), checkpoint_hash=digest,
+            configured_chunks=["2026-06"], required_families=FAMILIES,
+        ) == []
+    assert ledger.pending_chunks(
+        ACCOUNT, wall_start=date(2023, 1, 1), checkpoint_hash="hash-c",
+        configured_chunks=["2026-06"], required_families=FAMILIES,
+    ) == ["2026-06"]
 
 
 def test_frozen_behind_wall_never_loaded_chunk_is_not_reported(bq_client):
@@ -569,12 +559,117 @@ def test_pending_and_frozen_issue_only_select_jobs_and_pin_query_count(
         configured_chunks=["2022-01", "2026-06"],
     )
     assert len(bq_client.queries) == 2
-    for sql in bq_client.queries:
-        stripped = sql.lstrip().upper()
-        assert stripped.startswith("SELECT")
-        assert "DELETE" not in stripped
-        assert "UPDATE" not in stripped
-        assert "MERGE" not in stripped
+    # The same two readers in DuckDB leave the checkpoint table as it was.
+    client = DuckDBQueryClient()
+    client.connection.execute(
+        "CREATE TABLE load_checkpoints (account_id BIGINT, chunk VARCHAR, "
+        "family VARCHAR, checkpoint_hash VARCHAR, run_id VARCHAR, completed_at TIMESTAMP)"
+    )
+    client.connection.execute(
+        f"INSERT INTO load_checkpoints VALUES ({ACCOUNT}, '2022-01', 'A', 'old-hash', 'r', "
+        "TIMESTAMP '2026-08-01 00:00:00')"
+    )
+    before = client.connection.execute("SELECT * FROM load_checkpoints").fetchall()
+    duck = Ledger(client, PROJECT, "pmax_ops", now_fn=lambda: NOW)
+    duck.pending_chunks(ACCOUNT, wall_start=date(2023, 7, 26), checkpoint_hash="new-hash",
+                        configured_chunks=["2022-01", "2026-06"], required_families=FAMILIES)
+    duck.frozen_chunks(ACCOUNT, wall_start=date(2023, 7, 26),
+                       configured_chunks=["2022-01", "2026-06"])
+    assert client.connection.execute("SELECT * FROM load_checkpoints").fetchall() == before
+
+
+class _OpsDatasetClient(DuckDBQueryClient):
+    """Runs the reader in DuckDB, keeping the ops dataset in the local table
+    name: a read of the same table in any other dataset meets a decoy."""
+
+    def query(self, sql, job_config=None, **kwargs):
+        return super().query(sql.replace(f"`{PROJECT}.pmax_ops.", "`ops__"), job_config, **kwargs)
+
+
+def test_unfinished_runs_reads_the_ops_ledger_and_keeps_runs_still_running():
+    client = _OpsDatasetClient()
+    for table, rows in (
+        ("ops__runs", [
+            ("r1", "STARTED", "RUNNING", "2026-08-25 03:00:00"),
+            ("r2", "STARTED", "RUNNING", "2026-08-25 03:00:00"),
+            ("r2", "EXITED", "SUCCESS", "2026-08-25 04:00:00"),
+            # Exit written in the same instant as the start: the exit is latest.
+            ("r4", "STARTED", "RUNNING", "2026-08-25 05:00:00"),
+            ("r4", "EXITED", "SUCCESS", "2026-08-25 05:00:00"),
+            # Older than the 14-day lookback.
+            ("r3", "STARTED", "RUNNING", "2026-08-01 03:00:00"),
+        ]),
+        # The same table name outside the ops dataset.
+        ("runs", [("r9", "STARTED", "RUNNING", "2026-08-25 03:00:00")]),
+    ):
+        client.connection.execute(
+            f"CREATE TABLE {table} (run_id VARCHAR, event VARCHAR, status VARCHAR, event_ts TIMESTAMP)")
+        client.connection.executemany(f"INSERT INTO {table} VALUES (?, ?, ?, ?)", rows)
+    ledger = Ledger(client, PROJECT, "pmax_ops", now_fn=lambda: NOW)
+    before = client.connection.execute("SELECT * FROM ops__runs ORDER BY ALL").fetchall()
+    assert [row["run_id"] for row in ledger.unfinished_runs()] == ["r1"]
+    # The reader only reads.
+    assert client.connection.execute("SELECT * FROM ops__runs ORDER BY ALL").fetchall() == before
+
+
+def test_first_snapshot_success_counts_only_near_the_marker():
+    """The observe success of a marker's run proves it only from one day before
+    the marker was set to two days after; the first proven marker wins."""
+    client = DuckDBQueryClient()
+    client.connection.execute(
+        "CREATE TABLE first_snapshot (account_id BIGINT, first_snapshot_date DATE, "
+        "run_id VARCHAR, set_at TIMESTAMP)"
+    )
+    client.connection.execute(
+        "CREATE TABLE stages (run_id VARCHAR, stage VARCHAR, status VARCHAR, "
+        "account_id BIGINT, event_ts TIMESTAMP)"
+    )
+    client.connection.execute(
+        "INSERT INTO first_snapshot VALUES "
+        f"({ACCOUNT}, DATE '2026-08-01', 'run-early-success', TIMESTAMP '2026-08-01 04:00:00'), "
+        f"({ACCOUNT}, DATE '2026-08-02', 'run-late-success', TIMESTAMP '2026-08-02 04:00:00'), "
+        f"({ACCOUNT}, DATE '2026-08-03', 'run-proven', TIMESTAMP '2026-08-03 04:00:00')"
+    )
+    client.connection.execute(
+        "INSERT INTO stages VALUES "
+        f"('run-early-success', 'observe', 'SUCCESS', {ACCOUNT}, TIMESTAMP '2026-07-31 03:00:00'), "
+        f"('run-late-success', 'observe', 'SUCCESS', {ACCOUNT}, TIMESTAMP '2026-08-04 05:00:00'), "
+        f"('run-proven', 'observe', 'SUCCESS', {ACCOUNT}, TIMESTAMP '2026-08-05 03:59:00')"
+    )
+    ledger = Ledger(client, PROJECT, "pmax_ops", now_fn=lambda: NOW)
+    assert ledger.first_snapshot_date(ACCOUNT) == date(2026, 8, 3)
+
+
+def test_first_snapshot_marker_is_proven_by_the_run_level_success_row():
+    """A success row without an account id is the run-level row, written once
+    every account of the run succeeded. It proves the run's marker, as it does
+    in the cohort SQL; another run's row, another account's row of the same
+    run and a failed run-level row do not."""
+    client = DuckDBQueryClient()
+    client.connection.execute(
+        "CREATE TABLE first_snapshot (account_id BIGINT, first_snapshot_date DATE, "
+        "run_id VARCHAR, set_at TIMESTAMP)"
+    )
+    client.connection.execute(
+        "CREATE TABLE stages (run_id VARCHAR, stage VARCHAR, status VARCHAR, "
+        "account_id BIGINT, event_ts TIMESTAMP)"
+    )
+    client.connection.execute(
+        "INSERT INTO first_snapshot VALUES "
+        f"({ACCOUNT}, DATE '2026-07-30', 'run-other-account', TIMESTAMP '2026-07-30 04:00:00'), "
+        f"({ACCOUNT}, DATE '2026-08-01', 'run-failed', TIMESTAMP '2026-08-01 04:00:00'), "
+        f"({ACCOUNT}, DATE '2026-08-02', 'run-level', TIMESTAMP '2026-08-02 04:00:00')"
+    )
+    client.connection.execute(
+        "INSERT INTO stages VALUES "
+        f"('run-other-account', 'observe', 'SUCCESS', {int(ACCOUNT) + 1}, "
+        "TIMESTAMP '2026-07-30 04:01:00'), "
+        "('run-failed', 'observe', 'FAILED', NULL, TIMESTAMP '2026-08-01 04:01:00'), "
+        "('run-other', 'observe', 'SUCCESS', NULL, TIMESTAMP '2026-08-01 04:02:00'), "
+        "('run-level', 'observe', 'SUCCESS', NULL, TIMESTAMP '2026-08-02 04:01:00')"
+    )
+    ledger = Ledger(client, PROJECT, "pmax_ops", now_fn=lambda: NOW)
+    assert ledger.first_snapshot_date(ACCOUNT) == date(2026, 8, 2)
 
 
 def test_first_snapshot_date_reader_sql(bq_client):
@@ -583,21 +678,102 @@ def test_first_snapshot_date_reader_sql(bq_client):
     got = ledger.first_snapshot_date(ACCOUNT)
     assert got == date(2026, 8, 1)
     sql = bq_client.queries[0]
-    assert "first_snapshot" in sql
-    assert "account_id" in sql
-    assert "INNER JOIN" in sql
-    assert "stages" in sql
-    assert "s.run_id = f.run_id" in sql
-    assert "s.account_id = f.account_id" in sql
-    assert (
-        "s.event_ts >= TIMESTAMP(DATE_SUB(CURRENT_DATE(), INTERVAL 37 MONTH))" in sql
+    # No window that rolls with today's date: a property of the text, which an
+    # execution shows only for the dates its rows hold. Which success row
+    # proves a marker is run in DuckDB in the tests around this one.
+    assert "CURRENT_DATE" not in sql
+
+
+def test_first_snapshot_marker_older_than_37_months_keeps_its_proof():
+    """A marker whose observe success is years old is still found, so the
+    reader never answers None and lets a new marker dated today be written."""
+    client = DuckDBQueryClient()
+    client.connection.execute(
+        "CREATE TABLE first_snapshot (account_id BIGINT, first_snapshot_date DATE, "
+        "run_id VARCHAR, set_at TIMESTAMP)"
     )
-    assert "s.stage = 'observe'" in sql
-    assert "s.status = 'SUCCESS'" in sql
+    client.connection.execute(
+        "CREATE TABLE stages (run_id VARCHAR, stage VARCHAR, status VARCHAR, "
+        "account_id BIGINT, event_ts TIMESTAMP)"
+    )
+    client.connection.execute(
+        "INSERT INTO first_snapshot VALUES "
+        f"({ACCOUNT}, DATE '2022-01-02', 'run-old', TIMESTAMP '2022-01-02 04:00:00'), "
+        f"({ACCOUNT}, DATE '2022-01-05', 'run-orphan', TIMESTAMP '2022-01-05 04:00:00')"
+    )
+    client.connection.execute(
+        "INSERT INTO stages VALUES "
+        f"('run-old', 'observe', 'SUCCESS', {ACCOUNT}, TIMESTAMP '2022-01-02 04:00:05')"
+    )
+    ledger = Ledger(client, PROJECT, "pmax_ops", now_fn=lambda: NOW)
+    assert ledger.first_snapshot_date(ACCOUNT) == date(2022, 1, 2)
+
+
+def test_checkpoint_readers_ask_only_for_their_chunks_and_hash_with_unchanged_answers():
+    """The reader filters by chunk (and hash for pending) in SQL; the
+    answers equal the ones computed from the account's whole history."""
+    client = DuckDBQueryClient()
+    client.connection.execute(
+        "CREATE TABLE load_checkpoints (account_id BIGINT, chunk VARCHAR, "
+        "family VARCHAR, checkpoint_hash VARCHAR, run_id VARCHAR, completed_at TIMESTAMP)"
+    )
+    history = [
+        ("2022-01", "A", "old-hash"), ("2022-02", "A", "new-hash"),
+        ("2026-05", "A", "new-hash"), ("2026-05", "B", "new-hash"),
+        ("2026-05", "C", "new-hash"), ("2026-05", "D", "new-hash"),
+        ("2026-06", "A", "new-hash"),
+        ("2026-06", "B", "old-hash"), ("2026-06", "C", "new-hash"),
+        ("2026-07", "A", "old-hash"), ("2026-07", "B", "old-hash"),
+        ("2026-07", "C", "old-hash"), ("2026-08", "A", "new-hash"),
+    ]
+    values = ", ".join(
+        f"({ACCOUNT}, '{chunk}', '{family}', '{digest}', 'r', TIMESTAMP '2026-08-01 00:00:00')"
+        for chunk, family, digest in history
+    )
+    client.connection.execute(f"INSERT INTO load_checkpoints VALUES {values}")
+    client.connection.execute(
+        f"INSERT INTO load_checkpoints VALUES ({int(ACCOUNT) + 1}, '2026-07', 'A', "
+        "'new-hash', 'r', TIMESTAMP '2026-08-01 00:00:00')"
+    )
+    queries = []
+    original = client.query
+
+    def recording(sql, job_config=None):
+        queries.append((sql, {p.name for p in job_config.query_parameters}))
+        return original(sql, job_config=job_config)
+
+    client.query = recording
+    ledger = Ledger(client, PROJECT, "pmax_ops", now_fn=lambda: NOW)
+    configured = ["2022-01", "2022-02", "2026-05", "2026-06", "2026-07"]
+    wall = date(2023, 7, 26)
+    pending = ledger.pending_chunks(ACCOUNT, wall, "new-hash", configured, FAMILIES)
+    frozen = ledger.frozen_chunks(ACCOUNT, wall, configured)
+
+    have: dict[str, set[str]] = {}
+    for chunk, family, digest in history:
+        if digest == "new-hash":
+            have.setdefault(chunk, set()).add(family)
+    open_chunks = [c for c in configured if c >= "2023-07"]
+    assert pending == [c for c in open_chunks if not set(FAMILIES) <= have.get(c, set())]
+    assert pending == ["2026-06", "2026-07"]
+    assert frozen == ["2022-01", "2022-02"]
+    (pending_sql, pending_params), (frozen_sql, frozen_params) = queries
+    # The answers above match the whole history either way; only the text
+    # shows that the chunk and hash filters run in BigQuery, which keeps the
+    # rows it returns to the asked chunks.
+    assert "chunk IN UNNEST(@chunks)" in pending_sql
+    assert "checkpoint_hash = @checkpoint_hash" in pending_sql
+    assert pending_params == {"account_id", "chunks", "checkpoint_hash"}
+    assert "chunk IN UNNEST(@chunks)" in frozen_sql
+    assert frozen_params == {"account_id", "chunks"}
+    # Nothing open, or nothing behind the wall: no query at all.
+    assert ledger.pending_chunks(ACCOUNT, wall, "new-hash", ["2022-01"], FAMILIES) == []
+    assert ledger.frozen_chunks(ACCOUNT, wall, ["2026-07"]) == []
+    assert len(queries) == 2
 
 
 def test_default_clock_samples_fresh_per_event(bq_client):
-    """Round-2 F2: with now omitted, the injected now_fn is sampled fresh
+    """With now omitted, the injected now_fn is sampled fresh
     at every event write (distinct, increasing event_ts)."""
     ticks = iter(
         datetime(2026, 8, 26, 12, 0, 0, i * 1000, tzinfo=timezone.utc)
@@ -615,14 +791,33 @@ def test_default_clock_samples_fresh_per_event(bq_client):
     assert all("." in s for s in stamps)
 
 
-def test_first_snapshot_docstrings_record_success_gated_write_once():
-    date_doc = " ".join((Ledger.first_snapshot_date.__doc__ or "").split())
-    set_doc = Ledger.set_first_snapshot.__doc__ or ""
-    assert "observed_date equals this account's first valid snapshot date" in date_doc
-    assert "orphaned marker cannot bind a seed" in date_doc
-    assert "earliest-per-key" in date_doc
-    assert "serialized by the lease" in set_doc
-    assert "earliest-wins" in set_doc
+def test_first_snapshot_reader_takes_each_accounts_earliest_proved_marker():
+    """Of two markers with an observe success, the reader answers the earlier
+    one, and another account's earlier marker does not count."""
+    client = DuckDBQueryClient()
+    client.connection.execute(
+        "CREATE TABLE first_snapshot (account_id BIGINT, first_snapshot_date DATE, "
+        "run_id VARCHAR, set_at TIMESTAMP)"
+    )
+    client.connection.execute(
+        "CREATE TABLE stages (run_id VARCHAR, stage VARCHAR, status VARCHAR, "
+        "account_id BIGINT, event_ts TIMESTAMP)"
+    )
+    other = int(ACCOUNT) + 1
+    client.connection.execute(
+        "INSERT INTO first_snapshot VALUES "
+        f"({ACCOUNT}, DATE '2026-08-05', 'run-late', TIMESTAMP '2026-08-05 04:00:00'), "
+        f"({ACCOUNT}, DATE '2026-08-02', 'run-early', TIMESTAMP '2026-08-02 04:00:00'), "
+        f"({other}, DATE '2026-07-01', 'run-other', TIMESTAMP '2026-07-01 04:00:00')"
+    )
+    client.connection.execute(
+        "INSERT INTO stages VALUES "
+        f"('run-late', 'observe', 'SUCCESS', {ACCOUNT}, TIMESTAMP '2026-08-05 04:00:05'), "
+        f"('run-early', 'observe', 'SUCCESS', {ACCOUNT}, TIMESTAMP '2026-08-02 04:00:05'), "
+        f"('run-other', 'observe', 'SUCCESS', {other}, TIMESTAMP '2026-07-01 04:00:05')"
+    )
+    ledger = Ledger(client, PROJECT, "pmax_ops", now_fn=lambda: NOW)
+    assert ledger.first_snapshot_date(ACCOUNT) == date(2026, 8, 2)
 
 
 # --- lease ---
@@ -826,86 +1021,6 @@ def test_tests_directory_has_no_private_project_id():
     assert hits == []
 
 
-def test_conftest_fakes_have_no_catch_all_kwargs():
-    for fn in (
-        FakeBQClient.insert_rows_json,
-        FakeBQClient.query,
-        FakeBlob.upload_from_string,
-        FakeBlob.download_as_text,
-        FakeBlob.reload,
-        FakeBlob.delete,
-    ):
-        kinds = [p.kind for p in inspect.signature(fn).parameters.values()]
-        assert inspect.Parameter.VAR_KEYWORD not in kinds
-    insert_params = list(inspect.signature(FakeBQClient.insert_rows_json).parameters)
-    assert insert_params[1:3] == ["table", "json_rows"]
-    query_params = list(inspect.signature(FakeBQClient.query).parameters)
-    assert query_params[1:3] == ["query", "job_config"]
-
-
-class CheckpointBQ:
-    """Execute production checkpoint SQL locally, including the reset transaction."""
-
-    def __init__(self):
-        import duckdb
-        self.connection = duckdb.connect(config={"threads": 1})
-        self.connection.execute("""
-            CREATE TABLE load_checkpoints (
-                account_id BIGINT, chunk VARCHAR, family VARCHAR,
-                checkpoint_hash VARCHAR, run_id VARCHAR, completed_at TIMESTAMP
-            );
-            CREATE TABLE stages (
-                run_id VARCHAR, stage VARCHAR, status VARCHAR, account_id BIGINT,
-                detail VARCHAR, error VARCHAR, event_ts TIMESTAMP
-            );
-        """)
-        self.queries = []
-        self.job_configs = []
-        self.metadata_reads = []
-        self.streaming_buffer = None
-        self.query_error = None
-
-    def get_table(self, table):
-        from types import SimpleNamespace
-        self.metadata_reads.append(table)
-        return SimpleNamespace(streaming_buffer=self.streaming_buffer)
-
-    def insert_rows_json(self, table, rows):
-        name = table.rsplit(".", 1)[-1]
-        for row in rows:
-            columns = ", ".join(row)
-            placeholders = ", ".join("?" for _ in row)
-            self.connection.execute(
-                f"INSERT INTO {name} ({columns}) VALUES ({placeholders})", list(row.values()),
-            )
-        return []
-
-    def query(self, sql, job_config=None):
-        import re
-        from sqlglot import transpile
-        from types import SimpleNamespace
-        self.queries.append(sql)
-        self.job_configs.append(job_config)
-        if self.query_error is not None:
-            raise self.query_error
-        localized = re.sub(r"`[^`]+\.([A-Za-z_][A-Za-z0-9_]*)`", r'"\1"', sql)
-        for param in job_config.query_parameters:
-            value = param.value
-            literal = str(value) if isinstance(value, int) else "'" + str(value).replace("'", "''") + "'"
-            localized = re.sub(r"@" + param.name + r"\b", lambda m: literal, localized)
-        rows = []
-        try:
-            for statement in transpile(localized, read="bigquery", write="duckdb"):
-                cursor = self.connection.execute(statement)
-                columns = [column[0] for column in cursor.description]
-                rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
-        except Exception:
-            if "BEGIN TRANSACTION" in sql:
-                self.connection.execute("ROLLBACK")
-            raise
-        return SimpleNamespace(result=lambda: rows)
-
-
 def test_checkpoint_reset_deletes_all_hashes_for_only_one_account_chunk():
     import json
     client = CheckpointBQ()
@@ -925,8 +1040,8 @@ def test_checkpoint_reset_deletes_all_hashes_for_only_one_account_chunk():
     assert event[:4] == ("reset-run", "checkpoint_reset", "SUCCESS", 101)
     assert json.loads(event[4]) == {"chunk": "2026-07"}
     assert client.metadata_reads == ["example-project.pmax_ops.load_checkpoints"]
-    reset = next(sql for sql in client.queries if "DELETE FROM" in sql)
-    assert "BEGIN TRANSACTION" in reset and "COMMIT TRANSACTION" in reset
+    # That the delete and its event commit together is run in
+    # test_checkpoint_reset_rolls_back_if_event_cannot_be_recorded.
 
 
 def test_checkpoint_reset_rolls_back_if_event_cannot_be_recorded():
@@ -963,7 +1078,7 @@ def test_checkpoint_reset_classifies_streaming_buffer_bad_request(monkeypatch, a
     ledger.checkpoint_done(101, "2026-07", "A", "current", "load")
     error = BadRequest("UPDATE or DELETE would affect rows in the streaming buffer")
     if at_result:
-        def fail_result():
+        def fail_result(timeout=None):
             raise error
         monkeypatch.setattr(client, "query", lambda *a, **k: SimpleNamespace(result=fail_result))
     else:
@@ -975,26 +1090,200 @@ def test_checkpoint_reset_classifies_streaming_buffer_bad_request(monkeypatch, a
     assert client.connection.execute("SELECT COUNT(*) FROM stages").fetchone()[0] == 0
 
 
-@pytest.mark.parametrize("method", ["latest", "unfinished", "snapshot", "pending", "frozen", "reset"])
+@pytest.mark.parametrize("method", ["unfinished", "snapshot", "pending", "frozen", "reset"])
 def test_every_ledger_query_has_runtime_labels(bq_client, method):
     from types import SimpleNamespace
     from pmax_pack.labels import label_value
     run_id = "Run / With Spaces"
     ledger = Ledger(bq_client, "example-project", "pmax_ops", env="ci", run_id=run_id)
     bq_client.tables["example-project.pmax_ops.load_checkpoints"] = SimpleNamespace(streaming_buffer=None)
-    if method == "latest":
-        ledger.latest_run_state(run_id)
-    elif method == "unfinished":
+    if method == "unfinished":
         ledger.unfinished_runs()
     elif method == "snapshot":
         ledger.first_snapshot_date(101)
     elif method == "pending":
         ledger.pending_chunks(101, date(2023, 7, 1), "hash", ["2026-07"], ("A",))
     elif method == "frozen":
-        ledger.frozen_chunks(101, date(2023, 7, 1), ["2026-07"])
+        # A chunk behind the wall, else the reader has nothing to ask.
+        ledger.frozen_chunks(101, date(2023, 7, 1), ["2022-01"])
     else:
         ledger.reset_checkpoint(101, "2026-07", run_id)
     assert len(bq_client.job_configs) == 1
     assert bq_client.job_configs[0].labels == {
         "app": "pmax", "env": "ci", "run_id": label_value(run_id), "stage": "checkpoint",
     }
+
+
+# --- Bounded lease, read-only ownership check, bounded ledger reads ---
+
+
+def test_renew_extends_the_expiry_and_throttles_object_writes(
+    storage_client, storage_store,
+):
+    """A renewal extends by the budget (a 24 hour first run is not taken over);
+    inside the write throttle it only checks ownership (Cloud Storage limit)."""
+    lease = Lease(storage_client, "report-bucket", "lease.json")
+    assert lease.acquire("run-a", "run", NOW)
+    generation = storage_store["lease.json"]["generation"]
+    lease.renew(NOW + timedelta(seconds=1))
+    assert storage_store["lease.json"]["generation"] == generation
+    lease.renew(NOW + timedelta(hours=5))
+    body = json.loads(storage_store["lease.json"]["data"])
+    assert body["expires_at"] == (NOW + timedelta(hours=5) + LEASE_BUDGET["run"]).isoformat()
+    assert storage_store["lease.json"]["generation"] == generation + 1
+
+
+@pytest.mark.parametrize("left", [timedelta(0), Lease.WRITE_MARGIN - timedelta(seconds=1)])
+def test_renew_and_verify_refuse_inside_the_write_margin(storage_client, left):
+    """A write that starts after a passing check cannot outlive the lease."""
+    from pmax_pack.ledger import LeaseLost
+
+    lease = Lease(storage_client, "report-bucket", "lease.json")
+    assert lease.acquire("run-a", "parity", NOW)
+    at = NOW + LEASE_BUDGET["parity"] - left
+    with pytest.raises(LeaseLost, match="write margin"):
+        lease.renew(at)
+    with pytest.raises(LeaseLost, match="write margin"):
+        lease.verify(at)
+
+
+def test_drain_keeps_the_lease_briefly_instead_of_deleting_it(
+    storage_client, storage_store,
+):
+    lease = Lease(storage_client, "report-bucket", "lease.json")
+    assert lease.acquire("run-a", "run", NOW)
+    lease.drain(NOW + timedelta(hours=1))
+    body = json.loads(storage_store["lease.json"]["data"])
+    assert body["expires_at"] == (NOW + timedelta(hours=1) + Lease.DRAIN).isoformat()
+    assert body["run_id"] == "run-a"
+
+
+def test_verify_reads_without_writing(storage_client, storage_store):
+    lease = Lease(storage_client, "report-bucket", "lease.json")
+    assert lease.acquire("run-a", "run", NOW)
+    generation = storage_store["lease.json"]["generation"]
+    lease.verify(NOW + timedelta(hours=1))
+    assert storage_store["lease.json"]["generation"] == generation
+
+
+@pytest.mark.parametrize("lost", ["taken_over", "deleted", "expired"])
+def test_verify_refuses_a_lease_this_run_no_longer_owns(
+    storage_client, storage_store, lost,
+):
+    from pmax_pack.ledger import LeaseLost
+
+    lease = Lease(storage_client, "report-bucket", "lease.json")
+    assert lease.acquire("run-a", "run", NOW)
+    now = NOW + timedelta(hours=1)
+    if lost == "taken_over":
+        storage_store["lease.json"]["generation"] += 1
+    elif lost == "deleted":
+        del storage_store["lease.json"]
+    else:
+        now = NOW + LEASE_BUDGET["run"]
+    with pytest.raises(LeaseLost):
+        lease.verify(now)
+
+
+def test_ledger_reads_carry_a_job_and_wait_timeout(bq_client):
+    from pmax_pack.ledger import LEDGER_QUERY_TIMEOUT_SECONDS
+
+    ledger = _ledger(bq_client)
+    ledger.unfinished_runs()
+    assert int(bq_client.job_configs[0].job_timeout_ms) == LEDGER_QUERY_TIMEOUT_SECONDS * 1000
+    assert bq_client.query_jobs[0].result_timeouts == [LEDGER_QUERY_TIMEOUT_SECONDS]
+
+
+# --- the lease reader used by a live retention apply and the stale-run sweep ---
+
+
+def _lease_object(storage_store, **body) -> None:
+    storage_store["lease.json"] = {"data": json.dumps(body), "generation": 4}
+
+
+def test_live_lease_holder_names_the_run_of_an_unexpired_lease(storage_client, storage_store):
+    from pmax_pack.ledger import live_lease_holder
+
+    _lease_object(storage_store, run_id="run-a", expires_at=(NOW + timedelta(hours=1)).isoformat())
+    assert live_lease_holder(storage_client, "report-bucket", "lease.json", NOW) == "run-a"
+    _lease_object(storage_store, run_id="run-a", expires_at=(NOW - timedelta(minutes=1)).isoformat())
+    assert live_lease_holder(storage_client, "report-bucket", "lease.json", NOW) is None
+    del storage_store["lease.json"]
+    assert live_lease_holder(storage_client, "report-bucket", "lease.json", NOW) is None
+
+
+@pytest.mark.parametrize("run_id", [None, "", 7], ids=["no run id", "empty run id", "run id not text"])
+def test_an_unexpired_lease_that_names_no_run_is_not_a_free_lease(
+    storage_client, storage_store, run_id,
+):
+    """Someone holds the lease, and nobody can say who: the reader refuses
+    instead of answering 'no holder'."""
+    from pmax_pack.ledger import live_lease_holder
+
+    body = {"expires_at": (NOW + timedelta(hours=1)).isoformat()}
+    if run_id is not None:
+        body["run_id"] = run_id
+    _lease_object(storage_store, **body)
+    with pytest.raises(ValueError, match="names no run"):
+        live_lease_holder(storage_client, "report-bucket", "lease.json", NOW)
+    # Once it has expired, nobody holds it, run id or not.
+    _lease_object(storage_store, **{**body, "expires_at": (NOW - timedelta(minutes=1)).isoformat()})
+    assert live_lease_holder(storage_client, "report-bucket", "lease.json", NOW) is None
+
+
+def test_a_run_does_not_sweep_stale_runs_while_an_unexpired_lease_names_no_run(
+    monkeypatch, bq_client, storage_client, storage_store,
+):
+    """The run's sweep closes a stale RUNNING run only when no live lease may
+    still belong to it. A verification lease that is unexpired and names no
+    run may belong to that run, so nothing is closed; the same lease once
+    expired lets the sweep close it."""
+    import test_cli_modes as modes
+    from pmax_pack import cli
+    import pmax_pack.runner as runner
+
+    def run(expires_at: datetime) -> list[dict]:
+        bq_client.inserts.clear()
+        storage_store.clear()
+        storage_store["lease-pmax_marts_verify.json"] = {
+            "data": json.dumps({"mode": "rebuild", "expires_at": expires_at.isoformat()}),
+            "generation": 2,
+        }
+        assert cli.main(["rebuild", "--as-of", "2026-08-25", "--target-dataset", "pmax_marts"]) == 0
+        return [row for row in modes._ledger_rows(bq_client, "runs") if row["run_id"] == "killed-run"]
+
+    modes._runtime_harness(monkeypatch, bq_client, storage_client)
+    monkeypatch.setattr(runner, "run_manifest", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_reporting_publish_preflight", lambda *a, **k: {
+        "decision": "fixture", "requested_as_of": "2026-08-25",
+        "published_as_of": None, "allow_older_as_of": False,
+    })
+    bq_client.query_rows_by_marker["AND status = 'RUNNING'"] = [{
+        "run_id": "killed-run", "mode": "rebuild", "status": "RUNNING",
+        "as_of_date": "2026-08-23", "accounts_configured": [1234567890],
+        "accounts_resolved": [1234567890], "window_start": "2026-05-25",
+        "window_end": "2026-08-23", "image_digest": "sha256:fixture",
+        "credential_fingerprint": "fixture-fingerprint", "checkpoint_hash": "hash",
+        "event_ts": datetime.now(timezone.utc) - timedelta(hours=30),
+    }]
+    now = datetime.now(timezone.utc)
+    assert run(now + timedelta(hours=2)) == [], "a run closed while an unexpired lease may be its"
+    closed = run(now - timedelta(minutes=5))
+    assert [(row["event"], row["status"]) for row in closed] == [("EXITED", "FAILED")]
+
+
+@pytest.mark.parametrize("run_id", ["   ", "\t", " \n "], ids=["spaces", "a tab", "a line break"])
+def test_an_unexpired_lease_whose_run_id_is_only_white_space_names_no_run(
+    storage_client, storage_store, run_id,
+):
+    """A run id of white space names nobody either: the stale-run sweep would
+    take it for a known holder and could close the live run that holds the
+    lease, so the reader refuses as it does for a missing run id."""
+    from pmax_pack.ledger import live_lease_holder
+
+    _lease_object(storage_store, run_id=run_id, expires_at=(NOW + timedelta(hours=1)).isoformat())
+    with pytest.raises(ValueError, match="names no run"):
+        live_lease_holder(storage_client, "report-bucket", "lease.json", NOW)
+    # A real run id with white space around it is still a holder, kept as written.
+    _lease_object(storage_store, run_id=" run-a ", expires_at=(NOW + timedelta(hours=1)).isoformat())
+    assert live_lease_holder(storage_client, "report-bucket", "lease.json", NOW) == " run-a "

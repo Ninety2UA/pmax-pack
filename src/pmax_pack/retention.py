@@ -1,33 +1,38 @@
 """Partition-column retention plans, read-only drift, and operator evidence.
 
-The deploy ladder is the only caller of apply_retention. Runtime callers use
-the same metadata readers and drift_messages without changing table options.
+The deploy ladder is the only caller of apply_retention, and a live apply
+checks the ladder's evidence files, the operator's verified user credential,
+a PAUSED Scheduler with no running execution, and the lease itself before any
+change.
+Runtime callers use the same metadata readers and drift_messages without
+changing table options.
 """
 
 from __future__ import annotations
 
+import errno
 import fcntl
-import hashlib
 import json
 import math
 import os
 import re
-import stat
 import unicodedata
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 from pmax_pack.labels import job_labels
 from pmax_pack.loader import LANDING_PREFIX
 from pmax_pack.redact import redact_line
-from pmax_pack.runner import DEFAULT_MAXIMUM_BYTES_BILLED, Manifest, render, run_query
+from pmax_pack.runner import (
+    DEFAULT_MAXIMUM_BYTES_BILLED, Manifest, created_tables, run_query,
+)
 from pmax_pack.schema import OBSERVATION_TABLE, OPS_TABLES, RAW_TABLES
+from pmax_pack.termination import read_only
 
 DATASET_KEYS = ("raw", "marts", "ops", "reporting")
 DEFAULT_EXPIRATIONS = (
@@ -35,10 +40,6 @@ DEFAULT_EXPIRATIONS = (
     "default_table_expiration_days",
     "default_table_expiration_ms",
 )
-_DATASET_OPTION_NAMES = (*DEFAULT_EXPIRATIONS, "max_time_travel_hours")
-# The deployment ladder creates every BigQuery dataset in EU. Deployment.region
-# is the Cloud Run region, not the BigQuery location.
-BQ_LOCATION = "EU"
 
 
 @dataclass(frozen=True)
@@ -120,108 +121,12 @@ def _datasets(config: Any, target_dataset: str | None = None) -> dict[str, str]:
     }
 
 
-def _sql_tokens(sql: str, step_name: str) -> list[str]:
-    """Tokenize CREATE headers without interpreting comments or string contents."""
-    tokens = []
-    cursor = 0
-    while cursor < len(sql):
-        char = sql[cursor]
-        if char.isspace():
-            cursor += 1
-        elif sql.startswith("--", cursor) or char == "#":
-            end = sql.find("\n", cursor)
-            cursor = len(sql) if end < 0 else end + 1
-        elif sql.startswith("/*", cursor):
-            end = sql.find("*/", cursor + 2)
-            if end < 0:
-                raise ValueError(f"retention: unterminated comment in {step_name}")
-            cursor = end + 2
-        elif char in ("'", '"', "`"):
-            delimiter = char * 3 if sql.startswith(char * 3, cursor) else char
-            start = cursor
-            cursor += len(delimiter)
-            while cursor < len(sql):
-                if sql[cursor] == "\\":
-                    cursor += 2
-                elif sql.startswith(delimiter, cursor):
-                    cursor += len(delimiter)
-                    break
-                else:
-                    cursor += 1
-            else:
-                raise ValueError(f"retention: unterminated quoted token in {step_name}")
-            tokens.append(sql[start:cursor] if char == "`" else "<string>")
-        elif char.isalnum() or char == "_":
-            start = cursor
-            while (
-                cursor < len(sql)
-                and (sql[cursor].isalnum() or sql[cursor] in "_-")
-                and not sql.startswith("--", cursor)
-            ):
-                cursor += 1
-            tokens.append(sql[start:cursor])
-        else:
-            tokens.append(char)
-            cursor += 1
-    return tokens
-
-
-def physical_table_targets(sql: str, step_name: str) -> set[str]:
-    """Collect every permanent CREATE TABLE target, refusing unknown CREATEs.
-
-    Runtime has no SQL parser dependency. Tests cross-check this limited CREATE
-    grammar against SQLGlot for every rendered manifest script.
-    """
-    tokens = _sql_tokens(sql, step_name)
-    upper = [token.upper() for token in tokens]
-    tables = set()
-    for index, token in enumerate(upper):
-        if token != "CREATE" or (index > 0 and tokens[index - 1] != ";"):
-            continue
-        cursor = index + 1
-        if upper[cursor : cursor + 2] == ["OR", "REPLACE"]:
-            cursor += 2
-        temporary = upper[cursor : cursor + 1] in (["TEMP"], ["TEMPORARY"])
-        if temporary:
-            cursor += 1
-        if temporary and upper[cursor : cursor + 1] != ["TABLE"]:
-            continue
-        if upper[cursor : cursor + 1] not in (["TABLE"], ["VIEW"]):
-            raise ValueError(f"retention: unrecognized CREATE in {step_name}")
-        kind = upper[cursor]
-        cursor += 1
-        if upper[cursor : cursor + 3] == ["IF", "NOT", "EXISTS"]:
-            cursor += 3
-        try:
-            target = tokens[cursor].strip("`")
-            cursor += 1
-            while tokens[cursor : cursor + 1] == ["."]:
-                target += "." + tokens[cursor + 1].strip("`")
-                cursor += 2
-            if temporary:
-                if len(target.split(".")) == 1:
-                    _table_name(target)
-                elif target.startswith("_SESSION.") and len(target.split(".")) == 2:
-                    _table_name(target.split(".")[1])
-                else:
-                    raise ValueError("invalid temporary target")
-            else:
-                target = _table_id(target)
-                if kind == "TABLE":
-                    tables.add(target)
-        except (IndexError, ValueError) as exc:
-            raise ValueError(
-                f"retention: unreadable CREATE target in {step_name}"
-            ) from exc
-    return tables
-
-
 def partition_columns(
     config: Any,
     manifest: Manifest,
     target_dataset: str | None = None,
 ) -> dict[str, tuple[str, str]]:
-    """Derive physical identities from schema specs and all rendered CREATEs."""
+    """Derive physical identities from schema specs and manifest-declared tables."""
     datasets = _datasets(config, target_dataset)
     columns = {
         f"{datasets[spec.dataset_key]}.{spec.name}": (
@@ -231,24 +136,11 @@ def partition_columns(
         for spec in (*RAW_TABLES.values(), OBSERVATION_TABLE, *OPS_TABLES.values())
         if spec.dataset_key in datasets
     }
-    render_config = config
-    if target_dataset is not None:
-        render_config = replace(
-            config, datasets=replace(config.datasets, marts=target_dataset)
-        )
-    ctx = SimpleNamespace(
-        as_of=date(2026, 1, 1), window_start=date(2025, 1, 1), run_id="retention"
-    )
     for step in manifest.steps:
         if step.target_dataset not in datasets:
             continue
-        for table in physical_table_targets(
-            render(step, render_config, ctx), step.name
-        ):
-            if not table.startswith(datasets[step.target_dataset] + "."):
-                raise ValueError(
-                    f"retention: CREATE target outside declared dataset in {step.name}: {table}"
-                )
+        for name in created_tables(step):
+            table = _table_id(f"{datasets[step.target_dataset]}.{name}")
             value = (step.target_dataset, step.partition_field or "")
             if table in columns and columns[table] != value:
                 raise ValueError(
@@ -309,6 +201,7 @@ def _query(
     run_id: str,
     sql: str,
     params: Mapping[str, Any] | None = None,
+    timeout_seconds: float = 120,
 ) -> list[dict[str, Any]]:
     result = run_query(
         client,
@@ -316,7 +209,7 @@ def _query(
         params or {},
         DEFAULT_MAXIMUM_BYTES_BILLED,
         False,
-        120,
+        timeout_seconds,
         job_labels(run_id, config.env, "retention"),
     )
     return [dict(row) for row in result.rows]
@@ -339,26 +232,40 @@ def read_table_options(
     *,
     target_dataset: str | None = None,
     best_effort: bool = False,
+    read_timeout: Callable[[], float] | None = None,
 ) -> TableOptions:
-    """Read each dataset independently; absent and NULL options mean no expiry."""
+    """Read each dataset independently; absent and NULL options mean no expiry.
+
+    ``read_timeout`` bounds each read, the report's remaining lease time.
+    """
     options = TableOptions()
     for dataset in _datasets(config, target_dataset).values():
         try:
-            rows = _query(
-                client,
-                config,
-                run_id,
-                f"""SELECT
+            bound = (
+                {"timeout_seconds": read_timeout()} if read_timeout is not None else {}
+            )
+            # A metadata read: cancelled after SIGTERM, never a reason to
+            # keep the lease.
+            with read_only():
+                rows = _query(
+                    client,
+                    config,
+                    run_id,
+                    f"""SELECT
   table_name,
   option_name,
   option_value
 FROM `{dataset}.INFORMATION_SCHEMA.TABLE_OPTIONS`
 WHERE option_name IN ('partition_expiration_days', 'expiration_timestamp')
   AND NOT STARTS_WITH(table_name, @landing_prefix)""",
-                {"landing_prefix": LANDING_PREFIX},
-            )
+                    {"landing_prefix": LANDING_PREFIX},
+                    **bound,
+                )
         except Exception as exc:
-            if not best_effort:
+            from pmax_pack.ledger import LeaseLost
+
+            # An expired lease is never an unavailable reader.
+            if not best_effort or isinstance(exc, LeaseLost):
                 raise
             options.unavailable[dataset] = redact_line(exc)
             continue
@@ -382,46 +289,50 @@ WHERE option_name IN ('partition_expiration_days', 'expiration_timestamp')
     return options
 
 
+_MS_PER_DAY = 86_400_000
+
+
 def read_dataset_options(
     client: Any,
     config: Any,
-    run_id: str,
     *,
     target_dataset: str | None = None,
 ) -> dict[str, dict[str, float | None]]:
-    """Read defaults and time travel for live datasets, excluding verify twins.
+    """Read each dataset's defaults and time travel through ``get_dataset``.
 
-    SCHEMATA_OPTIONS exposes default_table_expiration_days, while the API and
-    deployment guard also call that setting default_table_expiration_ms.
+    One metadata call per dataset: no query job, nothing billed, and only
+    ``bigquery.datasets.get`` on that dataset, which both the operator and the
+    runtime hold. The API reports the two default expirations in milliseconds;
+    they are stored here in days under the names the guards use
+    (``default_partition_expiration_days``, ``default_table_expiration_days``).
+    ``max_time_travel_hours`` is in hours. An unset option is left out, so the
+    guards read it as unset and the time travel default applies.
     """
-    datasets = _datasets(config, target_dataset)
-    parameters = ", ".join(f"@{key}" for key in datasets)
-    project = _identifier(config.deployment.project, project=True)
-    option_names = ", ".join(
-        f"'{name}'" for name in _DATASET_OPTION_NAMES
-    )
-    rows = _query(
-        client,
-        config,
-        run_id,
-        f"""SET @@location = '{BQ_LOCATION}';
-SELECT
-  schema_name,
-  option_name,
-  option_value
-FROM `{project}.region-{BQ_LOCATION.lower()}.INFORMATION_SCHEMA.SCHEMATA_OPTIONS`
-WHERE schema_name IN ({parameters})
-  AND option_name IN ({option_names})""",
-        {key: value.split(".")[1] for key, value in datasets.items()},
-    )
-    options: dict[str, dict[str, float | None]] = {
-        value: {} for value in datasets.values()
-    }
-    for row in rows:
-        dataset = f"{project}.{row['schema_name']}"
-        if dataset in options and row["option_name"] in _DATASET_OPTION_NAMES:
-            options[dataset][row["option_name"]] = _number(row["option_value"])
+    options: dict[str, dict[str, float | None]] = {}
+    for dataset in _datasets(config, target_dataset).values():
+        metadata = client.get_dataset(dataset)
+        values: dict[str, float | None] = {}
+        for name, milliseconds in (
+            ("default_partition_expiration_days",
+             getattr(metadata, "default_partition_expiration_ms", None)),
+            ("default_table_expiration_days",
+             getattr(metadata, "default_table_expiration_ms", None)),
+        ):
+            if milliseconds is not None:
+                values[name] = _number(milliseconds) / _MS_PER_DAY
+        hours = getattr(metadata, "max_time_travel_hours", None)
+        if hours is not None:
+            values["max_time_travel_hours"] = _number(hours)
+        options[dataset] = values
     return options
+
+
+def read_dataset_defaults(
+    client: Any,
+    config: Any,
+) -> dict[str, dict[str, float | None]]:
+    """The live datasets' options for the nightly check (``read_dataset_options``)."""
+    return read_dataset_options(client, config)
 
 
 def time_travel_evidence(
@@ -592,33 +503,78 @@ def assert_table_expirations(
         )
 
 
-def drift_messages(
+def _removes_history(change: RetentionChange) -> bool:
+    """An expiry where none is expected, or a shorter one than expected."""
+    if change.before is None:
+        return False
+    return change.after is None or change.before < change.after
+
+
+def _change_message(change: RetentionChange) -> str:
+    def value(days: float | None) -> str:
+        return "NULL" if days is None else f"{days:g}"
+
+    return (
+        f"{change.table}: partition_expiration_days={value(change.before)} "
+        f"(expected {value(change.after)})"
+    )
+
+
+def history_loss_messages(
     config: Any,
     manifest: Manifest,
     live: Mapping[str, float | None],
     dataset_options: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[str]:
-    """Return table mismatches and unreadable rows from completed readers."""
-
-    def value(days: float | None) -> str:
-        return "NULL" if days is None else f"{days:g}"
-
-    drift = [
-        f"{change.table}: partition_expiration_days={value(change.before)} "
-        f"(expected {value(change.after)})"
+    """Drift that deletes history: an expiry on a never-expire table, a shorter
+    partition expiry than the contract, a table expiration timestamp, or a
+    dataset default expiration. Reported apart from drift that only
+    keeps more than the contract, such as retention not applied yet.
+    """
+    messages = [
+        _change_message(change)
         for change in retention_changes(config, manifest, live)
+        if _removes_history(change)
     ]
-    drift.extend(
+    messages.extend(
         f"{table}: expiration_timestamp={expiry} (expected unset)"
         for table, expiry in sorted(_table_expirations(config, live).items())
     )
+    if dataset_options is not None:
+        messages.extend(dataset_default_drift(config, dataset_options))
+    return messages
+
+
+def drift_messages(
+    config: Any,
+    manifest: Manifest,
+    live: Mapping[str, float | None],
+    dataset_options: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    include_history_loss: bool = True,
+) -> list[str]:
+    """Return table mismatches and unreadable rows from completed readers.
+
+    With ``include_history_loss`` false the lines of ``history_loss_messages``
+    are left out, so the nightly report can show them as their own check.
+    """
+    drift = [
+        _change_message(change)
+        for change in retention_changes(config, manifest, live)
+        if include_history_loss or not _removes_history(change)
+    ]
+    if include_history_loss:
+        drift.extend(
+            f"{table}: expiration_timestamp={expiry} (expected unset)"
+            for table, expiry in sorted(_table_expirations(config, live).items())
+        )
     drift.extend(
         redact_line(f"{table}: unreadable metadata: {error}").replace(
             "|", "\\|"
         )
         for table, error in getattr(live, "invalid", {}).items()
     )
-    if dataset_options is not None:
+    if dataset_options is not None and include_history_loss:
         drift.extend(dataset_default_drift(config, dataset_options))
     return drift
 
@@ -692,61 +648,421 @@ def rollback_header(record_path: str | Path) -> str:
     )
 
 
-def _lock_path(record_path: Path) -> Path:
-    """Create a private owner-checked lock directory beside the durable record."""
-    lock_dir = record_path.resolve().parent / "pmax-retention-locks"
-    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = lock_dir.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-        raise ValueError("retention: lock directory owner or type mismatch")
-    if stat.S_IMODE(info.st_mode) != 0o700:
-        raise ValueError("retention: lock directory must have mode 0700")
-    return lock_dir / hashlib.sha256(str(record_path.resolve()).encode()).hexdigest()
-
-
-def _matching_lock(lock_path: Path, opened: Any) -> bool:
-    try:
-        current = lock_path.lstat()
-    except FileNotFoundError:
-        return False
-    return (current.st_uid, current.st_dev, current.st_ino) == (
-        os.getuid(),
-        opened.st_dev,
-        opened.st_ino,
-    ) and stat.S_ISREG(current.st_mode)
-
-
 @contextmanager
 def _record_lock(record_path: Path) -> Iterator[None]:
-    """Refuse active applies; retry descriptors whose path was replaced."""
-    lock_path = _lock_path(record_path)
-    for _ in range(3):
+    """Refuse a concurrent apply for the same record, and a symlinked lock path.
+
+    The lock file stays beside the resolved record; O_NOFOLLOW refuses a lock
+    path that is a symlink, and a held lock refuses at once instead of waiting.
+    """
+    resolved = record_path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved.with_name(resolved.name + ".lock")
+    try:
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise RuntimeError(
-                    "retention: apply already in progress for this record"
-                ) from exc
-            try:
-                opened = os.fstat(lock.fileno())
-                if opened.st_uid != os.getuid() or not stat.S_ISREG(opened.st_mode):
-                    raise ValueError("retention: lock file owner or type mismatch")
-                if not _matching_lock(lock_path, opened):
-                    continue
-                os.fchmod(lock.fileno(), 0o600)
-                try:
-                    yield
-                finally:
-                    # Remove only our inode while still locked. Waiters holding an
-                    # old descriptor must revalidate before reading metadata.
-                    if _matching_lock(lock_path, opened):
-                        lock_path.unlink()
-                return
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
-    raise RuntimeError("retention: stale lock inode after three acquisition attempts")
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("retention: lock path must not be a symlink") from exc
+        raise
+    with os.fdopen(fd, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                "retention: apply already in progress for this record"
+            ) from exc
+        yield
+
+
+# An image reference pinned by its content digest, as the ladder deploys it.
+_IMAGE_DIGEST = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
+_REHEARSAL_FLAGS = (
+    "rehearsal_passed", "option_map_asserted", "never_expire_asserted",
+    "looker_probes_passed",
+)
+_ANCHOR_FLAGS = ("anchor_rebuild_passed", "twin_restored")
+FIRST_DEPLOY_ANCHOR_STATUS = "not applicable: no previous image"
+LEASE_OBJECT = "lease.json"
+
+
+def check_image_digest(digest: Any) -> str:
+    """An image reference with a full ``@sha256:`` digest of 64 hex characters."""
+    if not isinstance(digest, str) or not _IMAGE_DIGEST.fullmatch(digest):
+        raise ValueError(
+            "retention: --digest must be an image reference ending in "
+            "@sha256: and 64 hex characters"
+        )
+    return digest
+
+
+def _evidence(path: str | Path | None, label: str) -> dict[str, Any]:
+    """A JSON object read from an evidence file; anything else refuses."""
+    if not path:
+        raise ValueError(f"retention: the {label} is required")
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"retention: the {label} is not a readable JSON file") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"retention: the {label} must be a JSON object")
+    return value
+
+
+def check_rehearsal_record(
+    path: str | Path | None,
+    *,
+    digest: str,
+    verify_dataset: str,
+    confirmed: str,
+    anchor_required: bool | None = None,
+) -> dict[str, Any]:
+    """Refuse unless the phase-88 record is a passed rehearsal of this release.
+
+    The record must name this image digest, the verify twin and the confirmed
+    value, and carry every required flag as JSON true. ``anchor_required`` is
+    the ladder's own answer to whether a previous image exists; phase 89 passes
+    it. Without it the record's ``anchor_rehearsal_applicable`` must still be a
+    boolean whose evidence is complete: an applicable anchor rehearsal needs
+    its rebuild and restore flags, its identity, a report and exactly the
+    integer 0 hard failures; a first deploy needs its not-applicable status.
+    """
+    record = _evidence(path, "phase-88 rehearsal record")
+    if (
+        record.get("image_digest") != digest
+        or record.get("target_dataset") != verify_dataset
+        or record.get("confirmed_value") != confirmed
+    ):
+        raise ValueError(
+            "retention: rehearsal target, digest, or retention confirmation mismatch"
+        )
+    applicable = record.get("anchor_rehearsal_applicable")
+    if not isinstance(applicable, bool):
+        raise ValueError("retention: anchor rehearsal applicability is missing")
+    if anchor_required is not None and applicable is not anchor_required:
+        raise ValueError("retention: anchor rehearsal applicability mismatch")
+    required = _REHEARSAL_FLAGS
+    if applicable:
+        # A red or incomplete anchor rehearsal blocks retention.
+        required += _ANCHOR_FLAGS
+        if not record.get("anchor_source_commit") or not record.get("anchor_digest"):
+            raise ValueError("retention: anchor identity is missing")
+        # The integer 0 only: False, 0.0 and "0" compare or read as zero but
+        # are not a count.
+        hard = record.get("anchor_hard_failures")
+        if type(hard) is not int or hard != 0 or not record.get("anchor_report_uri"):
+            raise ValueError("retention: anchor rebuild evidence is missing")
+    elif record.get("anchor_rehearsal_status") != FIRST_DEPLOY_ANCHOR_STATUS:
+        raise ValueError("retention: first-deploy rehearsal status is missing")
+    if any(record.get(field) is not True for field in required):
+        raise ValueError("retention: incomplete rehearsal")
+    return record
+
+
+def check_review_record(path: str | Path | None, *, digest: str) -> dict[str, Any]:
+    """Refuse unless phase 85 validated a GO review of this image digest.
+
+    Phase 85 checks the signed YAML against the recorded run and the ledger
+    and writes this validation record; the record is what Python can read.
+    """
+    record = _evidence(path, "signed review validation record")
+    if (
+        record.get("validated") is not True
+        or record.get("decision") != "GO"
+        or record.get("image_digest") != digest
+    ):
+        raise ValueError(
+            "retention: the signed review record is not a validated GO for this digest"
+        )
+    return record
+
+
+def check_clearing_record(path: str | Path | None, *, digest: str) -> dict[str, Any]:
+    """Refuse unless the named phase-68 migration record belongs to this digest.
+
+    Phase 68 writes it before its clearing, after the ladder confirmed
+    PMAX_MIGRATION_REVIEWED=1; a free-text value is not a file and refuses.
+    """
+    record = _evidence(path, "reviewed migration record")
+    if record.get("digest") != digest or record.get("migration_reviewed") is not True:
+        raise ValueError(
+            "retention: the migration record is not a reviewed record for this digest"
+        )
+    return record
+
+
+def seed_clearing_record(path: str | Path, digest: str) -> None:
+    """Phase 68: bind the reviewed migration to this digest before its clearing.
+
+    The record keeps every existing field; a record of another digest refuses.
+    """
+    check_image_digest(digest)
+    path = Path(path)
+    if path.exists():
+        record = _read_record(path)
+        if record.get("digest") != digest:
+            raise ValueError("retention: migration record digest mismatch")
+    else:
+        record = {
+            "digest": digest, "target_dataset": None,
+            "original_inventory": [], "attempts": [],
+        }
+    record["migration_reviewed"] = True
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_record(path, record)
+
+
+def check_lease_free(storage_client: Any, config: Any, now: datetime) -> None:
+    """Refuse while a run holds the pipeline lease, or when its state is unknown.
+
+    The pack's own lease reader; a read only. An unexpired lease refuses
+    whether or not it names its run, as the ladder's idle check does.
+    """
+    from pmax_pack.ledger import live_lease_holder
+
+    if storage_client is None:
+        raise ValueError("retention: the lease reader needs a storage client")
+    try:
+        holder = live_lease_holder(
+            storage_client, config.buckets.report_bucket, LEASE_OBJECT, now,
+        )
+    except Exception as exc:
+        raise ValueError(
+            "retention: cannot prove the pipeline lease is free: " + redact_line(exc)
+        ) from exc
+    if holder is not None:
+        raise ValueError(f"retention: live lease held by run {holder}; wait for it to end")
+
+
+# The ladder's Scheduler job and Cloud Run job (deploy/phases/50-build-deploy.sh
+# and 60-scheduler.sh create both under this one name).
+SCHEDULER_JOB = "pmax-pack-daily"
+RUN_JOB = "pmax-pack-daily"
+# https://docs.cloud.google.com/scheduler/docs/reference/rest/v1/projects.locations.jobs/get
+_SCHEDULER_API = "https://cloudscheduler.googleapis.com/v1"
+# https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.jobs.executions/list
+_RUN_API = "https://run.googleapis.com/v2"
+_TOKENINFO = "https://oauth2.googleapis.com/tokeninfo"
+_HTTP_TIMEOUT_SECONDS = 20
+_EXECUTION_PAGE_SIZE = 100
+# A protobuf Timestamp in its JSON form (RFC 3339, up to nine fraction digits).
+_TIMESTAMP = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})"
+)
+_ADC_NOT_USER = (
+    "retention: ADC must be a user credential, never impersonated or "
+    "service-account credentials"
+)
+
+
+@dataclass(frozen=True)
+class OperatorCredentials:
+    """A verified user credential and its principal; the token is never shown."""
+
+    principal: str
+    credentials: Any = field(repr=False, compare=False)
+
+
+def verify_operator_credentials() -> OperatorCredentials:
+    """Prove the Application Default Credentials are the operator's own user.
+
+    The one copy of this check: the ladder's ``capture_retention_operator``
+    and a live ``apply_retention`` both call it. It refuses unless the ADC file
+    (``GOOGLE_APPLICATION_CREDENTIALS`` or gcloud's ADC path, the lookup
+    ``bigquery.Client`` uses) is an ``authorized_user`` credential with no
+    impersonation URL, ``google.auth.default()`` loads a user credential, a
+    refresh succeeds, and Google's tokeninfo endpoint answers a verified
+    e-mail that is not a service account address. The access token stays in
+    this process: it is never in argv, output, an error message, a record or
+    a URL (tokeninfo receives it as a POST form body and no redirect is
+    followed). Tests replace ``google.auth.default`` and ``requests.post``,
+    which it looks up at each call.
+    """
+    import google.auth
+    import requests
+    from google.auth import _cloud_sdk
+    from google.oauth2.credentials import Credentials
+
+    # https://docs.cloud.google.com/docs/authentication/application-default-credentials
+    path = (
+        os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+        or _cloud_sdk.get_application_default_credentials_path()
+    )
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError(
+            "retention: ADC user credential file is missing or invalid"
+        ) from None
+    if (
+        not isinstance(document, dict)
+        or document.get("type") != "authorized_user"
+        or document.get("service_account_impersonation_url")
+    ):
+        raise ValueError(_ADC_NOT_USER)
+    try:
+        credentials, _ = google.auth.default()
+    except Exception:
+        raise ValueError(
+            "retention: ADC principal verification failed; refresh user ADC and retry"
+        ) from None
+    if not isinstance(credentials, Credentials):
+        raise ValueError(_ADC_NOT_USER)
+    try:
+        from google.auth.transport.requests import Request
+
+        credentials.refresh(Request())
+        # https://docs.cloud.google.com/docs/authentication/token-types#user_access_tokens
+        # The access value goes in a form body, never in the URL, where a proxy
+        # or a server log would keep it. A redirect is never followed: it would
+        # carry the value to another address, so any answer but 200 refuses.
+        response = requests.post(
+            _TOKENINFO, data=[("access_token", credentials.token)],
+            allow_redirects=False, timeout=_HTTP_TIMEOUT_SECONDS,
+        )
+        if response.status_code != 200:
+            raise ValueError("tokeninfo answered no 200")
+        identity = response.json()
+    except Exception:
+        # No detail: a transport error can quote the URL that holds the token.
+        raise ValueError(
+            "retention: ADC principal verification failed; refresh user ADC and retry"
+        ) from None
+    email = identity.get("email") if isinstance(identity, dict) else None
+    verified = identity.get("email_verified") if isinstance(identity, dict) else None
+    if (
+        not isinstance(email, str)
+        or not email
+        or verified not in (True, "true")
+        or email.lower().endswith(".gserviceaccount.com")
+    ):
+        raise ValueError(
+            "retention: ADC tokeninfo did not return a verified user principal"
+        )
+    return OperatorCredentials(email, credentials)
+
+
+def _authorized_session(credentials: Any) -> Any:
+    """An HTTP session that sends the operator's own credentials."""
+    from google.auth.transport.requests import AuthorizedSession
+
+    return AuthorizedSession(credentials)
+
+
+def _get_json(
+    session: Any, url: str, label: str, params: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One GET; anything but a 200 with a JSON object refuses, without its body.
+
+    A redirect is never followed, so the operator's credential never goes to
+    another address; its 3xx answer refuses like any other non-200.
+    """
+    try:
+        response = session.get(
+            url, params=params, timeout=_HTTP_TIMEOUT_SECONDS, allow_redirects=False,
+        )
+    except Exception as exc:
+        raise ValueError(
+            f"retention: cannot prove {label}: the read failed ({type(exc).__name__})"
+        ) from None
+    status = getattr(response, "status_code", None)
+    if status != 200:
+        raise ValueError(f"retention: cannot prove {label}: the read answered HTTP {status}")
+    try:
+        body = response.json()
+    except Exception:
+        raise ValueError(f"retention: cannot prove {label}: the answer is not JSON") from None
+    if not isinstance(body, dict):
+        raise ValueError(f"retention: cannot prove {label}: the answer is not a JSON object")
+    return body
+
+
+def check_ladder_idle(session: Any, config: Any) -> dict[str, Any]:
+    """Refuse unless the Scheduler job is PAUSED and no Job execution is running.
+
+    The same rule as the ladder's ``assert_ladder_idle``, read through the
+    REST APIs with the caller's session: Cloud Scheduler v1 ``jobs.get``
+    (``state`` must be ``PAUSED``) and Cloud Run Admin v2
+    ``jobs.executions.list`` followed to its last page (every execution needs
+    a ``completionTime``). A failed, malformed or unreadable answer refuses.
+    The session sends the deployment project as the quota project
+    (``x-goog-user-project``), which user credentials may need.
+    """
+    project = _identifier(config.deployment.project, project=True)
+    region = config.deployment.region
+    if not isinstance(region, str) or not re.fullmatch(r"[a-z0-9-]+", region):
+        raise ValueError("retention: invalid deployment region")
+    scheduler = f"the Scheduler job {SCHEDULER_JOB} is PAUSED"
+    job = _get_json(
+        session,
+        f"{_SCHEDULER_API}/projects/{project}/locations/{region}/jobs/{SCHEDULER_JOB}",
+        scheduler,
+    )
+    state = job.get("state")
+    if not isinstance(state, str) or not state:
+        raise ValueError(f"retention: cannot prove {scheduler}: no state in the answer")
+    if state != "PAUSED":
+        raise ValueError(
+            f"retention: requires a PAUSED Scheduler; {SCHEDULER_JOB} is {state}"
+        )
+    label = f"every execution of {RUN_JOB} is complete"
+    url = f"{_RUN_API}/projects/{project}/locations/{region}/jobs/{RUN_JOB}/executions"
+    complete = 0
+    cursor: str | None = None
+    seen: set[str] = set()
+    while True:
+        params: dict[str, Any] = {"pageSize": _EXECUTION_PAGE_SIZE}
+        if cursor:
+            params["pageToken"] = cursor
+        page = _get_json(session, url, label, params)
+        # A JSON answer leaves out an empty list.
+        executions = page.get("executions", [])
+        if not isinstance(executions, list):
+            raise ValueError(f"retention: cannot prove {label}: invalid executions list")
+        for execution in executions:
+            if not isinstance(execution, dict):
+                raise ValueError(f"retention: cannot prove {label}: invalid execution")
+            completion = execution.get("completionTime")
+            if completion is None or completion == "":
+                raise ValueError(
+                    "retention: refuses a running execution without a completion time"
+                )
+            if not isinstance(completion, str) or not _TIMESTAMP.fullmatch(completion):
+                raise ValueError(f"retention: cannot prove {label}: invalid completion time")
+            complete += 1
+        cursor = page.get("nextPageToken")
+        if cursor is None or cursor == "":
+            break
+        if not isinstance(cursor, str) or cursor in seen:
+            raise ValueError(f"retention: cannot prove {label}: invalid page token")
+        seen.add(cursor)
+    return {"scheduler_state": state, "executions_complete": complete}
+
+
+def check_live_operator_and_idle(
+    config: Any,
+    *,
+    verify_operator: Callable[[], OperatorCredentials] | None = None,
+    session_factory: Callable[[Any], Any] | None = None,
+) -> dict[str, Any]:
+    """The operator and idle gates of a live apply, in that order.
+
+    The verified user credential is the one that reads the Scheduler and the
+    executions, with the deployment project named as its quota project.
+    Returns what the attempt records: the principal, the Scheduler state and
+    the number of completed executions.
+    """
+    operator = (verify_operator or verify_operator_credentials)()
+    credentials = operator.credentials
+    if getattr(credentials, "quota_project_id", None) != config.deployment.project:
+        credentials = credentials.with_quota_project(config.deployment.project)
+    session = (session_factory or _authorized_session)(credentials)
+    try:
+        idle = check_ladder_idle(session, config)
+    finally:
+        close = getattr(session, "close", None)
+        if callable(close):
+            close()
+    return {"operator_principal": operator.principal, **idle}
 
 
 def apply_retention(
@@ -757,15 +1073,57 @@ def apply_retention(
     confirmed: str | None,
     record_path: str | Path,
     digest: str,
-    phase_88_record: str | None,
+    phase_88_record: str | None = None,
     run_id: str,
     now_fn: Callable[[], datetime] | None = None,
     target_dataset: str | None = None,
     show_plan: Callable[..., None] | None = None,
+    review_record: str | Path | None = None,
+    clearing_migration_record: str | Path | None = None,
+    storage_client: Any = None,
+    anchor_required: bool | None = None,
+    verify_operator: Callable[[], OperatorCredentials] | None = None,
+    session_factory: Callable[[Any], Any] | None = None,
 ) -> dict[str, Any]:
     """Apply an operator-confirmed list, retaining the first per-digest inventory.
 
-    The ladder owns signature, lease/execution refusal, and rehearsal gates.
+    A live apply (no ``target_dataset``) checks its own gates here, before any
+    read or ALTER, so a hand-run command cannot skip the ladder's:
+
+    * ``digest`` is an image reference with a full sha256 digest;
+    * either the phase-89 path: ``phase_88_record`` is a passed rehearsal of
+      this digest, value and verify twin (``check_rehearsal_record``) and
+      ``review_record`` is phase 85's validated GO for this digest;
+    * or the phase-68 path: ``clearing_migration_record`` is the reviewed
+      migration record of this digest, and every change only clears an
+      expiration (``confirmed`` must be ``never``);
+    * the Application Default Credentials are a verified user, never a
+      service account and never impersonated (``verify_operator_credentials``,
+      the same function the ladder's ``capture_retention_operator`` calls);
+    * with that user's own credentials, the Scheduler job is PAUSED and every
+      execution of the Cloud Run job has a completion time
+      (``check_ladder_idle``);
+    * no live pipeline lease, read with the pack's own lease reader.
+
+    The ladder still runs ``assert_ladder_idle`` before it calls this; these
+    checks are the second look at the moment of mutation, since a free lease
+    alone does not prove that the nightly trigger cannot fire. The attempt
+    records the verified principal, the Scheduler state and the number of
+    completed executions; the ladder adds its comparison of that principal
+    with the gcloud CLI account. ``verify_operator`` and ``session_factory``
+    replace the credential check and the HTTP session in tests.
+
+    What stays a record check: phase 85's review validation. The signed
+    review is not a cryptographic signature but a YAML file whose fields
+    phase 85 compares with the ladder's phase-70 and phase-80 records, with
+    the preflight's gcloud operator identity (shell state) and with the run's
+    EXITED row in the ops ledger, which it reads through ``bq``. That check is
+    inline Python in ``deploy/phases/85-review.sh``, not a package function,
+    and its validation record does not name the signed file, so this function
+    cannot repeat it; it checks the validation record instead. The twin apply
+    under phase 88 (``target_dataset``, the verify dataset) keeps its own
+    checks and calls none of the live gates.
+
     The record is stored before the first ALTER, so even a process interruption
     leaves a conservative rollback inventory. The first mutating attempt seeds
     an empty inventory; subsequent attempts never replace a nonempty inventory.
@@ -776,15 +1134,46 @@ def apply_retention(
         )
     if not digest:
         raise ValueError("retention: an image digest is required")
-    if not phase_88_record:
-        raise ValueError("retention: phase-88 record is required")
-    datasets = _datasets(config, target_dataset)
     now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+    clearing = clearing_migration_record is not None
+    live_gates: dict[str, Any] | None = None
+    if target_dataset is not None:
+        if clearing:
+            raise ValueError("retention: the phase-68 clearing applies to live datasets only")
+        if not phase_88_record:
+            raise ValueError("retention: phase-88 record is required")
+        provenance = phase_88_record
+    else:
+        check_image_digest(digest)
+        if clearing == bool(phase_88_record):
+            raise ValueError(
+                "retention: a live apply names either --phase-88-record or "
+                "--clearing-migration-record"
+            )
+        if clearing:
+            if confirmed != "never":
+                raise ValueError("retention: the phase-68 clearing requires --confirmed never")
+            check_clearing_record(clearing_migration_record, digest=digest)
+            provenance = str(clearing_migration_record)
+        else:
+            check_rehearsal_record(
+                phase_88_record, digest=digest,
+                verify_dataset=config.datasets.marts_verify, confirmed=confirmed,
+                anchor_required=anchor_required,
+            )
+            check_review_record(review_record, digest=digest)
+            provenance = str(phase_88_record)
+        live_gates = check_live_operator_and_idle(
+            config, verify_operator=verify_operator, session_factory=session_factory,
+        )
+        # Wall-clock time: now_fn stamps the record, the lease is real.
+        check_lease_free(storage_client, config, datetime.now(timezone.utc))
+    datasets = _datasets(config, target_dataset)
     path = Path(record_path)
     with _record_lock(path):
         live = read_table_options(client, config, run_id, target_dataset=target_dataset)
         dataset_options = read_dataset_options(
-            client, config, run_id, target_dataset=target_dataset
+            client, config, target_dataset=target_dataset
         )
         changes = retention_changes(
             config, manifest, live, target_dataset=target_dataset
@@ -792,6 +1181,12 @@ def apply_retention(
         if show_plan is not None:
             show_plan(live, dataset_options, changes)
         statements = alter_statements(changes)
+        setting = sorted(change.table for change in changes if change.after is not None)
+        if clearing and setting:
+            raise ValueError(
+                "retention: the phase-68 clearing only clears expirations; it would set "
+                + ", ".join(setting)
+            )
         assert_table_expirations(config, manifest, live, target_dataset=target_dataset)
         defaults = dataset_default_drift(
             config, dataset_options, target_dataset=target_dataset
@@ -831,7 +1226,8 @@ def apply_retention(
             record = {
                 "digest": digest,
                 "confirmed_value": confirmed,
-                "phase_88_record": phase_88_record,
+                "phase_88_record": None if clearing else phase_88_record,
+                "clearing_migration_record": provenance if clearing else None,
                 "target_dataset": target_dataset,
                 "project": config.deployment.project,
                 "datasets": datasets,
@@ -840,6 +1236,9 @@ def apply_retention(
                 "original_inventory": [],
                 "attempts": [],
             }
+        if clearing:
+            # A seeded migration record names its own clearing provenance.
+            record.setdefault("clearing_migration_record", provenance)
         seed_inventory = not record["original_inventory"]
         if seed_inventory:
             # An initial no-op has no deadline; bind the first mutation's inputs.
@@ -860,13 +1259,16 @@ def apply_retention(
             "confirmed_value": confirmed,
             "storage": config.storage,
             "reporting_window_days": config.reporting_window_days,
-            "phase_88_record": phase_88_record,
+            "phase_88_record": None if clearing else phase_88_record,
+            "clearing_migration_record": provenance if clearing else None,
             "target_dataset": target_dataset,
             "time_travel_hours": hours,
             "time_travel_hours_source": sources,
             "tables_altered": [],
             "status": "started",
         }
+        if live_gates is not None:
+            attempt.update(live_gates)
         record["attempts"].append(attempt)
         _write_record(path, record)
         try:

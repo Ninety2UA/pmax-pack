@@ -5,7 +5,7 @@ import builtins
 import json
 import logging
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -82,6 +82,16 @@ def test_u8_gap_query_aggregates_ten_thousand_cells(monkeypatch, bq_client, stor
             FROM range(10000) AS series(i)
         """)
 
+        for grain in ("campaign", "asset_group", "asset"):
+            # The grain columns the gap examples now carry.
+            for column, kind in (
+                ("field_type", "VARCHAR"), ("ad_network_type", "VARCHAR"),
+                ("conversion_action_id", "BIGINT"),
+            ):
+                connection.execute(
+                    f"ALTER TABLE mart_cohort_{grain} ADD COLUMN {column} {kind}"
+                )
+
         def query_rows(client, sql, params, **kwargs):
             if not sql.startswith("WITH cells AS"):
                 return []
@@ -98,7 +108,6 @@ def test_u8_gap_query_aggregates_ten_thousand_cells(monkeypatch, bq_client, stor
             fetched = [dict(zip(names, row)) for row in cursor.fetchall()]
             # Assert the warehouse-side bound before the collector or renderer slices.
             assert sum(row["row_type"] == "example" for row in fetched) == 50
-            assert "LIMIT 50" in sql
             return fetched
 
         monkeypatch.setattr(cli, "_query_rows", query_rows)
@@ -160,6 +169,16 @@ def test_u8_r2_group_counts_preserve_category_grain_reason_and_month(
                 f"INSERT INTO mart_cohort_{grain} VALUES (?, 1, 2, 3, 4, 'PRIMARY', 7, ?, 'immature', NULL, 0, ?, 'observed')",
                 [(day, reason, stale)] * copies,
             )
+
+        for grain in ("campaign", "asset_group", "asset"):
+            # The grain columns the gap examples now carry.
+            for column, kind in (
+                ("field_type", "VARCHAR"), ("ad_network_type", "VARCHAR"),
+                ("conversion_action_id", "BIGINT"),
+            ):
+                connection.execute(
+                    f"ALTER TABLE mart_cohort_{grain} ADD COLUMN {column} {kind}"
+                )
 
         def query_rows(client, sql, params, **kwargs):
             if not sql.startswith("WITH cells AS"):
@@ -257,6 +276,11 @@ def test_u8_budget_snapshot_reconciles_stubbed_clock_and_counters():
     assert budget["total_jobs"] == 9
     assert budget["stage_jobs"] == {"score": 4, "report": 3}
     assert budget["rows_loaded"] == 17
+    # One billing row per stage that submitted, startup first.
+    assert list(budget["stage_billing"]) == ["startup", "score", "report"]
+    assert budget["stage_billing"]["score"] == {
+        "bytes_billed": 0, "child_jobs": 0, "measured_jobs": 0,
+    }
 
 
 def test_u8_runtime_budget_includes_report_stage_and_exit_tail(
@@ -313,13 +337,14 @@ def test_u8_runtime_budget_includes_report_stage_and_exit_tail(
     markdown = next(value["data"] for key, value in storage_client.store.items()
                     if key.endswith("-runtime-run.md"))
     assert "Startup: 18.000 s" in markdown
-    assert "Pre-lease calls: 8.000 s" in markdown
-    assert "Stage span: 19.000 s" in markdown
+    # The window query (3 s) now runs after the lease, inside startup.
+    assert "Pre-lease calls: 5.000 s" in markdown
+    assert "Stage span: 15.000 s" in markdown
     assert "Tail: 4.000 s" in markdown
-    assert "Process total: 41.000 s" in markdown
+    assert "Process total: 37.000 s" in markdown
     assert "| report | 9.000 s |" in markdown
     assert "final upload excluded" in markdown
-    assert clock[0] == 133.0
+    assert clock[0] == 129.0
     report_detail = next(
         json.loads(row["detail"]) for row in _ledger_rows(bq_client, "stages")
         if row["stage"] == "report" and row["status"] == "SUCCESS"
@@ -517,7 +542,7 @@ def test_u8_r2_cli_startup_tail_and_no_uncounted_report_queries(
         ("_assertion_checks", "assertions", []), ("_table_metrics", "tables", []),
         ("_cohort_metrics", "cohorts", ([], [], [])),
         ("_asset_participation_ratios", "participation", []),
-        ("_latest_parity", "parity", None), ("_retention_drift", "retention", ([], [])),
+        ("_latest_parity", "parity", None), ("_retention_drift", "retention", ([], [], [])),
     ):
         def collect(client, *args, marker=marker, value=value):
             client.query(f"SELECT '{marker}'").result()
@@ -541,7 +566,8 @@ def test_u8_r2_cli_startup_tail_and_no_uncounted_report_queries(
     assert allowed == set() and rejected == [] and len(report_queries) == 7
     stored = next(v["data"] for k, v in storage_client.store.items()
                   if k.endswith("-runtime-run.md"))
-    assert "Startup jobs: 1 (including pre-lease calls)" in stored
+    # The window fixture plus the unfinished-runs read under the lease.
+    assert "Startup jobs: 2 (including pre-lease calls)" in stored
     assert "Tail jobs: 1" in stored
     assert "| report |" in stored
     detail = json.loads(next(row["detail"] for row in _ledger_rows(bq_client, "stages")
@@ -553,7 +579,7 @@ def test_u8_r2_cli_startup_tail_and_no_uncounted_report_queries(
 
 def test_rebuild_stage_subset_excludes_extract_load_observe_backfill() -> None:
     stages = STAGES_BY_MODE["rebuild"]
-    assert stages == ("score", "lag", "cohort", "validate", "publish", "report")
+    assert stages == ("build", "validate", "publish", "report")
     assert not {"extract", "load", "observe", "backfill"} & set(stages)
 
 
@@ -588,8 +614,8 @@ def test_stage_routing_precedence_and_publish_dependencies(tmp_path: Path) -> No
         step.name: stage for stage, subset in routed.items() for step in subset.steps
     }
     assert actual == {
-        "ordinary": "score", "mart_cohort": "cohort",
-        "int_observation_cells": "cohort", "int_lookback_windows": "lag",
+        "ordinary": "build", "mart_cohort": "build",
+        "int_observation_cells": "build", "int_lookback_windows": "build",
         "int_lag_prefix": "publish", "cohort_report": "publish",
         "publish_cohort": "publish", "assert_cohort": "validate",
     }
@@ -606,7 +632,7 @@ def test_assertion_precedence_over_lag_literal(tmp_path: Path) -> None:
     }])
     routed = cli._manifest_stages(manifest)
     assert [step.name for step in routed["validate"].steps] == ["int_lag_prefix"]
-    assert not routed["lag"].steps
+    assert not routed["build"].steps
 
 
 def test_production_manifest_stage_mapping_is_pinned() -> None:
@@ -616,107 +642,76 @@ def test_production_manifest_stage_mapping_is_pinned() -> None:
     assert {
         step.name: stage for stage, subset in routed.items() for step in subset.steps
     } == {
-        "mart_performance_campaign": "score",
-        "mart_performance_asset_group": "score",
-        "mart_performance_asset": "score",
-        "mart_asset_performance": "score",
-        "mart_campaign_truth": "score",
-        "mart_entities_campaign": "score",
-        "mart_entities_asset_group": "score",
-        "mart_entities_asset": "score",
-        "mart_entities_asset_group_signal": "score",
-        "mart_entities_campaign_asset": "score",
-        "mart_entities_conversion_action": "score",
-        "mart_entities_customer": "score",
-        "mart_cohort_campaign": "cohort",
-        "mart_cohort_asset_group": "cohort",
-        "mart_cohort_asset": "cohort",
-        "int_complete_snapshot_days": "score",
-        "build_int_complete_snapshot_days": "score",
-        "int_entities_asset": "score",
-        "build_int_entities_asset": "score",
-        "int_entities_asset_group": "score",
-        "build_int_entities_asset_group": "score",
-        "int_entities_asset_group_signal": "score",
-        "build_int_entities_asset_group_signal": "score",
-        "int_entities_campaign_asset": "score",
-        "build_int_entities_campaign_asset": "score",
-        "int_entities_campaign": "score",
-        "build_int_entities_campaign": "score",
-        "int_entities_conversion_action": "score",
-        "build_int_entities_conversion_action": "score",
-        "int_entities_customer_asset": "score",
-        "build_int_entities_customer_asset": "score",
-        "int_entities_customer": "score",
-        "build_int_entities_customer": "score",
-        "int_performance_asset": "score",
-        "build_int_performance_asset": "score",
-        "int_performance_asset_group": "score",
-        "build_int_performance_asset_group": "score",
-        "int_performance_campaign": "score",
-        "build_int_performance_campaign": "score",
-        "stg_conv_asset": "score",
-        "build_stg_conv_asset": "score",
-        "stg_conv_asset_group": "score",
-        "build_stg_conv_asset_group": "score",
-        "stg_conv_campaign": "score",
-        "build_stg_conv_campaign": "score",
-        "stg_entities_asset": "score",
-        "build_stg_entities_asset": "score",
-        "stg_entities_asset_group_asset": "score",
-        "build_stg_entities_asset_group_asset": "score",
-        "stg_entities_asset_group": "score",
-        "build_stg_entities_asset_group": "score",
-        "stg_entities_asset_group_signal": "score",
-        "build_stg_entities_asset_group_signal": "score",
-        "stg_entities_campaign_asset": "score",
-        "build_stg_entities_campaign_asset": "score",
-        "stg_entities_campaign": "score",
-        "build_stg_entities_campaign": "score",
-        "stg_entities_conversion_action": "score",
-        "build_stg_entities_conversion_action": "score",
-        "stg_entities_customer_asset": "score",
-        "build_stg_entities_customer_asset": "score",
-        "stg_entities_customer": "score",
-        "build_stg_entities_customer": "score",
-        "stg_lag_asset_group": "score",
-        "build_stg_lag_asset_group": "score",
-        "stg_lag_campaign": "score",
-        "build_stg_lag_campaign": "score",
-        "stg_volume_asset": "score",
-        "build_stg_volume_asset": "score",
-        "stg_volume_asset_group": "score",
-        "build_stg_volume_asset_group": "score",
-        "stg_volume_campaign": "score",
-        "build_stg_volume_campaign": "score",
-        "v_int_entities_campaign": "score",
-        "v_int_entities_asset_group": "score",
-        "v_int_entities_asset": "score",
-        "v_int_entities_asset_group_signal": "score",
-        "v_int_entities_campaign_asset": "score",
-        "v_int_entities_conversion_action": "score",
-        "v_int_entities_customer": "score",
-        "int_lookback_windows": "lag",
-        "int_lag_prefix": "lag",
-        "int_observation_cells": "cohort",
-        "build_mart_entities_campaign": "score",
-        "build_mart_entities_asset_group": "score",
-        "build_mart_entities_asset": "score",
-        "build_mart_entities_asset_group_signal": "score",
-        "build_mart_entities_campaign_asset": "score",
-        "build_mart_entities_conversion_action": "score",
-        "build_mart_entities_customer": "score",
-        "build_mart_performance_campaign": "score",
-        "build_mart_performance_asset_group": "score",
-        "build_mart_performance_asset": "score",
-        "build_mart_asset_performance": "score",
-        "build_mart_campaign_truth": "score",
-        "build_mart_cohort_campaign": "cohort",
-        "build_mart_cohort_asset_group": "cohort",
-        "build_mart_cohort_asset": "cohort",
-        "mart_bp_campaign": "score",
-        "mart_bp_asset_group": "score",
-        "mart_bp_extended": "score",
+        "mart_performance_campaign": "build",
+        "mart_performance_asset_group": "build",
+        "mart_performance_asset": "build",
+        "mart_entities_campaign": "build",
+        "mart_entities_asset_group": "build",
+        "mart_entities_asset": "build",
+        "mart_entities_asset_group_signal": "build",
+        "mart_entities_campaign_asset": "build",
+        "mart_entities_conversion_action": "build",
+        "mart_entities_customer": "build",
+        "mart_cohort_campaign": "build",
+        "mart_cohort_asset_group": "build",
+        "mart_cohort_asset": "build",
+        "int_complete_snapshot_days": "build",
+        "build_int_complete_snapshot_days": "build",
+        "int_entities_asset": "build",
+        "build_int_entities_asset": "build",
+        "int_entities_asset_group": "build",
+        "build_int_entities_asset_group": "build",
+        "int_entities_asset_group_signal": "build",
+        "build_int_entities_asset_group_signal": "build",
+        "int_entities_campaign_asset": "build",
+        "build_int_entities_campaign_asset": "build",
+        "int_entities_campaign": "build",
+        "build_int_entities_campaign": "build",
+        "int_entities_conversion_action": "build",
+        "build_int_entities_conversion_action": "build",
+        "int_entities_customer_asset": "build",
+        "build_int_entities_customer_asset": "build",
+        "int_entities_customer": "build",
+        "build_int_entities_customer": "build",
+        "int_performance_asset": "build",
+        "build_int_performance_asset": "build",
+        "int_performance_asset_group": "build",
+        "build_int_performance_asset_group": "build",
+        "int_performance_campaign": "build",
+        "build_int_performance_campaign": "build",
+        "v_int_entities_campaign": "build",
+        "v_int_entities_asset_group": "build",
+        "v_int_entities_asset": "build",
+        "v_int_entities_asset_group_signal": "build",
+        "v_int_entities_campaign_asset": "build",
+        "v_int_entities_conversion_action": "build",
+        "v_int_entities_customer": "build",
+        "int_lookback_windows": "build",
+        "build_int_lookback_windows": "build",
+        "int_lag_prefix_campaign": "build",
+        "int_lag_prefix_asset_group": "build",
+        "int_lag_prefix": "build",
+        "int_observation_cells": "build",
+        "build_int_observation_cells": "build",
+        "build_mart_entities_campaign": "build",
+        "build_mart_entities_asset_group": "build",
+        "build_mart_entities_asset": "build",
+        "build_mart_entities_asset_group_signal": "build",
+        "build_mart_entities_campaign_asset": "build",
+        "build_mart_entities_conversion_action": "build",
+        "build_mart_entities_customer": "build",
+        "build_mart_performance_campaign": "build",
+        "build_mart_performance_asset_group": "build",
+        "build_mart_performance_asset": "build",
+        "build_mart_cohort_campaign": "build",
+        "build_mart_cohort_asset_group": "build",
+        "build_mart_cohort_asset": "build",
+        "mart_bp_campaign": "build",
+        "mart_bp_asset_group": "build",
+        "mart_bp_extended": "build",
+        "build_mart_bp_campaign": "build",
+        "build_mart_bp_asset_group": "build",
+        "build_mart_bp_extended": "build",
         "performance_campaign": "publish",
         "performance_asset_group": "publish",
         "performance_asset": "publish",
@@ -785,6 +780,8 @@ def test_rebuild_remaps_both_datasets_through_real_loader(
     rendered = "\n".join(
         render(step, dependencies.config, _ctx()) for step in manifest.steps
     )
+    # Which dataset a rendered statement names decides whether verify mode can
+    # touch the live datasets; the dataset is part of the text only.
     assert f".{prefix}_marts{suffix}." in rendered
     assert f".{prefix}_reporting{suffix}." in rendered
     if verify:
@@ -1001,6 +998,8 @@ def test_production_manifest_publish_succeeds_with_real_runner(
     if dry_run:
         assert bq_client.job_configs
         assert all(job_config.dry_run is True for job_config in bq_client.job_configs)
+        # A dry run sends every statement as a dry run; the fake keeps their text,
+        # and the publish read must not be among them.
         assert not any("MAX(as_of) AS published_as_of" in sql for sql in bq_client.queries)
     expected_stages = list(STAGES_BY_MODE[mode])
     if mode == "rebuild" and not dry_run:
@@ -1014,10 +1013,16 @@ def test_production_manifest_publish_succeeds_with_real_runner(
     assert len(published) == 1
     detail = json.loads(published[0]["detail"])
     assert detail.pop("duration_seconds") >= 0
-    publish_jobs = 9
+    # A dry run checks the 16 statements of publish_reporting one by one
+    # (its BEGIN and COMMIT are left out) besides the 8 reporting ddl steps.
+    publish_jobs = 8 + 16 if dry_run else 9
     assert detail.pop("query_jobs") == publish_jobs
     assert detail.pop("total_jobs") == publish_jobs
-    for metric in ("load_jobs", "export_jobs", "load_path_jobs", "rows_loaded"):
+    for metric in (
+        "load_jobs", "export_jobs", "load_path_jobs", "rows_loaded",
+        # The fake's jobs carry no statistics, so nothing is measured.
+        "bytes_billed", "child_jobs", "measured_jobs",
+    ):
         assert detail.pop(metric) == 0
     assert detail == {
         "steps": 9, "bytes_processed": 0,
@@ -1031,20 +1036,30 @@ def test_production_manifest_publish_succeeds_with_real_runner(
         record.levelname for record in caplog.records
         if record.message == "publish: no reporting steps in this manifest"
     ] == []
-    # Every production SQL step reached the external client through run_manifest.
+    # Every production SQL step reached the external client through run_manifest;
+    # a dry run sends a multi-statement step one statement at a time.
+    from pmax_pack.statements import dry_run_statements, statements
+
+    def sent(step: Any) -> list[str]:
+        sql = render(step, deps.config, render_ctx)
+        if dry_run and len(statements(sql)) > 1:
+            return [statement for _, statement in dry_run_statements(sql)]
+        return [sql]
+
     for step in manifest.steps:
-        assert render(step, deps.config, render_ctx) in bq_client.queries
+        assert all(sql in bq_client.queries for sql in sent(step)), step.name
     assert _ledger_rows(bq_client, "runs")[-1]["status"] == "SUCCESS"
     if dry_run:
-        publish_sql = render(next(
+        publish_sql = sent(next(
             step for step in manifest.steps if step.name == "publish_reporting"
-        ), deps.config, render_ctx)
+        ))
+        assert len(publish_sql) == 16
         published_jobs = [
             job_config for sql, job_config in zip(bq_client.queries, bq_client.job_configs)
-            if sql == publish_sql
+            if sql in publish_sql
         ]
-        assert len(published_jobs) == 1
-        assert published_jobs[0].dry_run is True
+        assert len(published_jobs) == 16
+        assert all(job_config.dry_run is True for job_config in published_jobs)
         report = next(value["data"] for key, value in storage_client.store.items()
                       if key.endswith("-runtime-run.md"))
         assert "dry-run: report collectors skipped" in report
@@ -1059,7 +1074,7 @@ def test_production_manifest_publish_succeeds_with_real_runner(
                    for row in stages)
 
 
-@pytest.mark.parametrize("emptied", ["score", "lag", "cohort"])
+@pytest.mark.parametrize("emptied", ["build"])
 def test_empty_non_publish_stage_still_fails_the_run(
     monkeypatch, bq_client, storage_client, emptied: str,
 ) -> None:
@@ -1696,7 +1711,7 @@ def test_runtime_report_renders_ledger_assertion_rows(
     bq_client,
     storage_client,
 ) -> None:
-    """Round-2 NEW-1: assertion rows read from pmax_ops.assertion_results must
+    """Assertion rows read from pmax_ops.assertion_results must
     reach the rendered report (SOFT warning surfaced, run stays exit 0)."""
     _runtime_harness(monkeypatch, bq_client, storage_client)
     import pmax_pack.runner as runner
@@ -1793,7 +1808,7 @@ def test_runtime_propagates_serial_and_shared_executor_to_all_stages_and_collect
         argv.append("--serial")
     assert cli.main(argv) == 0
     assert [name for name, _ in stage_calls] == [
-        "score", "int_lag_prefix", "mart_cohort", "check", "publish",
+        "score", "check", "publish",
     ]
     assert all(kwargs["serial"] is serial for _, kwargs in stage_calls)
     shared_executor = stage_calls[0][1]["executor"]
@@ -1839,7 +1854,7 @@ def test_config_refuses_invalid_env(env):
         }, run_date=date(2026, 8, 25))
 
 
-@pytest.mark.parametrize("cohort_days", [[0], [0, 1, 7], [7, 30]])
+@pytest.mark.parametrize("cohort_days", [[0, 1, 7], [7, 30]])
 @pytest.mark.parametrize("reporting_dataset", ["pmax_reporting", "custom_reporting_verify"])
 def test_reporting_freshness_is_qualified_and_uses_complete_click_days(
     monkeypatch, cohort_days: list[int], reporting_dataset: str,
@@ -1879,6 +1894,7 @@ def test_reporting_freshness_is_qualified_and_uses_complete_click_days(
     assert set(reporting) == expected_tables
     assert len(seen) == 2
     mart_sql, mart_parameters, _ = seen[0]
+    # Which dataset each count reads is part of the statement text only.
     assert ".pmax_marts." in mart_sql
     assert reporting_dataset not in mart_sql
     assert mart_parameters["window_start"] == ctx.window_start
@@ -1888,21 +1904,20 @@ def test_reporting_freshness_is_qualified_and_uses_complete_click_days(
     assert parameters["reporting_end"] == ctx.as_of - timedelta(days=1)
     assert "window_start" not in parameters
     assert kwargs["config"] is config
-    positive = min((day for day in cohort_days if day > 0), default=None)
+    positive = min(day for day in cohort_days if day > 0)
     for table, metric in reporting.items():
         field = "click_date" if table.startswith("cohort_") else "date"
+        # The dataset and the partition bound of each read limit what BigQuery
+        # scans, which DuckDB cannot show; the counts are run above.
         assert f"FROM `fixture-project.{reporting_dataset}.{table}`" in sql
         assert f"WHERE {field} BETWEEN @reporting_start AND @reporting_end" in sql
+        # A Google lag rung is complete one day after its horizon opens.
         delay = min(cohort_days) + 1 if table == "cohort_asset" else (
-            positive if table.startswith("cohort_") else 1
+            positive + 1 if table.startswith("cohort_") else 1
         )
-        expected = ctx.as_of - timedelta(days=delay) if delay is not None else None
-        assert metric.expected_fresh_through == expected
+        assert metric.expected_fresh_through == ctx.as_of - timedelta(days=delay)
         assert metric.row_count == 2
-        assert metric.expectation_note == (
-            "no configured expectation (ladder has no positive rung)"
-            if delay is None else None
-        )
+        assert metric.expectation_note is None
 
 
 def test_missing_reporting_freshness_keeps_marts_and_renders_info(monkeypatch, bq_client, storage_client):
@@ -1917,14 +1932,14 @@ def test_missing_reporting_freshness_keeps_marts_and_renders_info(monkeypatch, b
         seen.append(sql)
         if ".pmax_reporting." in sql:
             raise NotFound("reporting tables do not exist")
-        return [{"table_name": "mart_campaign_truth", "row_count": 12,
+        return [{"table_name": "mart_performance_campaign", "row_count": 12,
                  "fresh_through": _ctx().as_of}]
 
     monkeypatch.setattr(cli, "_query_rows", query_rows)
     metrics = cli._table_metrics(bq_client, config, _ctx())
     assert len(seen) == 2
     assert len(metrics) == 9
-    assert metrics[0].table == "mart_campaign_truth"
+    assert metrics[0].table == "mart_performance_campaign"
     assert metrics[0].row_count == 12
     assert metrics[0].expectation_note is None
     reporting = metrics[1:]
@@ -1937,7 +1952,7 @@ def test_missing_reporting_freshness_keeps_marts_and_renders_info(monkeypatch, b
         unknown_lag=[], coverage=[], assumed_current=[], asset_participation=[], crashed_runs=[],
     )
     report = build_report(source)
-    assert "| mart_campaign_truth | 12 |" in report.markdown
+    assert "| mart_performance_campaign | 12 |" in report.markdown
     for item in reporting:
         assert f"| {item.table} | 0 | - | not yet published | INFO |" in report.markdown
 
@@ -2047,7 +2062,7 @@ def test_preflight_refuses_older_generation_and_records_decision(
     assert stage_rows[0]["status"] == "STARTED"
     if refused:
         assert {row["stage"] for row in stages} == {"preflight"}
-        for stage in ("score", "lag", "cohort", "validate", "publish"):
+        for stage in ("build", "validate", "publish"):
             for step in cli._manifest_stages(manifest)[stage].steps:
                 assert render(step, deps.config, ctx) not in bq_client.queries
     failed = refused or publish_fails
@@ -2082,6 +2097,8 @@ def test_preflight_refuses_older_generation_and_records_decision(
     else:
         assert len(guard_calls) == 1
         sql, job_config = guard_calls[0]
+        # BigQuery refuses this table without a partition filter, which DuckDB
+        # cannot show, so the guard's all-dates bound is read as text.
         assert "FROM `fixture-project.pmax_reporting.campaign_truth`" in sql
         assert "WHERE date BETWEEN DATE '0001-01-01' AND DATE '9999-12-31'" in sql
         assert job_config.labels["env"] == deps.config.env
@@ -2091,3 +2108,564 @@ def test_preflight_refuses_older_generation_and_records_decision(
         if not failed and published != "missing":
             transaction = render(next(s for s in manifest.steps if s.name == "publish_reporting"), deps.config, ctx)
             assert bq_client.queries.index(sql) < bq_client.queries.index(transaction)
+
+
+def test_skipped_run_queries_nothing_and_resolves_no_accounts(
+    monkeypatch, bq_client, storage_client,
+) -> None:
+    """With the lease held, no window query, checkpoint read or account
+    resolution runs; the linked exit keeps "lease held"."""
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    resolutions: list[bool] = []
+
+    def resolve():
+        resolutions.append(True)
+        return SimpleNamespace(configured=["1234567890"], resolved=["1234567890"])
+
+    monkeypatch.setattr(
+        cli,
+        "_load_runtime_dependencies",
+        lambda args, run_day: replace(
+            _fake_runtime_dependencies(args, bq_client, storage_client),
+            resolve=resolve,
+        ),
+    )
+    held = Lease(storage_client, "report-bucket", "lease.json")
+    assert held.acquire("holder", "run", datetime.now(timezone.utc))
+    assert cli.main(["run"]) == 0
+    assert bq_client.queries == []
+    assert resolutions == []
+    exits = [row for row in _ledger_rows(bq_client, "runs") if row["event"] == "EXITED"]
+    assert exits[-1]["status"] == "SKIPPED"
+    assert exits[-1]["report_uri"]
+    assert exits[-1]["stage_reached"] is None
+    assert exits[-1]["error"] == "lease held"
+
+
+def test_failed_run_reports_under_the_lease_and_links_stage_and_error(
+    monkeypatch, bq_client, storage_client,
+) -> None:
+    """The failure report is written while the run still holds the lease.
+    The linked exit row names the failing stage and the error."""
+    from pmax_pack import report
+    import pmax_pack.runner as runner
+
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    monkeypatch.setattr(
+        runner,
+        "run_manifest",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("score exploded")),
+    )
+    lease_held_at_upload: list[bool] = []
+    original_write = report.write_report
+
+    def recording_write(client, bucket, written, **kwargs):
+        lease_held_at_upload.append("lease.json" in storage_client.store)
+        return original_write(client, bucket, written, **kwargs)
+
+    monkeypatch.setattr(report, "write_report", recording_write)
+    assert cli.main(
+        ["rebuild", "--as-of", "2026-08-25", "--target-dataset", "pmax_marts"]
+    ) == 1
+    assert lease_held_at_upload[0] is True
+    exits = [row for row in _ledger_rows(bq_client, "runs") if row["event"] == "EXITED"]
+    linked = exits[-1]
+    assert linked["status"] == "FAILED"
+    assert linked["report_uri"]
+    assert linked["stage_reached"] == "build"
+    assert "score exploded" in linked["error"]
+
+
+def test_linked_exit_of_a_report_failure_carries_the_hard_failures(
+    monkeypatch, bq_client, storage_client,
+) -> None:
+    """A run whose stages passed but whose report fails names the reason."""
+    import pmax_pack.runner as runner
+
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    monkeypatch.setattr(runner, "run_manifest", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        cli, "_assertion_checks",
+        lambda *args: [cli_report_check("assert_fixture", "HARD", "forced")],
+    )
+    assert cli.main(
+        ["rebuild", "--as-of", "2026-08-25", "--target-dataset", "pmax_marts_verify"]
+    ) == 1
+    exits = [row for row in _ledger_rows(bq_client, "runs") if row["event"] == "EXITED"]
+    assert exits[-1]["stage_reached"] == "report"
+    assert "assert_fixture: forced" in exits[-1]["error"]
+
+
+def cli_report_check(name: str, severity: str, detail: str):
+    from pmax_pack.report import CheckResult
+
+    return CheckResult(name=name, severity=severity, passed=False, detail=detail)
+
+
+# --- run engine: stop, lease and load paths ---
+
+
+def test_sigterm_raises_once_and_restores_the_previous_handler() -> None:
+    import os
+    import signal
+
+    from pmax_pack.runner import RunTerminated
+
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        with pytest.raises(RunTerminated):
+            with cli._sigterm_raises():
+                os.kill(os.getpid(), signal.SIGTERM)
+                for _ in range(1000):
+                    pass
+        with cli._sigterm_raises():
+            handler = signal.getsignal(signal.SIGTERM)
+            with pytest.raises(RunTerminated):
+                handler(signal.SIGTERM, None)
+            # A second SIGTERM during cleanup is ignored.
+            handler(signal.SIGTERM, None)
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.parametrize("mode", ["rebuild", "run"])
+def test_sigterm_mid_run_writes_failed_exit_and_drains_the_lease(
+    monkeypatch, bq_client, storage_client, _reset_termination_state, mode,
+) -> None:
+    """SIGTERM end to end with a pool worker blocked in a table-changing job.
+
+    cli.main returns inside the bound without joining that worker, sends one
+    cancel, writes the FAILED exit row, rewrites the lease with the 120 s
+    drain expiry under its own run id (never deletes it), writes a
+    collector-free report with its linked exit row, leaves an existing
+    latest.md untouched, then exits (recorded).
+    """
+    import os
+    import signal
+    import threading
+    import time
+
+    frozen = datetime(2026, 8, 25, 23, 59, 59, tzinfo=timezone.utc)
+    monkeypatch.setattr(cli, "_utc_now", lambda: frozen)
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    if mode == "run":
+        args = cli._build_parser().parse_args(["run"])
+        deps = _fake_runtime_dependencies(args, bq_client, storage_client)
+        deps.config.start_date = _ctx().as_of
+        deps.config.timezone_override = "UTC"
+
+        class EmptyAdsFetcher:
+            def fetch(self, query_text, *, customer_ids, args):
+                return []
+
+        deps = replace(deps, fetcher=EmptyAdsFetcher())
+        monkeypatch.setattr(cli, "_load_runtime_dependencies", lambda *a: deps)
+        monkeypatch.setattr(
+            bq_client, "get_dataset", lambda dataset: object(), raising=False,
+        )
+    latest_key = "reports/fixture-project/latest.md"
+    storage_client.bucket("report-bucket").blob(latest_key).upload_from_string(
+        "# PASS: an earlier night\n"
+    )
+    release, started = threading.Event(), threading.Event()
+    cancelled: list[tuple[str, object]] = []
+    blocked: list[str] = []
+
+    class BlockedJob:
+        location, total_bytes_processed = "EU", 0
+        state = "RUNNING"
+
+        def __init__(self):
+            blocked.append(f"job-score-{len(blocked)}")
+            self.job_id = blocked[-1]
+
+        def result(self, timeout=None):
+            started.set()
+            release.wait(timeout=30)
+            return []
+
+    original_query = bq_client.query
+
+    def query(sql, **kwargs):
+        # Every score step blocks in its job wait; the real run_manifest
+        # schedules them and waits for the first to finish.
+        config = kwargs.get("job_config")
+        if (getattr(config, "labels", None) or {}).get("stage") == "build":
+            return BlockedJob()
+        return original_query(sql, **kwargs)
+
+    monkeypatch.setattr(bq_client, "query", query)
+    monkeypatch.setattr(
+        bq_client, "cancel_job",
+        lambda job_id, **k: cancelled.append((job_id, k.get("retry", "default"))),
+        raising=False,
+    )
+    collectors: list[str] = []
+    monkeypatch.setattr(cli, "_assertion_checks", lambda *a: collectors.append("x") or [])
+    timer = threading.Thread(
+        target=lambda: started.wait(10) and os.kill(os.getpid(), signal.SIGTERM),
+    )
+    timer.start()
+    argv = (
+        ["rebuild", "--as-of", "2026-08-25", "--target-dataset", "pmax_marts_verify"]
+        if mode == "rebuild" else ["run"]
+    )
+    # Without the CLI's handler the signal is ignored and the run would hang.
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    began = time.monotonic()
+    try:
+        assert cli.main(argv) == 1
+        assert time.monotonic() - began < 8
+        assert not release.is_set()
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        release.set()
+        timer.join(timeout=10)
+    assert _reset_termination_state == [1]
+    # One best-effort cancel per running step, no retry, nothing polled.
+    assert blocked
+    assert sorted(cancelled) == sorted((job_id, None) for job_id in blocked)
+    assert collectors == []
+    exits = [row for row in _ledger_rows(bq_client, "runs") if row["event"] == "EXITED"]
+    assert exits[0]["status"] == "FAILED"
+    assert exits[0]["stage_reached"] == "build"
+    assert "SIGTERM" in exits[0]["error"]
+    assert exits[-1]["status"] == "FAILED"
+    assert exits[-1]["report_uri"].endswith("-runtime-run.md")
+    assert "SIGTERM" in exits[-1]["error"]
+    lease_events = [row["event"] for row in _ledger_rows(bq_client, "lease_events")]
+    assert lease_events[-1] == "RENEWED"
+    assert "RELEASED" not in lease_events
+    lease_key = "lease-pmax_marts_verify.json" if mode == "rebuild" else "lease.json"
+    body = json.loads(storage_client.store[lease_key]["data"])
+    assert body["run_id"] == exits[0]["run_id"]
+    left = datetime.fromisoformat(body["expires_at"]) - frozen
+    assert left == timedelta(seconds=120)
+    assert storage_client.store[latest_key]["data"] == "# PASS: an earlier night\n"
+    assert storage_client.store[latest_key]["generation"] == 1
+
+
+def test_sigterm_at_the_lease_release_leaves_a_successful_run_success(
+    monkeypatch, bq_client, storage_client, _reset_termination_state,
+) -> None:
+    """Settlement through cli.main: SIGTERM while the lease is being deleted.
+
+    The run already wrote SUCCESS and its settlement began, so the signal is
+    ignored: exit 0, no hard exit, no FAILED row over the SUCCESS, latest.md
+    replaced and the daily success line still written.
+    """
+    import os
+    import signal
+
+    from fakes import FakeBlob
+    from pmax_pack.runner import load_manifest, render
+
+    frozen = datetime(2026, 8, 25, 23, 59, 59, tzinfo=timezone.utc)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen
+
+    monkeypatch.setattr(cli, "datetime", FrozenDatetime)
+    monkeypatch.setattr(cli, "_utc_now", lambda: frozen)
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    args = cli._build_parser().parse_args(["run"])
+    deps = _fake_runtime_dependencies(args, bq_client, storage_client)
+    deps.config.start_date = _ctx().as_of
+    deps.config.timezone_override = "UTC"
+
+    class EmptyAdsFetcher:
+        def fetch(self, query_text, *, customer_ids, args):
+            return []
+
+    deps = replace(deps, fetcher=EmptyAdsFetcher())
+    monkeypatch.setattr(cli, "_load_runtime_dependencies", lambda *a: deps)
+    monkeypatch.setattr(bq_client, "get_dataset", lambda dataset: object(), raising=False)
+    manifest = load_manifest(cli._MANIFEST_PATH)
+    render_ctx = replace(
+        _ctx(), window_start=cli._transform_window_start(deps.config, _ctx().as_of, None),
+    )
+    for step in manifest.steps:
+        if step.kind == "assertion":
+            bq_client.query_rows_by_marker[render(step, deps.config, render_ctx)] = [{
+                "passed": True, "observed": 1, "expected": 1, "detail": "fixture",
+            }]
+    original_delete = FakeBlob.delete
+
+    def delete_then_sigterm(self, *a, **k):
+        original_delete(self, *a, **k)
+        if self.name == "lease.json":
+            os.kill(os.getpid(), signal.SIGTERM)
+            for _ in range(1000):
+                pass
+
+    monkeypatch.setattr(FakeBlob, "delete", delete_then_sigterm)
+    emitted: list[str] = []
+    monkeypatch.setattr(cli, "_emit_daily_success", lambda ctx: emitted.append(ctx.run_id))
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        assert cli.main(["run"]) == 0
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert _reset_termination_state == []
+    exits = [row for row in _ledger_rows(bq_client, "runs") if row["event"] == "EXITED"]
+    assert [row["status"] for row in exits] == ["SUCCESS", "SUCCESS"]
+    assert exits[-1]["report_uri"].endswith("-runtime-run.md")
+    assert [row["event"] for row in _ledger_rows(bq_client, "lease_events")][-1] == "RELEASED"
+    assert "lease.json" not in storage_client.store
+    assert storage_client.store["reports/fixture-project/latest.md"]["data"].startswith("# PASS")
+    assert emitted == [exits[0]["run_id"]]
+
+
+def test_lease_lost_during_load_fails_without_collectors_or_latest(
+    monkeypatch, bq_client, storage_client,
+) -> None:
+    """End to end: a taken-over run replaces no raw table, reads nothing on
+    the new holder's behalf and leaves latest.md alone."""
+    import pmax_pack.pipeline as pipeline
+
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    for name in ("extract", "observe", "backfill"):
+        monkeypatch.setattr(
+            pipeline, f"bind_{name}_stage",
+            lambda _name=name, **k: Stage(_name, lambda ctx: None),
+        )
+    swaps: list[str] = []
+
+    def flush(*args, **kwargs):
+        # Another run took the lease after it expired.
+        storage_client.store["lease.json"]["generation"] += 1
+        kwargs["before_swap"]()
+        swaps.append("swapped")
+        return 2
+
+    monkeypatch.setattr("pmax_pack.loader.flush_staged", flush)
+    monkeypatch.setattr("pmax_pack.loader.sweep_landing_tables", lambda *a, **k: 0)
+    collectors: list[str] = []
+    monkeypatch.setattr(cli, "_assertion_checks", lambda *a: collectors.append("x") or [])
+    assert cli.main(["run"]) == 1
+    assert swaps == [] and collectors == []
+    exits = [row for row in _ledger_rows(bq_client, "runs") if row["event"] == "EXITED"]
+    assert exits[0]["stage_reached"] == "load"
+    assert "taken over" in exits[0]["error"]
+    assert exits[-1]["report_uri"].endswith("-runtime-run.md")
+    assert "lease.json" in storage_client.store  # the new holder's lease survives
+    assert not any(key.endswith("latest.md") for key in storage_client.store)
+
+
+def test_skipped_first_run_execution_queries_nothing(
+    monkeypatch, bq_client, storage_client,
+) -> None:
+    """The ladder's first run reads the plan only under the lease."""
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    monkeypatch.setenv("PMAX_LEASE_MODE", "first_run")
+    assert Lease(storage_client, "report-bucket", "lease.json").acquire(
+        "holder", "run", datetime.now(timezone.utc),
+    )
+    assert cli.main(["run"]) == 0
+    assert bq_client.queries == []
+    exits = [row for row in _ledger_rows(bq_client, "runs") if row["event"] == "EXITED"]
+    assert exits[0]["status"] == "SKIPPED"
+
+
+def test_pre_lease_failure_never_blocks_the_leased_runs_latest(
+    monkeypatch, bq_client, storage_client,
+) -> None:
+    """Run 2 fails before its lease while run 1 holds it; run 1's
+    PASS still replaces latest.md, and run 2 uploads only its own report."""
+    import pmax_pack.pipeline as pipeline
+    import pmax_pack.runner as runner
+
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    for name in ("extract", "load", "observe", "backfill"):
+        monkeypatch.setattr(
+            pipeline, f"bind_{name}_stage",
+            lambda _name=name, **k: Stage(_name, lambda ctx: None),
+        )
+    monkeypatch.setattr(cli, "_observed_dates", lambda *a, **k: {})
+    loaded = cli._load_runtime_dependencies
+    calls: list[int] = []
+    collectors: list[str] = []
+
+    def dependencies(args, run_day):
+        calls.append(1)
+        deps = loaded(args, run_day)
+        if len(calls) == 2:
+            return replace(deps, bootstrap_error="fixture bootstrap failure")
+        return deps
+
+    monkeypatch.setattr(cli, "_load_runtime_dependencies", dependencies)
+    nested: list[int] = []
+
+    def score(*args, **kwargs):
+        if not nested:
+            # Run 2 starts while run 1 holds the lease, so its id is later.
+            nested.append(cli.main(["run"]))
+        return []
+
+    monkeypatch.setattr(runner, "run_manifest", score)
+    original_assertions = cli._assertion_checks
+
+    def assertions(*args):
+        collectors.append("x")
+        return original_assertions(*args)
+
+    monkeypatch.setattr(cli, "_assertion_checks", assertions)
+    from pmax_pack import report as report_module
+
+    original_write = report_module.write_report
+    latest_flags: list[tuple[str, bool]] = []
+
+    def write(*args, **kwargs):
+        latest_flags.append((args[2].run_id, kwargs.get("update_latest", True)))
+        return original_write(*args, **kwargs)
+
+    monkeypatch.setattr(report_module, "write_report", write)
+    assert cli.main(["run"]) == 0
+    assert nested == [1]
+    assert collectors == ["x"]  # only run 1 collected
+    # Run 2's first write and its budget refresh both leave latest.md.
+    first_run = latest_flags[-1][0]
+    assert [flag for run, flag in latest_flags if run != first_run] == [False, False]
+    latest = storage_client.store["reports/fixture-project/latest.md"]["data"]
+    assert latest.startswith("# PASS:")
+    reports = [key for key in storage_client.store
+               if key.startswith("reports/fixture-project/run-")]
+    assert len(reports) == 2
+
+
+def test_first_report_upload_failure_after_publish_records_a_failed_run(
+    monkeypatch, bq_client, storage_client,
+) -> None:
+    """The report upload after publish fails; the run is FAILED under the
+    lease with the failure report as its linked row."""
+    from pmax_pack import report
+
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    monkeypatch.setattr("pmax_pack.runner.run_manifest", lambda *args, **kwargs: [])
+    original_write = report.write_report
+    writes: list[str] = []
+
+    def write(*args, **kwargs):
+        writes.append(args[-1].markdown)
+        if len(writes) == 1:
+            raise RuntimeError("report upload unavailable")
+        return original_write(*args, **kwargs)
+
+    monkeypatch.setattr(report, "write_report", write)
+    assert cli.main([
+        "rebuild", "--as-of", "2026-08-25", "--target-dataset", "pmax_marts_verify",
+    ]) == 1
+    stages = {(row["stage"], row["status"]) for row in _ledger_rows(bq_client, "stages")}
+    assert ("publish", "SUCCESS") in stages and ("report", "FAILED") in stages
+    stored = next(v["data"] for k, v in storage_client.store.items()
+                  if k.endswith("-runtime-run.md"))
+    assert stored.startswith("# FAIL:")
+    assert "report upload unavailable" in stored
+    exits = [row for row in _ledger_rows(bq_client, "runs") if row["event"] == "EXITED"]
+    assert exits[-1]["status"] == "FAILED"
+    assert exits[-1]["report_uri"].endswith("-runtime-run.md")
+
+
+def test_verification_rebuild_holds_a_lease_keyed_by_its_destination(
+    monkeypatch, bq_client, storage_client,
+) -> None:
+    """A second verification rebuild is SKIPPED; the live lease is untouched."""
+    import pmax_pack.runner as runner
+
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        runner, "run_manifest",
+        lambda *a, **k: seen.append(sorted(storage_client.store)) or [],
+    )
+    argv = ["rebuild", "--as-of", "2026-08-25", "--target-dataset", "pmax_marts_verify"]
+    assert cli.main(argv) == 0
+    assert seen and all("lease-pmax_marts_verify.json" in keys for keys in seen)
+    assert all("lease.json" not in keys for keys in seen)
+    held = Lease(storage_client, "report-bucket", "lease-pmax_marts_verify.json")
+    assert held.acquire("other-rebuild", "rebuild", datetime.now(timezone.utc))
+    bq_client.inserts.clear()
+    seen.clear()
+    assert cli.main(argv) == 0
+    assert seen == []
+    exits = [row for row in _ledger_rows(bq_client, "runs") if row["event"] == "EXITED"]
+    assert exits[0]["status"] == "SKIPPED"
+
+
+@pytest.mark.parametrize("target,holds_verify_lease,closes", [
+    ("pmax_marts", False, True),
+    # A run that still holds the verification lease may be alive.
+    ("pmax_marts", True, False),
+    # A verification rebuild owns only its own lease: no global sweep.
+    ("pmax_marts_verify", False, False),
+])
+def test_run_closes_a_stale_unfinished_run_under_the_lease(
+    monkeypatch, bq_client, storage_client, target, holds_verify_lease, closes,
+) -> None:
+    """A run killed without an exit row gets one from the next run, and
+    only when it cannot still be alive."""
+    import pmax_pack.runner as runner
+
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    monkeypatch.setattr(runner, "run_manifest", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_reporting_publish_preflight", lambda *a, **k: {
+        "decision": "fixture", "requested_as_of": "2026-08-25",
+        "published_as_of": None, "allow_older_as_of": False,
+    })
+    if holds_verify_lease:
+        assert Lease(storage_client, "report-bucket", "lease-pmax_marts_verify.json").acquire(
+            "killed-run", "rebuild", datetime.now(timezone.utc),
+        )
+    bq_client.query_rows_by_marker["AND status = 'RUNNING'"] = [{
+        "run_id": "killed-run", "mode": "rebuild", "status": "RUNNING",
+        "as_of_date": "2026-08-23", "accounts_configured": [1234567890],
+        "accounts_resolved": [1234567890], "window_start": "2026-05-25",
+        "window_end": "2026-08-23", "image_digest": "sha256:fixture",
+        "credential_fingerprint": "fixture-fingerprint", "checkpoint_hash": "hash",
+        # Naive on purpose: timestamps are normalised to UTC before comparing.
+        "event_ts": datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=30),
+    }]
+    assert cli.main(["rebuild", "--as-of", "2026-08-25", "--target-dataset", target]) == 0
+    closed = [row for row in _ledger_rows(bq_client, "runs")
+              if row["run_id"] == "killed-run"]
+    if not closes:
+        assert closed == []
+        return
+    assert [(row["event"], row["status"]) for row in closed] == [("EXITED", "FAILED")]
+    assert closed[0]["error"].startswith("ended without an exit row; closed by run rebuild-")
+
+
+@pytest.mark.parametrize("rejected", [0, 2])
+def test_rejected_load_rows_reach_stage_detail_and_a_soft_report_line(
+    monkeypatch, bq_client, storage_client, rejected,
+) -> None:
+    """Rows the load refused are counted, never dropped silently."""
+    import pmax_pack.pipeline as pipeline
+    import pmax_pack.runner as runner
+
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    for name in ("extract", "observe", "backfill"):
+        monkeypatch.setattr(
+            pipeline, f"bind_{name}_stage",
+            lambda _name=name, **k: Stage(_name, lambda ctx: None),
+        )
+    monkeypatch.setattr(runner, "run_manifest", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_observed_dates", lambda *a, **k: {})
+
+    def flush(*args, **kwargs):
+        kwargs["rejected"]["volume_campaign"] = rejected
+        return 2
+
+    monkeypatch.setattr("pmax_pack.loader.flush_staged", flush)
+    monkeypatch.setattr("pmax_pack.loader.sweep_landing_tables", lambda *a, **k: 0)
+    assert cli.main(["run"]) == 0
+    load = next(json.loads(row["detail"]) for row in _ledger_rows(bq_client, "stages")
+                if row["stage"] == "load" and row["status"] == "SUCCESS")
+    assert load["rejected_rows"] == {"volume_campaign": rejected}
+    report = next(v["data"] for k, v in storage_client.store.items()
+                  if k.endswith("-runtime-run.md"))
+    assert "load_rejected_rows" in report
+    assert f"volume_campaign: {rejected}" in report

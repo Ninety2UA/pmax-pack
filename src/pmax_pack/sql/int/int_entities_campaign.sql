@@ -1,14 +1,14 @@
--- Rebuild int_entities_campaign with one atomic table transaction.
-BEGIN TRANSACTION;
-DELETE FROM `{{ project }}.{{ marts_dataset }}.int_entities_campaign` WHERE snapshot_date = @as_of;
-
-INSERT INTO `{{ project }}.{{ marts_dataset }}.int_entities_campaign`
+-- One atomic statement replaces the run day's partition: MERGE with a
+-- constant false condition inserts every source row and deletes the
+-- target rows of @as_of, scanning only that partition.
+MERGE `{{ project }}.{{ marts_dataset }}.int_entities_campaign` AS T
+USING (
 WITH
 bounds AS (
   SELECT s.account_id, s.campaign_id,
     MIN(s.snapshot_date) AS first_seen_date,
     MAX(s.snapshot_date) AS last_seen_date
-  FROM `{{ project }}.{{ marts_dataset }}.stg_entities_campaign` AS s
+  FROM {{ raw_latest('entities_campaign', 'history') }} AS s
   JOIN `{{ project }}.{{ marts_dataset }}.int_complete_snapshot_days` AS c
     USING (account_id, snapshot_date)
   WHERE s.snapshot_date <= @as_of
@@ -26,13 +26,15 @@ SELECT s.snapshot_date, s.account_id, s.campaign_id, s.campaign_name,
   s.status, s.primary_status, s.primary_status_reasons,
   s.advertising_channel_type, s.asset_automation_settings,
   s.positive_geo_target_type, s.negative_geo_target_type,
-  s.start_date_time, s.end_date_time, s.budget_id, s.budget_amount_micros,
+  SAFE.PARSE_DATETIME('%F %T', NULLIF(s.start_date_time, '')) AS start_date_time,
+  SAFE.PARSE_DATETIME('%F %T', NULLIF(s.end_date_time, '')) AS end_date_time,
+  s.budget_id, s.budget_amount_micros,
   s.budget_explicitly_shared, s.budget_period, s.url_expansion_opt_out,
   CAST(NULL AS DATE) AS first_seen_date,
   CAST(NULL AS DATE) AS last_seen_date, FALSE AS inferred_removed,
   'observed' AS attribute_provenance,
-  s.source_run_id, @run_id
-FROM `{{ project }}.{{ marts_dataset }}.stg_entities_campaign` AS s
+  s.source_run_id, @run_id AS built_by_run_id
+FROM {{ raw_latest('entities_campaign', 'as_of') }} AS s
 JOIN bounds AS b USING (account_id, campaign_id)
 JOIN `{{ project }}.{{ marts_dataset }}.int_complete_snapshot_days` AS c
   USING (account_id, snapshot_date)
@@ -48,5 +50,8 @@ SELECT n.next_complete_date, n.account_id, n.campaign_id,
   CAST(NULL AS DATE), CAST(NULL AS DATE), TRUE, 'inferred-removed',
   CAST(NULL AS STRING), @run_id
 FROM next_complete AS n
-WHERE n.next_complete_date = @as_of;
-COMMIT TRANSACTION;
+WHERE n.next_complete_date = @as_of
+) AS S
+ON FALSE
+WHEN NOT MATCHED THEN INSERT ROW
+WHEN NOT MATCHED BY SOURCE AND T.snapshot_date = @as_of THEN DELETE;

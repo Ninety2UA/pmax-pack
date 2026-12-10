@@ -1,7 +1,6 @@
 """Extract, staging, backfill, and report_to_rows tests. Proof-first for U2."""
 from __future__ import annotations
 
-import ast
 import json
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -18,13 +17,12 @@ from pmax_pack.extract import (
     backfill_plan,
     checkpoint_hash_for,
     chunk_bounds,
-    fetched_date_range,
-    report_to_rows,
     run_backfill,
-    stage_rows,
 )
 from pmax_pack.ledger import Ledger
 from pmax_pack.loader import flush_staged
+from fakes import ChunkLedger, FakeReport, RecordingBQ
+from row_helpers import report_to_rows, stage_rows
 
 ACCOUNT = "1234567890"
 ACCOUNT_B = "2345678901"
@@ -49,144 +47,6 @@ def _valid_raw(**overrides):
     }
     raw.update(overrides)
     return raw
-
-
-class FakeReport:
-    def __init__(self, rows: list[dict]):
-        self._rows = rows
-
-    def to_list(self, row_type: str = "list", **kwargs):
-        if row_type == "dict":
-            return [dict(r) for r in self._rows]
-        return self._rows
-
-
-class FakeLedger:
-    def __init__(self, pending=None):
-        self.done: list[tuple] = []
-        self.pending_map = pending or {}
-        self.pending_calls: list[str] = []
-        self.frozen_calls: list[str] = []
-        self.errors: list[str] = []
-        self.stage_events: list[tuple] = []
-
-    def pending_chunks(
-        self,
-        account_id,
-        wall_start,
-        checkpoint_hash,
-        configured_chunks,
-        required_families,
-    ):
-        key = str(account_id)
-        self.pending_calls.append(key)
-        if key in self.pending_map:
-            return list(self.pending_map[key])
-        return list(configured_chunks)
-
-    def frozen_chunks(self, account_id, wall_start, configured_chunks):
-        self.frozen_calls.append(str(account_id))
-        return []
-
-    def checkpoint_done(
-        self,
-        account_id,
-        chunk,
-        family,
-        checkpoint_hash,
-        run_id,
-        now=None,
-    ):
-        self.done.append(
-            (str(account_id), chunk, family, checkpoint_hash, run_id)
-        )
-
-    def stage_finished(
-        self,
-        run_id,
-        stage,
-        status,
-        account_id,
-        detail,
-        error,
-        now=None,
-    ):
-        if error is not None:
-            self.errors.append(error)
-        self.stage_events.append((stage, status, error))
-
-
-class RecordingBQ:
-    def __init__(self):
-        self.loads: list[dict] = []
-        self.queries: list[dict] = []
-        self.datasets: set[str] = set()
-        self.tables: dict[str, object] = {}
-
-    def list_tables(self, dataset):
-        return []
-
-    def delete_table(self, table_id, not_found_ok=False):
-        self.tables.pop(str(table_id), None)
-
-    def query(self, sql, job_config=None, **kwargs):
-        self.queries.append({"sql": sql, "job_config": job_config})
-
-        class _Job:
-            total_bytes_processed = 0
-            job_id = "fake-swap"
-
-            def result(self, timeout=None):
-                return []
-
-        return _Job()
-
-    def get_dataset(self, dataset_id):
-        if dataset_id not in self.datasets:
-            from google.api_core.exceptions import NotFound
-
-            raise NotFound(dataset_id)
-        return object()
-
-    def create_dataset(self, dataset, exists_ok=False):
-        ds_id = getattr(dataset, "dataset_id", None) or str(dataset)
-        self.datasets.add(str(dataset) if "." in str(dataset) else ds_id)
-        return dataset
-
-    def get_table(self, table_id):
-        if table_id not in self.tables:
-            from google.api_core.exceptions import NotFound
-
-            raise NotFound(table_id)
-        return self.tables[table_id]
-
-    def create_table(self, table, exists_ok=False):
-        tid = getattr(table, "full_table_id", None) or str(table)
-        self.tables[tid] = table
-        return table
-
-    def load_table_from_file(self, file_obj, destination, job_config=None, **kwargs):
-        payload = file_obj.read()
-        if isinstance(payload, str):
-            payload = payload.encode("utf-8")
-        rows = []
-        if payload.strip():
-            for line in payload.splitlines():
-                if line.strip():
-                    rows.append(json.loads(line))
-        self.loads.append(
-            {
-                "destination": str(destination),
-                "rows": rows,
-                "job_config": job_config,
-            }
-        )
-
-        class _Job:
-            def result(self_inner, timeout=None):
-                return None
-
-        return _Job()
 
 
 class FakeFetcher:
@@ -259,21 +119,6 @@ def test_report_to_rows_keeps_lists_and_coerces_types():
     assert "loaded_at" in row
 
 
-def test_fetched_date_range_min_max():
-    rows = [
-        {"date": "2026-08-01", "account_id": 1},
-        {"date": "2026-08-20", "account_id": 1},
-        {"date": "2026-08-10", "account_id": 1},
-    ]
-    lo, hi = fetched_date_range(rows)
-    assert lo == date(2026, 8, 1)
-    assert hi == date(2026, 8, 20)
-
-
-def test_fetched_date_range_empty():
-    assert fetched_date_range([]) == (None, None)
-
-
 def test_stage_rows_unions_accounts_per_table_day():
     staging: dict = {}
     stage_rows(
@@ -335,7 +180,7 @@ def test_two_accounts_one_partition_failure_leaves_partition_untouched():
         by_account={ACCOUNT: [_volume_row(ACCOUNT, "2026-08-20", 1)]},
         fail_account=ACCOUNT_B,
     )
-    from conftest import FakeBQClient, FakeStorageClient
+    from fakes import FakeBQClient, FakeStorageClient
 
     ledger_bq = FakeBQClient()
     ledger = Ledger(ledger_bq, "example-project", "pmax_ops", now_fn=lambda: NOW)
@@ -417,7 +262,7 @@ def test_extract_accounts_union_then_one_flush():
 
 def test_backfill_ae12_skips_completed_june_july(monkeypatch):
     cfg = parse_config(_valid_raw(start_date="2026-06-01"))
-    ledger = FakeLedger(
+    ledger = ChunkLedger(
         pending={ACCOUNT: ["2026-08"]},
     )
     fetched: list[tuple[str, str]] = []
@@ -465,7 +310,7 @@ def test_backfill_ae12_skips_completed_june_july(monkeypatch):
 
 def test_backfill_failure_on_august_keeps_prior_checkpoints(monkeypatch):
     cfg = parse_config(_valid_raw(start_date="2026-06-01"))
-    ledger = FakeLedger(pending={ACCOUNT: ["2026-06", "2026-07", "2026-08"]})
+    ledger = ChunkLedger(pending={ACCOUNT: ["2026-06", "2026-07", "2026-08"]})
     calls = []
 
     def fake_extract(**kwargs):
@@ -513,7 +358,7 @@ def test_backfill_failure_on_august_keeps_prior_checkpoints(monkeypatch):
 
 def test_backfill_renews_lease_before_every_swap_and_checkpoint(monkeypatch):
     cfg = parse_config(_valid_raw(start_date="2026-06-01"))
-    ledger = FakeLedger(pending={ACCOUNT: ["2026-06", "2026-07"]})
+    ledger = ChunkLedger(pending={ACCOUNT: ["2026-06", "2026-07"]})
 
     def fake_extract(**kwargs):
         return None
@@ -558,7 +403,7 @@ def test_backfill_renews_lease_before_every_swap_and_checkpoint(monkeypatch):
 
 def test_backfill_lease_renewal_failure_prevents_swap_and_checkpoint(monkeypatch):
     cfg = parse_config(_valid_raw(start_date="2026-06-01"))
-    ledger = FakeLedger(pending={ACCOUNT: ["2026-06", "2026-07"]})
+    ledger = ChunkLedger(pending={ACCOUNT: ["2026-06", "2026-07"]})
     monkeypatch.setattr("pmax_pack.extract.extract_accounts", lambda **kwargs: None)
     monkeypatch.setattr(
         "pmax_pack.loader.flush_staged", lambda *args, **kwargs: kwargs["before_swap"]()
@@ -589,7 +434,7 @@ def test_backfill_lease_renewal_failure_prevents_swap_and_checkpoint(monkeypatch
 
 def test_start_older_than_37_months_is_clamped_and_logged(caplog):
     cfg = parse_config(_valid_raw(start_date="2019-01-01"))
-    ledger = FakeLedger(pending={ACCOUNT: []})
+    ledger = ChunkLedger(pending={ACCOUNT: []})
     with caplog.at_level("INFO"):
         plan = backfill_plan(cfg, date(2026, 8, 26), ledger)
     assert plan.clamped is True
@@ -600,7 +445,7 @@ def test_start_older_than_37_months_is_clamped_and_logged(caplog):
 
 def test_start_date_change_adjusts_chunks_without_changing_hash() -> None:
     cfg = parse_config(_valid_raw(start_date="2026-06-01"))
-    ledger = FakeLedger()
+    ledger = ChunkLedger()
     plan_a = backfill_plan(cfg, date(2026, 8, 26), ledger)
     cfg_b = parse_config(_valid_raw(start_date="2026-07-01"))
     plan_b = backfill_plan(cfg_b, date(2026, 8, 26), ledger)
@@ -817,7 +662,7 @@ def test_all_empty_success_replaces_the_fetched_fact_partition():
 
 def test_empty_chunk_checkpoints_without_loads(monkeypatch):
     cfg = parse_config(_valid_raw(start_date="2026-08-01"))
-    ledger = FakeLedger(pending={ACCOUNT: ["2026-08"]})
+    ledger = ChunkLedger(pending={ACCOUNT: ["2026-08"]})
 
     def fake_extract(**kwargs):
         return None
@@ -845,16 +690,13 @@ def test_ledger_error_canary_is_redacted_before_write():
 
     canary = "1/" + "/0canaryCANARY0canaryCANARY0000"
     refresh_key = "refresh" + "_token"
-    ledger = FakeLedger()
+    ledger = ChunkLedger()
     record_ledger_error(
         ledger, RUN_ID, "extract", ACCOUNT, f"failed {refresh_key}: {canary}"
     )
     assert ledger.errors
     assert canary not in ledger.errors[0]
     assert "<redacted:refresh_token>" in ledger.errors[0]
-    src = Path(__file__).resolve().parents[2] / "src" / "pmax_pack" / "extract.py"
-    text = src.read_text(encoding="utf-8")
-    assert "redact(" in text
 
 
 def test_paused_campaign_rows_not_deleted_when_absent_from_later_window():
@@ -911,34 +753,69 @@ def test_paused_campaign_rows_not_deleted_when_absent_from_later_window():
     assert truncated_aug1 == []
 
 
-def test_no_garf_bigquery_writer_in_u2_modules():
-    root = Path(__file__).resolve().parents[2] / "src" / "pmax_pack"
-    banned = (
-        "garf.bigquery",
-        "garf_io",
-        "BqExecutor",
-        "GaarfBq",
-        "from gaarf.bq_executor",
-        "from gaarf import bq_executor",
+def test_extract_and_load_use_no_garf_writer_and_one_load_primitive(monkeypatch):
+    """Extraction and both load paths run without importing a garf BigQuery
+    writer, and every file load is submitted from loader._load_file."""
+    import builtins
+    import threading
+
+    from pmax_pack import loader
+    from pmax_pack.extract import extract_accounts
+    from pmax_pack.loader import load_rows
+    from pmax_pack.schema import RAW_TABLES
+
+    banned = ("garf.bigquery", "garf_io", "gaarf.bq_executor", "garf_executors")
+    real_import = builtins.__import__
+    imported: list[str] = []
+
+    def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        imported.append(name)
+        if name.startswith(banned) or any(
+            f"{name}.{item}".startswith(banned) for item in fromlist or ()
+        ):
+            raise AssertionError(f"garf BigQuery writer imported: {name}")
+        return real_import(name, globals, locals, fromlist, level)
+
+    inside = threading.local()
+    load_file = loader._load_file
+
+    def tracked_load_file(*args, **kwargs):
+        inside.active = True
+        try:
+            return load_file(*args, **kwargs)
+        finally:
+            inside.active = False
+
+    class PrimitiveOnlyBQ(RecordingBQ):
+        def load_table_from_file(self, *args, **kwargs):
+            assert getattr(inside, "active", False), "file load outside loader._load_file"
+            return super().load_table_from_file(*args, **kwargs)
+
+    monkeypatch.setattr(loader, "_load_file", tracked_load_file)
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+    client = PrimitiveOnlyBQ()
+    staging: dict = {}
+    extract_accounts(
+        fetcher=FakeFetcher(by_account={ACCOUNT: [_volume_row(ACCOUNT, "2026-08-20", 1)]}),
+        accounts=[ACCOUNT], window_start=date(2026, 8, 20), window_end=date(2026, 8, 20),
+        run_id=RUN_ID, loaded_at=NOW, staging=staging, families=("A",),
     )
-    for name in ("loader.py", "extract.py", "ads_client.py"):
-        text = (root / name).read_text(encoding="utf-8")
-        for token in banned:
-            assert token not in text, f"{name} contains {token}"
-    src = (root / "loader.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    load_calls = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "load_table_from_file"
-    ]
-    primitive = next(
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_load_file"
+    spec = RAW_TABLES["volume_campaign"]
+    flush_staged(
+        client, staging, project="example-project", dataset="pmax_raw",
+        window_start=date(2026, 8, 20), specs={"volume_campaign": spec},
     )
-    assert len(load_calls) == 1
-    assert load_calls[0] in ast.walk(primitive)
+    rows = report_to_rows(
+        FakeReport([_volume_row(ACCOUNT, "2026-08-20", 1)]), RUN_ID, NOW, QUERY_HASH,
+    )
+    load_rows(
+        client, "example-project.pmax_raw.volume_campaign", rows, spec.fields,
+        date(2026, 8, 20), "WRITE_TRUNCATE", partition_field="date",
+    )
+    monkeypatch.setattr(builtins, "__import__", real_import)
+    assert len(client.loads) == 2
+    # The extraction path did import its Ads modules through the guard.
+    assert any(name.startswith("gaarf") for name in imported)
 
 
 def test_every_gaql_fixture_through_report_to_rows():
@@ -961,16 +838,12 @@ def test_video_id_int_coercion_mutation_is_impossible():
     )
     row = report_to_rows(report, RUN_ID, NOW, QUERY_HASH)[0]
     assert row["video_id"] == "AbCdeFgHijK"
-    src = Path(__file__).resolve().parents[2] / "src" / "pmax_pack" / "extract.py"
-    text = src.read_text(encoding="utf-8")
-    assert "_STRING_ID_KEYS" in text
-    assert '"video_id"' in text
 
 
 def test_backfill_plan_includes_expanded_child_without_checkpoints():
     cfg = parse_config(_valid_raw(accounts=[ACCOUNT]))
     child = ACCOUNT_B
-    ledger = FakeLedger(pending={ACCOUNT: []})
+    ledger = ChunkLedger(pending={ACCOUNT: []})
     plan = backfill_plan(
         cfg,
         date(2026, 8, 26),
@@ -987,7 +860,7 @@ def test_backfill_plan_includes_expanded_child_without_checkpoints():
 
 def test_backfill_account_scopes_plan_but_writes_resolved_union(monkeypatch):
     cfg = parse_config(_valid_raw(accounts=[ACCOUNT, ACCOUNT_B], start_date="2026-08-01"))
-    ledger = FakeLedger(
+    ledger = ChunkLedger(
         pending={ACCOUNT: ["2026-08"], ACCOUNT_B: ["2026-06"]}
     )
 
@@ -1052,7 +925,7 @@ def test_backfill_plan_no_query_file_reads_when_hash_passed(monkeypatch):
         lambda c: reads.append("hash") or "nope",
     )
     cfg = parse_config(_valid_raw())
-    ledger = FakeLedger(pending={ACCOUNT: []})
+    ledger = ChunkLedger(pending={ACCOUNT: []})
     plan = backfill_plan(
         cfg,
         date(2026, 8, 26),
@@ -1066,7 +939,7 @@ def test_backfill_plan_no_query_file_reads_when_hash_passed(monkeypatch):
 
 def test_backfill_chunks_facts_only_one_entity_snapshot_at_asof(monkeypatch):
     cfg = parse_config(_valid_raw(start_date="2026-06-01"))
-    ledger = FakeLedger(pending={ACCOUNT: ["2026-06", "2026-07", "2026-08"]})
+    ledger = ChunkLedger(pending={ACCOUNT: ["2026-06", "2026-07", "2026-08"]})
     seen: list[tuple] = []
 
     def fake_extract(**kwargs):
@@ -1105,7 +978,7 @@ def test_backfill_chunks_facts_only_one_entity_snapshot_at_asof(monkeypatch):
 
 def test_flush_failure_writes_no_checkpoint(monkeypatch):
     cfg = parse_config(_valid_raw(start_date="2026-08-01"))
-    ledger = FakeLedger(pending={ACCOUNT: ["2026-08"]})
+    ledger = ChunkLedger(pending={ACCOUNT: ["2026-08"]})
 
     def fake_extract(**kwargs):
         staging = kwargs["staging"]
@@ -1229,7 +1102,7 @@ def test_loaded_at_renders_utc_under_europe_berlin(monkeypatch):
             FakeReport([{"account_id": "1"}]), RUN_ID, NOW, QUERY_HASH
         )[0]
         assert row["loaded_at"] == "2026-08-26T12:00:00+00:00"
-        # Round-2 F1: an aware NON-UTC input must normalize to +00:00, not
+        # An aware NON-UTC input must normalize to +00:00, not
         # merely render its own offset (pins astimezone(timezone.utc)).
         plus2 = NOW.replace(tzinfo=timezone(timedelta(hours=2)))
         row2 = report_to_rows(
@@ -1273,6 +1146,8 @@ def test_planted_status_filter_mutation_is_caught():
         "WHERE campaign.advertising_channel_type = 'PERFORMANCE_MAX'\n"
         "  AND campaign.status = 'ENABLED'",
     )
+    # GAQL runs only against the Google Ads API, so the query file is read
+    # as text; the planted copy shows the pattern can match.
     assert not predicate.search(text)
     assert predicate.search(planted)
 
@@ -1408,7 +1283,8 @@ def test_all_queries_use_bounded_workers_with_distinct_real_fetchers(monkeypatch
         window_start=date(2026, 8, 1), window_end=date(2026, 8, 26),
         run_id=RUN_ID, loaded_at=NOW, staging=staging,
     )
-    assert len(seen) == 17
+    # The asset and asset-group-asset tables share one query (17 -> 16).
+    assert len(seen) == 16
     assert peak == 8
     assert len({id(worker) for _, worker, _ in seen}) == 8
     assert all(worker is not original for _, worker, _ in seen)
@@ -1447,10 +1323,13 @@ def test_extraction_spools_rows_without_materializing_report_dicts():
     for (table, day), spool in staging.items():
         assert isinstance(spool, RowSpool)
         assert day == date(2026, 8, 26)
-        assert len(spool) == 4
+        # A dateless fact row is staged and counted, so the loader can
+        # reject it by name instead of extraction dropping it silently.
+        assert len(spool) == 6
+        assert spool.null_date_count == 2
         assert spool.max_day == date(2026, 8, 21)
         assert spool.file.fileno() >= 0
-        assert {row["date"] for row in spool} == {"2026-08-20", "2026-08-21"}
+        assert {row["date"] for row in spool} == {"2026-08-20", "2026-08-21", None}
         spool.close()
         assert spool.file.closed
 
@@ -1501,7 +1380,7 @@ def test_backfill_can_skip_trailing_family_d_in_run_mode(monkeypatch):
     )
     run_backfill(
         config=parse_config(_valid_raw(start_date="2026-08-01")),
-        run_date=date(2026, 8, 26), ledger=FakeLedger(),
+        run_date=date(2026, 8, 26), ledger=ChunkLedger(),
         fetcher=object(), bq_client=RecordingBQ(), accounts=[ACCOUNT],
         run_id=RUN_ID, loaded_at=NOW, include_entities=False,
     )
@@ -1510,13 +1389,13 @@ def test_backfill_can_skip_trailing_family_d_in_run_mode(monkeypatch):
 
 @pytest.mark.parametrize("failure", ["before_commit", "after_commit"])
 def test_backfill_failed_commit_boundary_retries_without_duplicates(monkeypatch, failure):
-    from test_loader import RecordingBQ as TransactionBQ
+    from fakes import SwapRunningBQ as TransactionBQ
 
     client = TransactionBQ()
     target = "example-project.pmax_raw.volume_campaign"
     cfg = parse_config(_valid_raw(start_date="2026-08-01"))
 
-    class FailingLedger(FakeLedger):
+    class FailingLedger(ChunkLedger):
         fail_checkpoint = failure == "after_commit"
 
         def checkpoint_done(self, *args, **kwargs):
@@ -1560,13 +1439,13 @@ def test_backfill_failed_commit_boundary_retries_without_duplicates(monkeypatch,
 
 
 def test_two_chunk_backfill_swaps_each_chunk_bounds_and_preserves_prior_rows(monkeypatch):
-    from test_loader import RecordingBQ as TransactionBQ
+    from fakes import SwapRunningBQ as TransactionBQ
 
     client = TransactionBQ()
     target = "example-project.pmax_raw.volume_campaign"
     cfg = parse_config(_valid_raw(start_date="2026-06-01"))
     run_date = date(2026, 7, 26)
-    ledger = FakeLedger(pending={ACCOUNT: ["2026-06", "2026-07"]})
+    ledger = ChunkLedger(pending={ACCOUNT: ["2026-06", "2026-07"]})
 
     def fake_extract(**kwargs):
         start, end = kwargs["window_start"], kwargs["window_end"]
@@ -1606,7 +1485,7 @@ def test_two_chunk_backfill_swaps_each_chunk_bounds_and_preserves_prior_rows(mon
 
 
 def test_stale_generation_lease_blocks_backfill_swap(monkeypatch):
-    from conftest import FakeStorageClient
+    from fakes import FakeStorageClient
     from google.api_core.exceptions import PreconditionFailed
     from pmax_pack.ledger import Lease
 
@@ -1617,7 +1496,7 @@ def test_stale_generation_lease_blocks_backfill_swap(monkeypatch):
     blob = storage.bucket("report-bucket").blob("lease.json")
     blob.upload_from_string("{}", if_generation_match=lease.generation)
     client = RecordingBQ()
-    ledger = FakeLedger(pending={ACCOUNT: ["2026-08"]})
+    ledger = ChunkLedger(pending={ACCOUNT: ["2026-08"]})
 
     def fake_extract(**kwargs):
         stage_rows(
@@ -1643,7 +1522,7 @@ def test_stale_generation_lease_blocks_backfill_swap(monkeypatch):
 
 def test_window_backfill_plan_is_empty_and_never_reads_checkpoints():
     config = parse_config(_valid_raw(storage="window"), run_date=NOW.date())
-    ledger = FakeLedger()
+    ledger = ChunkLedger()
     plan = backfill_plan(config, NOW.date(), ledger)
     assert plan.chunks == plan.pending == []
     assert plan.pending_by_account == {}
@@ -1674,12 +1553,12 @@ def test_backfill_stage_records_actual_pending_counts(monkeypatch, bq_client, st
     assert detail == {"load_path_jobs": 4 if storage == "incremental" else 0,
                       "plan_accounts": [ACCOUNT],
                       "pending_before": 2 if storage == "incremental" else 0,
-                      "pending_after": 0}
+                      "pending_after": 0, "rejected_rows": {}}
 
 
 def test_reset_chunk_is_relanded_without_touching_neighbours(monkeypatch):
-    from test_ledger import CheckpointBQ
-    from test_loader import RecordingBQ as TransactionBQ
+    from fakes import CheckpointBQ
+    from fakes import SwapRunningBQ as TransactionBQ
     config = parse_config(_valid_raw(start_date="2026-06-01"), run_date=NOW.date())
     ledger = Ledger(CheckpointBQ(), "example-project", "pmax_ops", now_fn=lambda: NOW)
     for chunk in ("2026-06", "2026-07", "2026-08"):
@@ -1726,3 +1605,166 @@ def test_window_backfill_snapshots_entities_once_without_fact_chunks(monkeypatch
         bq_client=object(), accounts=[ACCOUNT], run_id=RUN_ID, loaded_at=NOW,
     ) == 1
     assert events == ["sweep", "extract", "flush"]
+
+
+def test_backfill_checkpoint_is_stamped_at_completion_not_stage_start(monkeypatch):
+    """A checkpoint records when its chunk finished, not when the stage began."""
+    cfg = parse_config(_valid_raw(start_date="2026-06-01"))
+    stamps: list[Any] = []
+
+    class StampingLedger(ChunkLedger):
+        def checkpoint_done(self, account_id, chunk, family, checkpoint_hash,
+                            run_id, now=None):
+            stamps.append(now)
+            super().checkpoint_done(
+                account_id, chunk, family, checkpoint_hash, run_id, now=now,
+            )
+
+    ledger = StampingLedger(pending={ACCOUNT: ["2026-08"]})
+    monkeypatch.setattr("pmax_pack.extract.extract_accounts", lambda **kwargs: None)
+    finished = NOW + timedelta(hours=3)
+    run_backfill(
+        config=cfg,
+        run_date=date(2026, 8, 26),
+        ledger=ledger,
+        fetcher=object(),
+        bq_client=RecordingBQ(),
+        accounts=[ACCOUNT],
+        run_id=RUN_ID,
+        loaded_at=NOW,
+        families=FACT_FAMILIES,
+        now_fn=lambda: finished,
+    )
+    assert stamps
+    assert all(stamp == finished for stamp in stamps)
+
+
+def test_signal_fixture_rows_reach_raw_with_an_empty_audience_as_null():
+    """The API returns one signal per row, the unset field as "".
+
+    The adapter maps an empty audience to NULL, so a search-theme row never
+    reaches the audience count; an empty search theme stays as returned.
+    """
+    import json
+
+    raw = json.loads(
+        (Path(__file__).parents[1] / "fixtures" / "gaql" / "entities_asset_group_signal.json")
+        .read_text(encoding="utf-8")
+    )
+    assert sorted((row["audience"] == "", row["search_theme"] == "") for row in raw) == [
+        (False, True), (True, False),
+    ]
+    rows = report_to_rows(raw, RUN_ID, NOW, QUERY_HASH)
+    theme = next(row for row in rows if row["search_theme"])
+    audience = next(row for row in rows if row["audience"])
+    assert theme["audience"] is None
+    assert audience["search_theme"] == ""
+    assert audience["audience"].startswith("Audience ")
+
+
+def test_run_terminated_does_not_join_running_extraction_streams(monkeypatch):
+    """SIGTERM during extraction leaves a stalled stream behind instead of
+    joining it, so the exit row and the lease release fit the grace period."""
+    import threading
+    import time
+
+    from pmax_pack.extract import extract_accounts
+    from pmax_pack.runner import RunTerminated
+
+    release = threading.Event()
+    stalled = threading.Event()
+    first = QUERY_FAMILIES["A"][0]
+
+    def fetch(fetcher, sql, account, macros):
+        if sql == first:
+            stalled.set()
+            release.wait(timeout=30)
+            return []
+        stalled.wait(timeout=10)
+        raise RunTerminated("terminated by SIGTERM (cancel or task timeout)")
+
+    import pmax_pack.extract as extract_module
+
+    closed: list = []
+
+    class RecordingSpool(extract_module.RowSpool):
+        def close(self):
+            closed.append(self)
+            super().close()
+
+    monkeypatch.setattr("pmax_pack.extract.RowSpool", RecordingSpool)
+    monkeypatch.setattr("pmax_pack.extract.load_query", lambda name: name)
+    monkeypatch.setattr("pmax_pack.extract.fetch_family", fetch)
+    monkeypatch.setattr("pmax_pack.extract.worker_fetcher", lambda fetcher: fetcher)
+    staging: dict = {}
+    began = time.monotonic()
+    try:
+        with pytest.raises(RunTerminated):
+            extract_accounts(
+                fetcher=object(), accounts=[ACCOUNT], window_start=date(2026, 8, 1),
+                window_end=date(2026, 8, 26), run_id=RUN_ID, loaded_at=NOW,
+                staging=staging, families=("A",),
+            )
+        assert time.monotonic() - began < 5
+        assert not release.is_set()
+        assert staging == {}
+        # No spool is closed under a worker that may still write.
+        assert closed == []
+    finally:
+        release.set()
+
+
+def test_one_asset_link_query_lands_both_tables_with_their_old_rows():
+    """The asset and asset-group-asset tables come from one Google Ads
+    call; each spool holds exactly the columns and values the two former
+    queries produced for the same links."""
+    from pmax_pack.extract import (
+        close_staging, extract_accounts, iter_report_rows, load_query, query_tables,
+    )
+    from pmax_pack.schema import RAW_TABLES
+
+    link = {"account_id": ACCOUNT, "campaign_id": "11", "asset_group_id": "22",
+            "asset_id": "33"}
+    links = [
+        {**link, "field_type": "HEADLINE", "status": "ENABLED",
+         "primary_status": "ELIGIBLE", "primary_status_reasons": ["NONE"],
+         "source": "ADVERTISER", "asset_name": "", "asset_type": "TEXT",
+         "orientation": "UNSPECIFIED", "text": "Hello", "image_url": "",
+         "image_height_pixels": "", "image_width_pixels": "", "video_id": "",
+         "video_title": ""},
+        {**link, "asset_id": "34", "field_type": "MARKETING_IMAGE",
+         "status": "ENABLED", "primary_status": "ELIGIBLE",
+         "primary_status_reasons": [], "source": "ADVERTISER",
+         "asset_name": "img", "asset_type": "IMAGE", "orientation": "LANDSCAPE",
+         "text": "", "image_url": "https://example.invalid/a.png",
+         "image_height_pixels": "628", "image_width_pixels": "1200",
+         "video_id": "", "video_title": ""},
+    ]
+    merged = load_query("entities_asset_group_asset")
+    calls = []
+
+    class Fetcher:
+        def fetch(self, query, **kwargs):
+            calls.append(query)
+            return [dict(row) for row in links] if query == merged else []
+
+    staging = {}
+    extract_accounts(
+        fetcher=Fetcher(), accounts=[ACCOUNT], window_start=date(2026, 8, 1),
+        window_end=date(2026, 8, 26), run_id=RUN_ID, loaded_at=NOW,
+        staging=staging, families=("D",), snapshot_date=date(2026, 8, 26),
+    )
+    assert calls.count(merged) == 1
+    assert query_tables("entities_asset_group_asset") == (
+        "entities_asset_group_asset", "entities_asset",
+    )
+    full = list(iter_report_rows(links, RUN_ID, NOW, "h"))
+    for table in ("entities_asset_group_asset", "entities_asset"):
+        columns = {field.name for field in RAW_TABLES[table].fields}
+        landed = list(staging[(table, date(2026, 8, 26))])
+        assert [set(row) for row in landed] == [columns, columns]
+        for row, source in zip(landed, full):
+            for key in columns - {"query_hash", "snapshot_date"}:
+                assert row[key] == source[key], (table, key)
+            assert row["snapshot_date"] == "2026-08-26"
+    close_staging(staging)

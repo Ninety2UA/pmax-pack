@@ -60,18 +60,64 @@ if not legacy_enforced and not any(rule.get("enforce") is True for rule in key_r
     raise SystemExit("effective org policy must disable service-account key creation")
 PY
 
-if gcloud run jobs describe pmax-pack-daily --project="$PROJECT" \
-  --region="$REGION" --format="value(metadata.name)" --quiet >/dev/null 2>&1; then
-  if [[ "$UPGRADE" -eq 0 ]]; then
-    echo "Existing job detected. Selecting the upgrade branch."
-    UPGRADE=1
-    export UPGRADE
+# List, never describe. A describe that fails for any reason (permission,
+# network, quota) looked like an absent job and sent a live deployment down
+# the first-deploy branch. A list succeeds with no rows when the job is absent,
+# so a failed read stops the ladder here. On a brand-new project phase 10 has
+# not enabled the Run API yet and a job list fails, so the enabled services are
+# read first (fail closed): a disabled Run API cannot hold the job.
+RUN_API_LIST="$(gcloud services list --enabled --project="$PROJECT" \
+  --filter="config.name=run.googleapis.com" --format="value(config.name)" \
+  --quiet)" || die "could not list the enabled services; refusing to choose the first-deploy or upgrade branch"
+RUN_API_ENABLED=0
+while IFS= read -r service_name; do
+  [[ "$service_name" != run.googleapis.com ]] || RUN_API_ENABLED=1
+done <<<"$RUN_API_LIST"
+JOB_EXISTS=0
+if [[ "$RUN_API_ENABLED" -eq 1 ]]; then
+  JOB_LIST="$(gcloud run jobs list --project="$PROJECT" --region="$REGION" \
+    --filter="metadata.name=pmax-pack-daily" --format="value(metadata.name)" \
+    --quiet)" || die "could not list Cloud Run jobs in $REGION; refusing to choose the first-deploy or upgrade branch"
+  while IFS= read -r job_name; do
+    [[ "$job_name" != pmax-pack-daily ]] || JOB_EXISTS=1
+  done <<<"$JOB_LIST"
+else
+  echo "Cloud Run API is not enabled: no job can exist yet."
+fi
+
+# A first deploy that stopped after phase 50 (job created) and before phase 65
+# (config object uploaded) resumes with its --config-file. Three facts must
+# hold: the local ladder record names an unfinished first deploy, the operator
+# passed --config-file, and the config object is proven absent (404). Phase 65
+# then uploads with --if-generation-match=0, which still refuses to replace an
+# object that appeared in between.
+resolve_ladder_image
+FIRST_DEPLOY_CONFIG_PENDING=0
+if [[ "$JOB_EXISTS" -eq 1 && "$UPGRADE" -eq 0 && -n "$CONFIG_FILE" \
+  && "${LADDER_GENERATION:-NONE}" != NONE && "${LADDER_ORIGIN_UPGRADE:-1}" == 0 ]]; then
+  if gcloud storage objects describe "$CONFIG_URI" --project="$PROJECT" \
+    --format=json --quiet >/dev/null 2>"$WORK_DIR/config-read.err"; then
+    die "the config object $CONFIG_URI exists; resume this first deploy without --config-file"
+  elif ! grep -Eq '(^|[^0-9])404([^0-9]|$)|NotFoundException' "$WORK_DIR/config-read.err"; then
+    die "cannot prove the config object $CONFIG_URI absent: storage describe failed"
   fi
+  FIRST_DEPLOY_CONFIG_PENDING=1
+fi
+export FIRST_DEPLOY_CONFIG_PENDING
+if [[ "$JOB_EXISTS" -eq 1 && "$UPGRADE" -eq 0 ]]; then
+  echo "Existing job detected. Selecting the upgrade branch."
+  UPGRADE=1
+  export UPGRADE
+fi
+if [[ "$FIRST_DEPLOY_CONFIG_PENDING" -eq 1 ]]; then
+  cp "$CONFIG_FILE" "$CONFIG_LOCAL"
+  CONFIG_SOURCE="local first-deploy file $CONFIG_FILE (resume before phase 65)"
+elif [[ "$JOB_EXISTS" -eq 1 ]]; then
   [[ -z "$CONFIG_FILE" ]] || \
     die "--config-file is only valid for a first deploy; upgrades require the recorded GCS config object"
   if ! gcloud storage cp "$CONFIG_URI" "$CONFIG_LOCAL" \
     --project="$PROJECT" --quiet; then
-    die "upgrade requires the existing GCS config object at $CONFIG_URI"
+    die "upgrade requires the existing GCS config object at $CONFIG_URI (a first deploy stopped before phase 65 resumes with --config-file)"
   fi
   CONFIG_SOURCE="GCS upgrade object $CONFIG_URI"
 else
@@ -86,7 +132,8 @@ echo "Config source: $CONFIG_SOURCE"
 
 resolve_ladder_image
 detect_first_deploy_continuation
-uv run python - "$CONFIG_LOCAL" "$PHASE_STATE" "$UPGRADE" "$FIRST_DEPLOY_CONTINUATION" <<'PY'
+uv run python - "$CONFIG_LOCAL" "$PHASE_STATE" "$UPGRADE" "$FIRST_DEPLOY_CONTINUATION" \
+  "$FIRST_DEPLOY_CONFIG_PENDING" <<'PY'
 from __future__ import annotations
 
 import shlex
@@ -97,19 +144,29 @@ import yaml
 from pmax_pack.config import load_config
 from pmax_pack.retention import confirmation_value
 
-source, destination, upgrade, continuation = sys.argv[1:]
+source, destination, upgrade, continuation, config_pending = sys.argv[1:]
 document = yaml.safe_load(Path(source).read_text(encoding="utf-8"))
-if upgrade == "1" and continuation != "1" and (not isinstance(document, dict) or "storage" not in document):
+if (upgrade == "1" and continuation != "1" and config_pending != "1"
+        and (not isinstance(document, dict) or "storage" not in document)):
     raise SystemExit("upgrade requires an explicit storage key: window or incremental")
 config = load_config(source)
-if upgrade == "0" and "storage" not in document:
-    # Persist the resolved default in the validated copy used by phase 65.
+if (upgrade == "0" or config_pending == "1") and "storage" not in document:
+    # Persist the resolved default in the validated copy used by phase 65; a
+    # first deploy resumed before phase 65 still uploads this first copy.
     document["storage"] = config.storage
     Path(source).write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
     config = load_config(source)
+# The ci_scratch pair in the config served a CI workflow that no longer exists.
+# The ladder does not create, label or check those two datasets, and it never
+# deletes one that an earlier deploy created.
+ladder_datasets = {
+    field: name for field, name in vars(config.datasets).items()
+    if field not in {"ci_scratch", "ci_scratch_bq"}
+}
 values = {
     "DEPLOYMENT_PROJECT": config.deployment.project,
     "DEPLOYMENT_REGION": config.deployment.region,
+    "BIGQUERY_LOCATION": config.deployment.bigquery_location,
     "ACCOUNTS_CSV": ",".join(config.accounts),
     "BULK_EXPANSION": "1" if config.bulk_expansion else "0",
     "START_DATE": config.start_date.isoformat(),
@@ -123,12 +180,10 @@ values = {
     "DATASET_SNAPSHOTS": config.datasets.snapshots,
     "DATASET_PARITY": config.datasets.parity_scratch,
     "DATASET_PARITY_BQ": config.datasets.parity_scratch_bq,
-    "DATASET_CI": config.datasets.ci_scratch,
-    "DATASET_CI_BQ": config.datasets.ci_scratch_bq,
     "DATASET_VERIFY": config.datasets.marts_verify,
     "DATASET_REPORTING": config.datasets.reporting,
     "DATASET_REPORTING_VERIFY": config.datasets.reporting_verify,
-    "DATASETS_CSV": ",".join(dict.fromkeys(vars(config.datasets).values())),
+    "DATASETS_CSV": ",".join(dict.fromkeys(ladder_datasets.values())),
     "PMAX_ENV": config.env,
     "REPORT_BUCKET": config.buckets.report_bucket,
     "CONFIG_BUCKET": config.buckets.config_bucket,
@@ -150,9 +205,9 @@ CONFIG_URI_BUCKET="${CONFIG_URI#gs://}"
 CONFIG_URI_BUCKET="${CONFIG_URI_BUCKET%%/*}"
 [[ "$CONFIG_URI_BUCKET" == "$CONFIG_BUCKET" ]] || die "config URI bucket differs from buckets.config_bucket"
 
-export DEPLOYMENT_PROJECT DEPLOYMENT_REGION ACCOUNTS_CSV BULK_EXPANSION START_DATE
+export DEPLOYMENT_PROJECT DEPLOYMENT_REGION BIGQUERY_LOCATION ACCOUNTS_CSV BULK_EXPANSION START_DATE
 export ACCOUNT_TIMEZONE DATASET_RAW DATASET_MARTS DATASET_OPS DATASET_SNAPSHOTS
-export DATASET_PARITY DATASET_PARITY_BQ DATASET_CI DATASET_CI_BQ DATASET_VERIFY
+export DATASET_PARITY DATASET_PARITY_BQ DATASET_VERIFY
 export REPORT_BUCKET CONFIG_BUCKET OPERATOR_IDENTITY CONFIG_SOURCE
 export PROJECT_NUMBER DATASET_REPORTING DATASET_REPORTING_VERIFY DATASETS_CSV PMAX_ENV
 export STORAGE REPORTING_WINDOW_DAYS RETENTION_EXPECTED
@@ -176,28 +231,16 @@ if [[ -n "${PMAX_SIGNED_REVIEW:-}" ]]; then
      -f "${PMAX_ANCHOR_CHECKOUT:-}/src/pmax_pack/cli.py" && \
      -f "${PMAX_ANCHOR_CHECKOUT:-}/pyproject.toml" ]] || \
     die "signed pass requires PMAX_ANCHOR_CHECKOUT pointing to the anchor product root"
-  PMAX_ANCHOR_CONFIG="${PMAX_ANCHOR_CONFIG:-$ROOT/deployments/$PROJECT/config-pre-v2.1.0.yaml}"
-  [[ -f "$PMAX_ANCHOR_CONFIG" ]] || die "signed pass requires PMAX_ANCHOR_CONFIG saved before the upgrade"
+  # The anchor runs with the config that was live with it. An upgrade never
+  # replaces the config object, so that is the config this pass read, unless
+  # the operator saved older bytes before changing a key at step 0.
+  PMAX_ANCHOR_CONFIG="${PMAX_ANCHOR_CONFIG:-$CONFIG_LOCAL}"
+  [[ -f "$PMAX_ANCHOR_CONFIG" ]] || die "signed pass requires PMAX_ANCHOR_CONFIG, the config live with the anchor"
+  # Commit named and checked out clean; digest equal to the pre-upgrade image.
   verify_anchor_checkout
-  uv run python - "$CONFIG_LOCAL" "$PMAX_ANCHOR_CONFIG" <<'PY_ANCHOR_PREFLIGHT'
-from pathlib import Path
-import sys
-import yaml
-from pmax_pack.config import load_config
-
-current = load_config(sys.argv[1])
-saved = yaml.safe_load(Path(sys.argv[2]).read_text())
-if not isinstance(saved, dict) or 0 in saved.get("cohort_days", []):
-    raise SystemExit("anchor config must be the saved pre-upgrade config without cohort_days=0")
-anchor = load_config(sys.argv[2])
-if anchor.deployment.project != current.deployment.project:
-    raise SystemExit("anchor config deployment.project mismatch")
-for key in ("raw", "ops", "marts_verify"):
-    if getattr(anchor.datasets, key) != getattr(current.datasets, key):
-        raise SystemExit(f"anchor config datasets.{key} mismatch")
-if anchor.accounts != current.accounts:
-    raise SystemExit("anchor config accounts mismatch")
-PY_ANCHOR_PREFLIGHT
+  uv run python "$PHASE_ROOT/../lib/anchor_config.py" "$CONFIG_LOCAL" "$PMAX_ANCHOR_CONFIG" \
+    "$PMAX_ANCHOR_CHECKOUT" "${PMAX_RUN_DAY:-$(date -u +%Y-%m-%d)}" "$REPORTING_WINDOW_DAYS" >/dev/null || \
+    die "anchor config does not fit this deployment"
   export PMAX_ANCHOR_CONFIG
   fi
 fi

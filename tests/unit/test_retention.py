@@ -43,8 +43,64 @@ def manifest():
     return load_manifest(cli._MANIFEST_PATH)
 
 
+@pytest.fixture(autouse=True)
+def operator(monkeypatch, tmp_path_factory):
+    """A live apply's operator and idle checks pass offline (tests/fakes.py);
+    test_retention_gates.py covers their refusals. The credential file sits
+    outside ``tmp_path``, which some tests list."""
+    from fakes import OperatorFakes
+
+    return OperatorFakes(monkeypatch, tmp_path_factory.mktemp("operator"))
+
+
 def _table(key, name):
     return f"fixture-project.pmax_{key}.{name}"
+
+
+# An invented image reference with a full sha256 digest.
+IMAGE = "registry.example.test/pmax/pmax-pack@sha256:" + "ab" * 32
+
+
+def _rehearsal_evidence(directory, config, *, image=IMAGE, **updates):
+    """A passed first-deploy phase-88 record of this digest and value."""
+    from pmax_pack.retention import confirmation_value
+
+    path = directory / "rehearsal-evidence.json"
+    path.write_text(json.dumps({
+        "image_digest": image, "target_dataset": config.datasets.marts_verify,
+        "confirmed_value": confirmation_value(config), "rehearsal_passed": True,
+        "option_map_asserted": True, "never_expire_asserted": True,
+        "looker_probes_passed": True, "anchor_rehearsal_applicable": False,
+        "anchor_rehearsal_status": "not applicable: no previous image", **updates,
+    }))
+    return path
+
+
+def _review_evidence(directory, *, image=IMAGE, **updates):
+    """Phase 85's validation record of a GO review of this digest."""
+    path = directory / "signed-review-validation.json"
+    path.write_text(json.dumps({
+        "validated": True, "decision": "GO", "image_digest": image,
+        "run_id": "first-run-fixture", **updates,
+    }))
+    return path
+
+
+def _gates(directory, config, *, lease=None):
+    """Everything a live apply checks itself, all passing: the image digest,
+    the phase-88 and phase-85 records, and a lease reader (``lease`` is the
+    lease object body, none by default)."""
+    from fakes import FakeStorageClient
+
+    directory = directory / "ladder-evidence"
+    directory.mkdir(parents=True, exist_ok=True)
+    store = {} if lease is None else {"lease.json": {"data": json.dumps(lease), "generation": 1}}
+    return {
+        "digest": IMAGE,
+        "phase_88_record": str(_rehearsal_evidence(directory, config)),
+        "review_record": str(_review_evidence(directory)),
+        "storage_client": FakeStorageClient(store),
+    }
 
 
 def _apply(retention, client, config, manifest, live, options, **kwargs):
@@ -85,12 +141,15 @@ def test_expected_map_covers_all_partition_classes(
                 step.target_dataset,
                 step.partition_field,
             )
-    # This grouped step creates two physical tables, never int_lag_prefix.
+    # This grouped table step writes two physical tables (each with its own
+    # ddl step), never int_lag_prefix.
     partitions.pop(_table("marts", "int_lag_prefix"))
     partitions[_table("marts", "int_lag_prefix_campaign")] = ("marts", "click_date")
     partitions[_table("marts", "int_lag_prefix_asset_group")] = ("marts", "click_date")
     assert set(expected) == set(partitions)
-    assert len([p for p in partitions.values() if p[1] == "date"]) == 30
+    # 8 raw fact tables, 6 marts tables, 5 reporting tables and the fixture
+    # (the 8 staged fact copies and the two copy marts are gone).
+    assert len([p for p in partitions.values() if p[1] == "date"]) == 20
     assert len([p for p in partitions.values() if p[1] == "click_date"]) == 10
     for table, (key, column) in partitions.items():
         expiring = key in {"raw", "marts"} and column in {"date", "click_date"}
@@ -114,6 +173,7 @@ def test_manifest_extension_and_dataset_overrides(
         (),
         sql_path,
         partition_field="click_date",
+        creates=("new_fact",),
     )
     manifest = replace(manifest, steps=(*manifest.steps, added))
     assert (
@@ -235,8 +295,7 @@ def test_dataset_defaults_drift_and_block_apply(
             opts,
             confirmed="91",
             record_path=tmp_path / "retention-fixture.json",
-            digest="fixture",
-            phase_88_record="rehearsal.json",
+            **_gates(tmp_path, config),
             run_id="retention-test",
         )
     assert not bq_client.queries
@@ -260,40 +319,76 @@ def test_unreadable_table_metadata_blocks_entire_apply(
     with pytest.raises(ValueError, match="unreadable table metadata"):
         retention.apply_retention(
             bq_client, config, manifest, confirmed="91", record_path=path,
-            digest="fixture", phase_88_record="rehearsal.json",
+            **_gates(tmp_path, config),
             run_id="retention-test", target_dataset=target_dataset,
         )
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert not any(sql.startswith("ALTER TABLE") for sql in bq_client.queries)
     assert not path.exists()
 
 
-def test_schema_options_scoped_to_live_datasets_and_eu(retention, config, bq_client):
-    bq_client.query_rows = [
-        {
-            "schema_name": "pmax_raw",
-            "option_name": "max_time_travel_hours",
-            "option_value": "96",
+def test_the_preview_finds_a_dataset_default_through_get_dataset(
+    retention, config, manifest, bq_client, monkeypatch, capsys,
+):
+    """A default the API reports refuses the preview; no metadata query runs."""
+    _seed_options(bq_client, retention.expected_retention(config, manifest))
+    bq_client.dataset_options = {
+        "fixture-project.pmax_raw": {"default_partition_expiration_ms": 30 * 86_400_000},
+    }
+    _cli_dependencies(monkeypatch, config, bq_client)
+    assert cli.main(["retention"]) == 1
+    output = capsys.readouterr().out
+    assert "dataset default guard: FAIL" in output
+    assert (
+        "fixture-project.pmax_raw: default_partition_expiration_days=30.0 (expected unset)"
+        in output
+    )
+    # The options views exist only in BigQuery, so which dataset a read names
+    # is read from the text the fake client kept.
+    assert all("INFORMATION_SCHEMA.TABLE_OPTIONS" in sql for sql in bq_client.queries)
+
+
+def test_dataset_options_come_from_get_dataset_in_days_without_a_query(
+    retention, config, bq_client,
+):
+    """One metadata call per live dataset, no query job: the API's
+    milliseconds become the guards' days, hours stay hours."""
+    bq_client.dataset_options = {
+        "fixture-project.pmax_raw": {
+            "max_time_travel_hours": 96, "default_partition_expiration_ms": 7 * 86_400_000,
         },
-        {
-            "schema_name": "pmax_marts",
-            "option_name": "max_time_travel_hours",
-            "option_value": "48",
+        "fixture-project.pmax_marts": {
+            "max_time_travel_hours": 48, "default_table_expiration_ms": 36 * 3_600_000,
         },
-        {
-            "schema_name": "pmax_marts_verify",
-            "option_name": "default_table_expiration_days",
-            "option_value": "7",
+        "fixture-project.pmax_marts_verify": {"default_table_expiration_ms": 604_800_000},
+    }
+    opts = retention.read_dataset_options(bq_client, config)
+    assert opts == {
+        "fixture-project.pmax_raw": {
+            "default_partition_expiration_days": 7.0, "max_time_travel_hours": 96.0,
         },
+        "fixture-project.pmax_marts": {
+            "default_table_expiration_days": 1.5, "max_time_travel_hours": 48.0,
+        },
+        "fixture-project.pmax_ops": {},
+        "fixture-project.pmax_reporting": {},
+    }
+    assert bq_client.queries == [] and bq_client.job_configs == []
+    assert [call for call in bq_client.calls if call[0] == "get_dataset"] == [
+        ("get_dataset", f"fixture-project.pmax_{key}")
+        for key in ("raw", "marts", "ops", "reporting")
     ]
-    opts = retention.read_dataset_options(bq_client, config, "retention-test")
-    assert opts["fixture-project.pmax_raw"]["max_time_travel_hours"] == 96
-    assert not any("verify" in key for key in opts)
-    sql = bq_client.queries[0]
-    assert sql.startswith("SET @@location = 'EU';")
-    assert "region-eu.INFORMATION_SCHEMA.SCHEMATA_OPTIONS" in sql
-    assert "default_table_expiration_days" in sql
-    assert bq_client.job_configs[0].maximum_bytes_billed == DEFAULT_MAXIMUM_BYTES_BILLED
-    assert bq_client.job_configs[0].labels["env"] == "ci"
+    twin = retention.read_dataset_options(
+        bq_client, config, target_dataset="pmax_marts_verify",
+    )
+    # The twin's seven-day table default is the one the guard allows.
+    assert twin == {"fixture-project.pmax_marts_verify": {"default_table_expiration_days": 7.0}}
+    assert retention.dataset_default_drift(config, twin, target_dataset="pmax_marts_verify") == []
+    assert retention.dataset_default_drift(config, opts) == [
+        "fixture-project.pmax_raw: default_partition_expiration_days=7.0 (expected unset)",
+        "fixture-project.pmax_marts: default_table_expiration_days=1.5 (expected unset)",
+    ]
 
 
 def test_drift_soft_named_silent_equal_and_landing_excluded(
@@ -368,8 +463,7 @@ def test_durable_record_noop_retry_and_rollback_original_only(
     kwargs = dict(
         confirmed="91",
         record_path=record,
-        digest="fixture",
-        phase_88_record="rehearsal.json",
+        **_gates(tmp_path, config),
         run_id="retention-test",
         now_fn=lambda: now,
     )
@@ -401,7 +495,7 @@ def test_durable_record_noop_retry_and_rollback_original_only(
     assert cli.main(["retention", "--rollback", str(record)]) == 0
     output = capsys.readouterr().out
     assert output.splitlines() == [
-        "retention rollback: digest=fixture confirmed=91 project=fixture-project "
+        f"retention rollback: digest={IMAGE} confirmed=91 project=fixture-project "
         "datasets=pmax_marts,pmax_ops,pmax_raw,pmax_reporting target=live",
         *[
             f"ALTER TABLE `{table}` SET OPTIONS (partition_expiration_days = NULL);"
@@ -424,8 +518,7 @@ def test_wrong_confirmation_refuses_before_alter(
             {},
             confirmed=confirmed,
             record_path=tmp_path / "retention-fixture.json",
-            digest="fixture",
-            phase_88_record="rehearsal.json",
+            **_gates(tmp_path, config),
             run_id="retention-test",
         )
     assert not bq_client.queries
@@ -461,8 +554,7 @@ def test_apply_failure_keeps_original_inventory_and_successful_prefix(
             {},
             confirmed="91",
             record_path=record,
-            digest="fixture",
-            phase_88_record="rehearsal.json",
+            **_gates(tmp_path, config),
             run_id="retention-test",
         )
     saved = json.loads(record.read_text())
@@ -496,6 +588,8 @@ def test_cli_preview_apply_and_incremental_confirmation(
     output = capsys.readouterr().out
     assert "never-expire guard: PASS" in output and raw in output
     assert "partition_expiration_days = NULL" in output
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert not any(sql.startswith("ALTER") for sql in bq_client.queries)
     assert (
         cli.main(
@@ -503,6 +597,8 @@ def test_cli_preview_apply_and_incremental_confirmation(
         )
         == 0
     )
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert len([sql for sql in bq_client.queries if sql.startswith("ALTER")]) == 1
 
 
@@ -551,6 +647,8 @@ def test_runtime_drift_after_sweep_is_read_only(monkeypatch, bq_client, storage_
     reports = [v["data"] for k, v in storage_client.store.items() if k.endswith(".md")]
     assert code == 0, "\n".join(reports)
     assert "drift" in events and events.index("sweep") < events.index("drift")
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert not any("ALTER TABLE" in sql for sql in bq_client.queries)
     assert any(
         "retention_drift | SOFT | WARN" in value["data"]
@@ -590,8 +688,7 @@ def test_empty_incremental_record_and_mismatched_digest_refusal(
     kwargs = dict(
         confirmed="never",
         record_path=record,
-        digest="fixture",
-        phase_88_record="rehearsal.json",
+        **_gates(tmp_path, config),
         run_id="retention-test",
     )
     first = _apply(retention, bq_client, config, manifest, {}, {}, **kwargs)
@@ -685,8 +782,14 @@ def test_rebuild_drift_audits_live_datasets_not_verify_twins(
         sql for sql in bq_client.queries if "INFORMATION_SCHEMA.TABLE_OPTIONS" in sql
     ]
     assert len(reads) == 4
+    # The options views exist only in BigQuery, so which dataset a read names
+    # is read from the text the fake client kept.
     assert not any("_verify." in sql for sql in reads)
+    # The options views exist only in BigQuery, so which dataset a read names
+    # is read from the text the fake client kept.
     assert any(".pmax_marts." in sql for sql in reads)
+    # The options views exist only in BigQuery, so which dataset a read names
+    # is read from the text the fake client kept.
     assert any(".pmax_reporting." in sql for sql in reads)
 
 
@@ -712,8 +815,7 @@ def test_original_timestamps_sampled_before_each_alter(
         {},
         confirmed="91",
         record_path=tmp_path / "retention-fixture.json",
-        digest="fixture",
-        phase_88_record="rehearsal.json",
+        **_gates(tmp_path, config),
         run_id="retention-test",
         now_fn=lambda: next(clock),
     )
@@ -759,15 +861,30 @@ def _seed_options(client, live, expirations=None):
         )
 
 
-def _cli_dependencies(monkeypatch, config, client):
+def _cli_dependencies(monkeypatch, config, client, storage_client=None):
+    from fakes import FakeStorageClient
+
+    storage = FakeStorageClient({}) if storage_client is None else storage_client
     monkeypatch.setattr(
         cli,
         "_load_runtime_dependencies",
-        lambda *a: SimpleNamespace(config=config, bq_client=client),
+        lambda *a: SimpleNamespace(config=config, bq_client=client, storage_client=storage),
     )
 
 
 def _apply_args(path, confirmed="91", **extra):
+    """A phase-89 style apply with passing evidence in a folder beside ``path``."""
+    evidence = path.parent / "ladder-evidence"
+    evidence.mkdir(parents=True, exist_ok=True)
+    datasets = Datasets()
+    rehearsal = evidence / "rehearsal-evidence.json"
+    rehearsal.write_text(json.dumps({
+        "image_digest": IMAGE, "target_dataset": datasets.marts_verify,
+        "confirmed_value": confirmed, "rehearsal_passed": True,
+        "option_map_asserted": True, "never_expire_asserted": True,
+        "looker_probes_passed": True, "anchor_rehearsal_applicable": False,
+        "anchor_rehearsal_status": "not applicable: no previous image",
+    }))
     args = [
         "retention",
         "--apply",
@@ -776,9 +893,11 @@ def _apply_args(path, confirmed="91", **extra):
         "--record",
         str(path),
         "--digest",
-        "fixture",
+        IMAGE,
+        "--review-record",
+        str(_review_evidence(evidence)),
         "--phase-88-record",
-        "rehearsal.json",
+        str(rehearsal),
     ]
     for key, value in extra.items():
         args.extend(["--" + key.replace("_", "-"), str(value)])
@@ -808,18 +927,19 @@ def test_denied_runtime_dataset_reader_preserves_completed_comparisons(
         return query(sql, **kwargs)
 
     monkeypatch.setattr(bq_client, "query", denied)
-    monkeypatch.setattr(
-        retention,
-        "read_dataset_options",
-        lambda *a, **k: pytest.fail("runtime queried project metadata"),
+    drift, history_loss, unavailable = cli._retention_drift(
+        bq_client, config, "retention-test",
     )
-    drift, unavailable = cli._retention_drift(bq_client, config, "retention-test")
     surviving = mart if denied_key == "raw" else raw
-    assert any(surviving in line and "30" in line for line in drift)
+    # 30 days against an expected 91 deletes history, so it is its own check.
+    assert any(surviving in line and "30" in line for line in history_loss)
+    assert drift == []
     assert len(unavailable) == 1
     assert f"pmax_{denied_key}" in unavailable[0] and "TABLE_OPTIONS" in unavailable[0]
+    # The options views exist only in BigQuery, so which dataset a read names
+    # is read from the text the fake client kept.
     assert not any("SCHEMATA_OPTIONS" in sql for sql in bq_client.queries)
-    assert all(f".pmax_{denied_key}." not in line for line in drift)
+    assert all(f".pmax_{denied_key}." not in line for line in drift + history_loss)
 
 
 @pytest.mark.parametrize(
@@ -837,14 +957,10 @@ def test_same_digest_configuration_change_preserves_original_record(
     confirmation,
 ):
     path = tmp_path / "retention-fixture.json"
-    kwargs = dict(
-        record_path=path,
-        digest="fixture",
-        phase_88_record="rehearsal.json",
-        run_id="retention-test",
-    )
+    kwargs = dict(record_path=path, run_id="retention-test")
     first = _apply(
-        retention, bq_client, config, manifest, {}, {}, confirmed="91", **kwargs
+        retention, bq_client, config, manifest, {}, {}, confirmed="91",
+        **_gates(tmp_path, config), **kwargs,
     )
     original = json.loads(json.dumps(first))
     next_config = replace(config, storage=next_mode, reporting_window_days=next_days)
@@ -856,12 +972,13 @@ def test_same_digest_configuration_change_preserves_original_record(
         retention.expected_retention(config, manifest),
         {},
         confirmed=confirmation,
+        **_gates(tmp_path, next_config),
         **kwargs,
     )
     assert second["original_inventory"] == original["original_inventory"]
     assert (
         second["confirmed_value"] == "91"
-        and second["phase_88_record"] == "rehearsal.json"
+        and second["phase_88_record"] == first["phase_88_record"]
     )
     assert len(second["attempts"]) == 2
     assert second["attempts"][-1]["confirmed_value"] == confirmation
@@ -917,8 +1034,11 @@ def test_concurrent_cli_applies_submit_one_alter(
     assert not blocked, "second apply waited instead of refusing its held lock"
     assert first_code == 0 and second_code == 1
     assert "already in progress" in caplog.text
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert len([sql for sql in bq_client.queries if sql.startswith("ALTER TABLE")]) == 1
-    assert not path.with_suffix(".json.lock").exists()
+    lock = path.with_name(path.name + ".lock")
+    assert lock.is_file() and not lock.is_symlink()
 
 
 @pytest.mark.parametrize(
@@ -928,7 +1048,7 @@ def test_concurrent_cli_applies_submit_one_alter(
         "CREATE TABLE IF NOT EXISTS `{{ project }}.{{ marts_dataset }}.extra_grouped` (click_date DATE) PARTITION BY click_date;",
     ],
 )
-def test_grouped_physical_target_completeness(
+def test_undeclared_grouped_create_fails_the_manifest_crosscheck(
     retention, config, manifest, tmp_path, extra
 ):
     step = next(step for step in manifest.steps if step.name == "int_lag_prefix")
@@ -941,10 +1061,10 @@ def test_grouped_physical_target_completeness(
             for item in manifest.steps
         ),
     )
-    expected = retention.expected_retention(config, manifest)
-    assert expected[_table("marts", "extra_grouped")] == 91
-    assert expected[_table("marts", "int_lag_prefix_campaign")] == 91
-    assert expected[_table("marts", "int_lag_prefix_asset_group")] == 91
+    with pytest.raises(AssertionError, match="int_lag_prefix"):
+        test_manifest_target_inventory_matches_independent_sqlglot(
+            retention, config, manifest
+        )
 
 
 def _assert_no_inventory_control_flow(sql: str, step_name: str) -> None:
@@ -1032,13 +1152,19 @@ def test_manifest_inventory_crosscheck_refuses_control_flow(
 def test_manifest_target_inventory_matches_independent_sqlglot(
     retention, config, manifest
 ):
+    """Every table a step's SQL creates is the one the manifest declares.
+
+    ddl steps create their step name (render builds the CREATE); table steps
+    list theirs under ``creates``. Retention reads only the declaration.
+    """
     import sqlglot
     from sqlglot import exp
-    from pmax_pack.runner import render
+    from pmax_pack.runner import created_tables, render
 
     ctx = SimpleNamespace(
         as_of=date(2026, 9, 18), window_start=date(2026, 6, 20), run_id="inventory"
     )
+    datasets = {"marts": "fixture-project.pmax_marts", "reporting": "fixture-project.pmax_reporting"}
     all_physical = set()
     for step in manifest.steps:
         sql = render(step, config, ctx)
@@ -1054,23 +1180,13 @@ def test_manifest_target_inventory_matches_independent_sqlglot(
                     else create.this
                 )
                 physical.add(".".join(part.name for part in table.parts))
-        assert retention.physical_table_targets(sql, step.name) == physical, step.name
+        declared = {
+            f"{datasets[step.target_dataset]}.{name}" for name in created_tables(step)
+        }
+        assert physical == declared, step.name
         all_physical.update(physical)
     expected = retention.expected_retention(config, manifest)
     assert all_physical <= set(expected)
-
-
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "CREATE /* unknown */ MATERIALIZED VIEW `fixture-project.pmax_marts.bad` AS SELECT 1;",
-        "CREATE TABLE IF NOT EXISTS mystery (date DATE);",
-        "CREATE TABLE `fixture-project.pmax_marts.ok` (date DATE); CREATE GARBAGE broken;",
-    ],
-)
-def test_unknown_create_refuses_complete_inventory(retention, sql):
-    with pytest.raises(ValueError, match="fixture_step"):
-        retention.physical_table_targets(sql, "fixture_step")
 
 
 @pytest.mark.parametrize("apply", [False, True])
@@ -1163,14 +1279,14 @@ def test_phase88_evidence_required_in_both_modes(
             {},
             confirmed=confirmed,
             record_path=tmp_path / "retention-fixture.json",
-            digest="fixture",
-            phase_88_record=None,
+            **{**_gates(tmp_path, config), "phase_88_record": None},
             run_id="retention-test",
         )
     assert not bq_client.queries
     _cli_dependencies(monkeypatch, config, bq_client)
-    args = _apply_args(tmp_path / "retention-fixture.json", confirmed=confirmed)[:-2]
-    assert cli.main(args) == 1
+    args = _apply_args(tmp_path / "retention-fixture.json", confirmed=confirmed)
+    flag = args.index("--phase-88-record")
+    assert cli.main(args[:flag] + args[flag + 2:]) == 1
     assert "phase-88" in caplog.text
     assert not bq_client.queries
 
@@ -1203,8 +1319,7 @@ def test_apply_guard_blocks_protected_table_before_all_mutation(
             {},
             confirmed="91",
             record_path=path,
-            digest="fixture",
-            phase_88_record="rehearsal.json",
+            **_gates(tmp_path, config),
             run_id="retention-test",
         )
     assert not bq_client.queries and not path.exists()
@@ -1251,6 +1366,8 @@ def test_cli_preview_never_expire_fail_message(
     assert cli.main(["retention"]) == 1
     assert "never-expire guard: FAIL" in capsys.readouterr().out
     assert "entities_campaign" in caplog.text
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert not any(sql.startswith("ALTER") for sql in bq_client.queries)
 
 
@@ -1301,8 +1418,7 @@ def test_deadline_uses_validated_default_or_minimum(
         opts,
         confirmed="91",
         record_path=tmp_path / "retention-fixture.json",
-        digest="fixture",
-        phase_88_record="rehearsal.json",
+        **_gates(tmp_path, config),
         run_id="retention-test",
     )
     row = record["original_inventory"][0]
@@ -1331,11 +1447,10 @@ def test_time_travel_sources_recorded_and_printed(
     )
     if metadata == "mixed":
         explicit = {dataset_names[-1]: 72}
-    bq_client.query_rows_by_marker["SCHEMATA_OPTIONS"] = [
-        {"schema_name": name, "option_name": "max_time_travel_hours",
-         "option_value": str(hours)}
+    bq_client.dataset_options = {
+        f"fixture-project.{name}": {"max_time_travel_hours": hours}
         for name, hours in explicit.items()
-    ]
+    }
     hours = {
         f"fixture-project.{name}": explicit.get(name, 168) for name in dataset_names
     }
@@ -1354,6 +1469,8 @@ def test_time_travel_sources_recorded_and_printed(
         )
     )
     assert expected_line in preview
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert not any(sql.startswith("ALTER") for sql in bq_client.queries)
     path = tmp_path / "retention-fixture.json"
     extra = {"target_dataset": target} if target else {}
@@ -1397,10 +1514,9 @@ def test_time_travel_retry_keeps_original_evidence(
     capsys.readouterr()
     live[mart] = 91
     _seed_options(bq_client, live)
-    bq_client.query_rows_by_marker["SCHEMATA_OPTIONS"] = [
-        {"schema_name": "pmax_marts", "option_name": "max_time_travel_hours",
-         "option_value": "48"}
-    ]
+    bq_client.dataset_options = {
+        "fixture-project.pmax_marts": {"max_time_travel_hours": 48},
+    }
     assert cli.main(_apply_args(path)) == 0
     output = capsys.readouterr().out
     second = json.loads(path.read_text())
@@ -1421,35 +1537,34 @@ def test_time_travel_retry_keeps_original_evidence(
     )
     assert ("source=unrecorded" if legacy else "source=default") in line
     assert "source=metadata" not in line
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert len([sql for sql in bq_client.queries if sql.startswith("ALTER")]) == 1
 
 
 @pytest.mark.parametrize("apply", [False, True])
-@pytest.mark.parametrize("failure_stage", ["submit", "result"])
+@pytest.mark.parametrize("failure_stage", ["one", "all"])
 def test_time_travel_metadata_failure_does_not_use_default(
     retention, config, manifest, bq_client, tmp_path, monkeypatch, capsys, caplog,
     apply, failure_stage,
 ):
     _cli_dependencies(monkeypatch, config, bq_client)
     _seed_options(bq_client, retention.expected_retention(config, manifest))
-    query = bq_client.query
-
-    def fail_result(*args, **kwargs):
-        raise RuntimeError("fixture time travel metadata unavailable")
-
-    def fail_metadata(sql, **kwargs):
-        if "SCHEMATA_OPTIONS" in sql:
-            if failure_stage == "submit":
-                return fail_result()
-            return SimpleNamespace(result=fail_result)
-        return query(sql, **kwargs)
-
-    monkeypatch.setattr(bq_client, "query", fail_metadata)
+    # The metadata call fails for the raw dataset, or for every dataset.
+    failing = (
+        ["fixture-project.pmax_raw"] if failure_stage == "one" else
+        [f"fixture-project.pmax_{key}" for key in ("raw", "marts", "ops", "reporting")]
+    )
+    bq_client.dataset_errors = {
+        dataset: RuntimeError("fixture time travel metadata unavailable") for dataset in failing
+    }
     path = tmp_path / "retention-fixture.json"
     assert cli.main(_apply_args(path) if apply else ["retention"]) != 0
     assert "fixture time travel metadata unavailable" in caplog.text
     assert "source=default" not in capsys.readouterr().out
     assert not path.exists()
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert not any(sql.startswith("ALTER") for sql in bq_client.queries)
 
 
@@ -1467,8 +1582,7 @@ def test_invalid_time_travel_refused_before_alter(
             {"fixture-project.pmax_raw": {"max_time_travel_hours": hours}},
             confirmed="91",
             record_path=tmp_path / "retention-fixture.json",
-            digest="fixture",
-            phase_88_record="rehearsal.json",
+            **_gates(tmp_path, config),
             run_id="retention-test",
         )
     assert not bq_client.queries
@@ -1507,8 +1621,7 @@ def test_table_expiration_visible_and_protected_apply_refused(
             {},
             confirmed="91",
             record_path=tmp_path / "retention-fixture.json",
-            digest="fixture",
-            phase_88_record="rehearsal.json",
+            **_gates(tmp_path, config),
             run_id="retention-test",
         )
     assert not bq_client.queries
@@ -1524,8 +1637,7 @@ def test_later_new_table_refused_without_expanding_original_inventory(
     kwargs = dict(
         confirmed="91",
         record_path=path,
-        digest="fixture",
-        phase_88_record="rehearsal.json",
+        **_gates(tmp_path, config),
         run_id="retention-test",
     )
     _apply(retention, bq_client, config, manifest, live, {}, **kwargs)
@@ -1539,7 +1651,10 @@ def test_later_new_table_refused_without_expanding_original_inventory(
         manifest,
         steps=(
             *manifest.steps,
-            Step("new_fact", "table", "extra.sql", (), extra, partition_field="date"),
+            Step(
+                "new_fact", "table", "extra.sql", (), extra,
+                partition_field="date", creates=("new_fact",),
+            ),
         ),
     )
     bq_client.queries.clear()
@@ -1548,7 +1663,7 @@ def test_later_new_table_refused_without_expanding_original_inventory(
     assert path.read_bytes() == prior and not bq_client.queries
 
 
-def test_apply_leaves_only_empty_lock_directory_beside_evidence(
+def test_apply_leaves_only_the_lock_file_beside_evidence(
     retention, config, manifest, bq_client, tmp_path
 ):
     path = tmp_path / "retention-fixture.json"
@@ -1561,31 +1676,15 @@ def test_apply_leaves_only_empty_lock_directory_beside_evidence(
         {},
         confirmed="91",
         record_path=path,
-        digest="fixture",
-        phase_88_record="rehearsal.json",
+        **_gates(tmp_path / "ladder", config),
         run_id="retention-test",
     )
-    assert sorted(p.name for p in tmp_path.iterdir()) == [
-        "pmax-retention-locks", path.name,
+    # The ladder's evidence sits in its own folder here.
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name != "ladder") == [
+        path.name, path.name + ".lock",
     ]
-    assert list((tmp_path / "pmax-retention-locks").iterdir()) == []
 
 
-@pytest.mark.parametrize(
-    "prefix", ["CREATE-- header comment\n", "CREATE /* header */ OR REPLACE "]
-)
-def test_create_headers_comments_literals_and_optional_backticks(retention, prefix):
-    sql = (
-        "SELECT 'CREATE TABLE fixture-project.pmax_marts.decoy (date DATE)';\n"
-        "/* CREATE TABLE fixture-project.pmax_marts.comment_decoy (date DATE); */\n"
-        "CREATE TEMP TABLE scratch AS SELECT 1;\n"
-        "CREATE TEMPORARY TABLE scratch_two AS SELECT 2;\n"
-        + prefix
-        + "TABLE IF NOT EXISTS fixture-project.pmax_marts.actual (date DATE);"
-    )
-    assert retention.physical_table_targets(sql, "header_fixture") == {
-        _table("marts", "actual")
-    }
 
 
 def test_incremental_click_day_table_expiration_refuses_apply(
@@ -1606,8 +1705,7 @@ def test_incremental_click_day_table_expiration_refuses_apply(
             {},
             confirmed="never",
             record_path=tmp_path / "record.json",
-            digest="fixture",
-            phase_88_record="rehearsal.json",
+            **_gates(tmp_path, config),
             run_id="retention-test",
         )
     assert not bq_client.queries
@@ -1615,7 +1713,8 @@ def test_incremental_click_day_table_expiration_refuses_apply(
 
 @pytest.mark.parametrize(
     "option,value",
-    [("default_partition_expiration_days", 7), ("default_table_expiration_days", 6)],
+    [("default_partition_expiration_ms", 7 * 86_400_000),
+     ("default_table_expiration_ms", 6 * 86_400_000)],
 )
 def test_twin_disallowed_defaults_refuse_before_alter(
     retention, config, manifest, bq_client, tmp_path, monkeypatch, option, value
@@ -1624,12 +1723,12 @@ def test_twin_disallowed_defaults_refuse_before_alter(
     live = retention.expected_retention(config, manifest, target_dataset=twin)
     live[f"fixture-project.{twin}.mart_performance_campaign"] = 30
     _seed_options(bq_client, live)
-    bq_client.query_rows_by_marker["SCHEMATA_OPTIONS"] = [
-        {"schema_name": twin, "option_name": option, "option_value": str(value)}
-    ]
+    bq_client.dataset_options = {f"fixture-project.{twin}": {option: value}}
     _cli_dependencies(monkeypatch, config, bq_client)
     path = tmp_path / "twin-record.json"
     assert cli.main(_apply_args(path, target_dataset=twin)) == 1
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert not any(sql.startswith("ALTER TABLE") for sql in bq_client.queries)
     assert not path.exists()
 
@@ -1676,6 +1775,8 @@ def test_digit_leading_datasets_map_reader_preview_and_twin(
         f"`fixture-project.{dataset}.INFORMATION_SCHEMA.TABLE_OPTIONS`" in sql
         for sql in bq_client.queries
     )
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert not any(sql.startswith("ALTER TABLE") for sql in bq_client.queries)
 
 
@@ -1719,8 +1820,7 @@ def test_legal_stray_table_names_keep_other_dataset_rows(
             {},
             confirmed="91",
             record_path=path,
-            digest="fixture",
-            phase_88_record="rehearsal.json",
+            **_gates(tmp_path, config),
             run_id="retention-test",
         )
     assert bq_client.queries == [] and not path.exists()
@@ -1867,7 +1967,8 @@ def test_forbidden_metadata_has_separate_safe_report_row(
     markdown = state.report.markdown
     rows = [line for line in markdown.splitlines() if line.startswith("| retention_")]
     assert len(rows) == 2
-    drift = next(line for line in rows if "retention_drift" in line)
+    # 30 days against an expected 91 deletes history: its own row.
+    drift = next(line for line in rows if "retention_history_loss" in line)
     metadata = next(line for line in rows if "retention_metadata" in line)
     assert "| SOFT | WARN | 1 | 0 |" in drift and raw in drift
     assert "unavailable" not in drift and "denied" not in drift
@@ -1876,39 +1977,6 @@ def test_forbidden_metadata_has_separate_safe_report_row(
     assert "fixture-private-value" not in markdown
     assert all(len(re.split(r"(?<!\\)\|", line)) == 8 for line in rows)
     assert state.report.exit_code == 0
-
-
-@pytest.mark.parametrize(
-    "prefix",
-    [
-        "SELECT item.create FROM UNNEST([STRUCT(1 AS `create`)]) AS item;",
-        "SELECT @create;",
-        "CREATE TEMP FUNCTION double_it(x INT64) AS (x * 2);",
-        "SELECT 'CREATE TABLE decoy'; -- CREATE TABLE comment_decoy\n",
-    ],
-)
-def test_create_discovery_ignores_expression_tokens_and_temp_functions(
-    retention, prefix
-):
-    import sqlglot
-    from sqlglot import exp
-
-    sql = (
-        prefix
-        + "\n/* header */ CREATE TABLE `fixture-project.pmax_marts.actual` (date DATE);"
-    )
-    expected = set()
-    for statement in sqlglot.parse(sql, read="bigquery"):
-        for create in statement.find_all(exp.Create):
-            if create.kind == "TABLE" and not create.find(exp.TemporaryProperty):
-                table = (
-                    create.this.this
-                    if isinstance(create.this, exp.Schema)
-                    else create.this
-                )
-                expected.add(".".join(part.name for part in table.parts))
-    assert expected == {_table("marts", "actual")}
-    assert retention.physical_table_targets(sql, "expression_fixture") == expected
 
 
 def test_apply_reads_after_delayed_lock_acquisition(
@@ -1958,6 +2026,8 @@ def test_apply_reads_after_delayed_lock_acquisition(
         second = pool.submit(invoke, True)
         assert first.result(timeout=5) == 0
         assert second.result(timeout=5) == 0
+    # Dataset and table options exist only in BigQuery, so the fake client
+    # keeps the text of each statement sent and its kind is read from it.
     assert len([sql for sql in bq_client.queries if sql.startswith("ALTER TABLE")]) == 1
     record = json.loads(path.read_text())
     assert record["attempts"][-1]["tables_altered"] == []
@@ -1985,19 +2055,16 @@ def test_incremental_empty_inventory_seeded_by_first_later_alter(
     retention, config, manifest, bq_client, tmp_path
 ):
     path = tmp_path / "record.json"
-    kwargs = dict(
-        record_path=path,
-        digest="fixture",
-        phase_88_record="rehearsal.json",
-        run_id="retention-test",
-    )
+    kwargs = dict(record_path=path, run_id="retention-test")
     incremental = replace(config, storage="incremental")
     first = _apply(
-        retention, bq_client, incremental, manifest, {}, {}, confirmed="never", **kwargs
+        retention, bq_client, incremental, manifest, {}, {}, confirmed="never",
+        **_gates(tmp_path, incremental), **kwargs,
     )
     assert first["original_inventory"] == []
     second = _apply(
-        retention, bq_client, config, manifest, {}, {}, confirmed="91", **kwargs
+        retention, bq_client, config, manifest, {}, {}, confirmed="91",
+        **_gates(tmp_path, config), **kwargs,
     )
     assert {row["table"] for row in second["original_inventory"]} == {
         table
@@ -2018,174 +2085,67 @@ def test_incremental_empty_inventory_seeded_by_first_later_alter(
         retention.expected_retention(config, manifest),
         {},
         confirmed="never",
+        **_gates(tmp_path, incremental),
         **kwargs,
     )
     assert third["original_inventory"] == original
 
 
-def test_private_lock_cleanup_and_next_apply(
+def test_lock_file_persists_and_the_next_apply_acquires_it(
     retention, config, manifest, bq_client, tmp_path
 ):
-    import os
     import stat
 
     path = tmp_path / "operator-evidence" / "record.json"
+    config = replace(config, storage="incremental")
     kwargs = dict(
         confirmed="never",
         record_path=path,
-        digest="fixture",
-        phase_88_record="rehearsal.json",
+        **_gates(tmp_path, config),
         run_id="retention-test",
     )
-    config = replace(config, storage="incremental")
     _apply(retention, bq_client, config, manifest, {}, {}, **kwargs)
-    lock_dir = path.resolve().parent / "pmax-retention-locks"
-    assert lock_dir.is_dir()
-    assert lock_dir.stat().st_uid == os.getuid()
-    assert stat.S_IMODE(lock_dir.stat().st_mode) == 0o700
-    assert list(lock_dir.iterdir()) == []
+    lock = path.with_name("record.json.lock")
+    assert lock.is_file() and stat.S_IMODE(lock.stat().st_mode) == 0o600
     _apply(retention, bq_client, config, manifest, {}, {}, **kwargs)
-    assert list(lock_dir.iterdir()) == []
     assert len(json.loads(path.read_text())["attempts"]) == 2
 
 
-@pytest.mark.parametrize("defect", ["symlinked_directory", "mode_0755", "foreign_owner"])
-def test_lock_directory_refusals(
-    retention, config, manifest, bq_client, tmp_path, monkeypatch, defect
+def test_symlinked_lock_path_refused_before_any_read(
+    retention, config, manifest, bq_client, tmp_path
 ):
-    """The lock directory's own type, mode, and owner checks refuse before any read."""
-    import os
-
+    """A lock path that is a symlink is refused, and its target is untouched."""
     path = tmp_path / "operator-evidence" / "record.json"
     path.parent.mkdir()
-    lock_dir = path.parent / "pmax-retention-locks"
-    if defect == "symlinked_directory":
-        real = tmp_path / "elsewhere"
-        real.mkdir(mode=0o700)
-        lock_dir.symlink_to(real, target_is_directory=True)
-    elif defect == "mode_0755":
-        lock_dir.mkdir(mode=0o755)
-    else:
-        other_uid = os.getuid() + 1
-        monkeypatch.setattr(retention.os, "getuid", lambda: other_uid)
-    with pytest.raises(ValueError, match="lock directory"):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_text("not a lock")
+    path.with_name("record.json.lock").symlink_to(elsewhere)
+    with pytest.raises(ValueError, match="lock path must not be a symlink"):
         retention.apply_retention(
             bq_client,
             config,
             manifest,
             confirmed="91",
             record_path=path,
-            digest="fixture",
-            phase_88_record="rehearsal.json",
+            **_gates(tmp_path, config),
             run_id="retention-test",
         )
     assert not path.exists() and not bq_client.queries
-
-
-@pytest.mark.parametrize("ownership_changes_at_flock", [False, True])
-def test_foreign_owned_lock_refused(
-    retention, config, manifest, bq_client, tmp_path, monkeypatch,
-    ownership_changes_at_flock,
-):
-    import os
-
-    path = tmp_path / "record.json"
-    fstat = retention.os.fstat
-    flock = retention.fcntl.flock
-    acquired = False
-
-    def acquire(fd, operation):
-        nonlocal acquired
-        result = flock(fd, operation)
-        if operation & retention.fcntl.LOCK_EX:
-            acquired = True
-        return result
-
-    def foreign_owner(fd):
-        result = fstat(fd)
-        if ownership_changes_at_flock and not acquired:
-            return result
-        return SimpleNamespace(
-            st_uid=os.getuid() + 1,
-            st_mode=result.st_mode,
-            st_ino=result.st_ino,
-            st_dev=result.st_dev,
-        )
-
-    monkeypatch.setattr(retention.os, "fstat", foreign_owner)
-    monkeypatch.setattr(retention.fcntl, "flock", acquire)
-    with pytest.raises(ValueError, match="owner"):
-        retention.apply_retention(
-            bq_client,
-            config,
-            manifest,
-            confirmed="91",
-            record_path=path,
-            digest="fixture",
-            phase_88_record="rehearsal.json",
-            run_id="retention-test",
-        )
-    assert not path.exists() and not bq_client.queries
-    assert (path.parent / "pmax-retention-locks").is_dir()
-
-
-def test_stale_lock_inode_retried_before_read(
-    retention, config, manifest, bq_client, tmp_path, monkeypatch
-):
-    import os
-
-    path = tmp_path / "record.json"
-    lock_dir = path.parent / "pmax-retention-locks"
-    flock = retention.fcntl.flock
-    acquisitions = []
-
-    def replace_first_inode(fd, operation):
-        if operation & retention.fcntl.LOCK_EX:
-            descriptor = fd if isinstance(fd, int) else fd.fileno()
-            acquisitions.append(os.fstat(descriptor).st_ino)
-            if len(acquisitions) == 1:
-                assert lock_dir.is_dir()
-                lock = next(lock_dir.iterdir())
-                lock.unlink()
-                lock.touch(mode=0o600)
-        return flock(fd, operation)
-
-    monkeypatch.setattr(retention.fcntl, "flock", replace_first_inode)
-    _apply(
-        retention,
-        bq_client,
-        replace(config, storage="incremental"),
-        manifest,
-        {},
-        {},
-        confirmed="never",
-        record_path=path,
-        digest="fixture",
-        phase_88_record="rehearsal.json",
-        run_id="retention-test",
-    )
-    assert len(acquisitions) == 2 and acquisitions[0] != acquisitions[1]
-    assert list(lock_dir.iterdir()) == []
+    assert elsewhere.read_text() == "not a lock"
 
 
 @pytest.mark.parametrize("body_fails", [False, True])
-def test_owned_lock_unlinked_before_release(retention, tmp_path, monkeypatch, body_fails):
-    """Observe cleanup at unlock, including when the protected operation fails."""
+def test_lock_released_when_the_protected_operation_ends(
+    retention, tmp_path, body_fails
+):
+    """A finished or failed apply releases the lock; a held lock refuses at once."""
     path = tmp_path / "record.json"
-    lock_path = retention._lock_path(path)
-    flock = retention.fcntl.flock
-    exists_at_release = []
-
-    def observe_release(fd, operation):
-        if operation == retention.fcntl.LOCK_UN:
-            exists_at_release.append(lock_path.exists())
-        return flock(fd, operation)
-
-    monkeypatch.setattr(retention.fcntl, "flock", observe_release)
 
     def protected_operation():
         with retention._record_lock(path):
-            assert lock_path.is_file()
+            with pytest.raises(RuntimeError, match="already in progress"):
+                with retention._record_lock(path):
+                    pass
             if body_fails:
                 raise ValueError("fixture operation failed")
 
@@ -2194,4 +2154,38 @@ def test_owned_lock_unlinked_before_release(retention, tmp_path, monkeypatch, bo
             protected_operation()
     else:
         protected_operation()
-    assert exists_at_release == [False]
+    with retention._record_lock(path):
+        pass
+
+
+
+def test_history_loss_is_its_own_check_and_not_applied_yet_stays_drift(
+    retention, config, manifest, bq_client
+):
+    """Drift that deletes history is split from drift that keeps more, and
+    the nightly check now reads dataset default expirations (free
+    metadata)."""
+    live = retention.expected_retention(config, manifest)
+    not_applied = _table("raw", "volume_campaign")
+    live[not_applied] = None
+    never_expire = next(
+        table for table, days in live.items() if days is None and ".pmax_ops." in table
+    )
+    live[never_expire] = 30
+    _seed_options(bq_client, live)
+    bq_client.dataset_options = {
+        "fixture-project.pmax_marts": {"default_table_expiration_ms": 7 * 86_400_000},
+    }
+    drift, history_loss, unavailable = cli._retention_drift(
+        bq_client, config, "retention-test",
+    )
+    assert any(not_applied in line for line in drift)
+    assert not any(never_expire in line for line in drift)
+    assert any(never_expire in line for line in history_loss)
+    assert any(
+        "pmax_marts: default_table_expiration_days=7" in line for line in history_loss
+    )
+    assert unavailable == []
+    # The options views exist only in BigQuery, so which dataset a read names
+    # is read from the text the fake client kept.
+    assert not any("SCHEMATA_OPTIONS" in sql for sql in bq_client.queries)

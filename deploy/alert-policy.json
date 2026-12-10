@@ -24,5 +24,6 @@
       }
     }
   ],
+  "alertStrategy": {"autoClose": "1800s"},
   "userLabels": {"app": "pmax", "project": "PROJECT_ID"}
 }
