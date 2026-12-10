@@ -21,39 +21,63 @@ fi
 capture_retention_operator
 [[ "$PLAN" -eq 0 ]] || echo "PLAN  phase 68 is a printed no-op; no schema or retention changes execute"
 
-LADDER68_QUERY=(bq query --project_id="$PROJECT" --location=EU
+LADDER68_QUERY=(bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" query
   --use_legacy_sql=false --maximum_bytes_billed=10737418240
   --label=app:pmax --label="env:${PMAX_ENV:-prod}"
   --label="run_id:ladder-68-$RUN_DAY" --label=stage:ladder-68)
 
 # Fixed migration inventory. Never infer retired names from the manifest or disk.
+# Every statement is idempotent, so the inventory runs as one script job.
+LADDER68_SCRIPT=""
 for view in v_asset_performance v_campaign_truth v_cohort_asset \
   v_cohort_asset_group v_cohort_campaign v_performance_asset \
   v_performance_asset_group v_performance_campaign; do
-  run_cmd "${LADDER68_QUERY[@]}" \
-    "DROP VIEW IF EXISTS \`$PROJECT.$DATASET_MARTS.$view\`"
+  LADDER68_SCRIPT+="DROP VIEW IF EXISTS \`$PROJECT.$DATASET_MARTS.$view\`;"$'\n'
 done
 for table in int_lag_prefix_campaign int_lag_prefix_asset_group \
   int_observation_cells mart_cohort_campaign mart_cohort_asset_group mart_cohort_asset; do
-  run_cmd "${LADDER68_QUERY[@]}" \
-    "ALTER TABLE \`$PROJECT.$DATASET_MARTS.$table\` ADD COLUMN IF NOT EXISTS cohort_counting STRING"
+  LADDER68_SCRIPT+="ALTER TABLE \`$PROJECT.$DATASET_MARTS.$table\` ADD COLUMN IF NOT EXISTS cohort_counting STRING;"$'\n'
 done
+# v2.2.0 columns. The writers insert positionally, so the live tables need them
+# before the dry run below; a v2.1.0 rollback drops them first
+# (docs/migrations/v2.2.0.md, Rollback).
+LADDER68_SCRIPT+="ALTER TABLE \`$PROJECT.$DATASET_MARTS.int_entities_conversion_action\` ADD COLUMN IF NOT EXISTS primary_for_goal BOOL;"$'\n'
+LADDER68_SCRIPT+="ALTER TABLE \`$PROJECT.$DATASET_MARTS.int_lookback_windows\` ADD COLUMN IF NOT EXISTS window_source STRING;"$'\n'
+LADDER68_SCRIPT+="ALTER TABLE \`$PROJECT.$DATASET_RAW.entities_conversion_action\` ADD COLUMN IF NOT EXISTS primary_for_goal BOOL;"$'\n'
+# The eight v2.1.0 click-day staging tables and the two date-partitioned marts
+# mart_asset_performance and mart_campaign_truth left the manifest in v2.2.0.
+# The v2.1.0 window-mode retention gave all ten the window-plus-one partition
+# expiration. Retention expects NULL for any live table outside the manifest
+# and its never-expire guard refuses to change one, so a leftover option would
+# stop phase 89. Clearing it deletes nothing; v2.1.0 refills all ten across
+# window_days on each run. The tables stay for a rollback and are removed after
+# its window (checklist).
+for table in stg_volume_campaign stg_volume_asset_group stg_volume_asset \
+  stg_conv_campaign stg_conv_asset_group stg_conv_asset \
+  stg_lag_campaign stg_lag_asset_group \
+  mart_asset_performance mart_campaign_truth; do
+  LADDER68_SCRIPT+="ALTER TABLE IF EXISTS \`$PROJECT.$DATASET_MARTS.$table\` SET OPTIONS (partition_expiration_days = NULL);"$'\n'
+done
+run_cmd "${LADDER68_QUERY[@]}" "$LADDER68_SCRIPT"
 
 migration_manifest_sql() {
-  uv run python - "$CONFIG_LOCAL" "$RUN_DAY" "$PLAN" "$1" <<'PY_MIGRATION_SQL'
+  uv run python - "$CONFIG_LOCAL" "$RUN_DAY" "$PLAN" "$1" "$ROOT" <<'PY_MIGRATION_SQL'
 from __future__ import annotations
 
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-import re
 import shlex
 import subprocess
 import sys
 
 import pmax_pack
 from pmax_pack.config import load_config
+from pmax_pack.labels import job_labels
 from pmax_pack.runner import load_manifest, render, toposort
+
+sys.path.insert(0, str(Path(sys.argv[5]) / "deploy" / "lib"))
+from manifest_dry_run import manifest_items, validate as validate_items  # noqa: E402
 
 config = load_config(sys.argv[1])
 day = date.fromisoformat(sys.argv[2])
@@ -63,69 +87,17 @@ ctx = SimpleNamespace(as_of=day, window_start=day - timedelta(days=config.report
                       run_id="migration-dry-run")
 
 
-def submit(sql: str, name: str, dry_run: bool, cap: int) -> None:
-    """Expose the exact capped leaf in plans and fail on any validation error."""
-    command = ["bq", "query", f"--project_id={config.deployment.project}",
-               "--location=EU", "--use_legacy_sql=false", f"--maximum_bytes_billed={cap}",
+def submit(sql: str, name: str, cap: int) -> None:
+    """Expose the exact capped leaf in plans and fail on any execution error."""
+    command = ["bq", "--headless=true", f"--project_id={config.deployment.project}",
+               f"--location={config.deployment.bigquery_location}", "query", "--use_legacy_sql=false", f"--maximum_bytes_billed={cap}",
                "--label=app:pmax", f"--label=env:{config.env}",
-               f"--label=run_id:ladder-68-{day.isoformat()}", "--label=stage:ladder-68"]
-    if dry_run:
-        command.append("--dry_run")
-        if "@as_of" in sql:
-            command.append(f"--parameter=as_of:DATE:{day.isoformat()}")
-        if "@run_id" in sql:
-            command.append("--parameter=run_id:STRING:migration-dry-run")
-    command.append(sql)
-    action = 'PLAN' if plan else ('VALIDATE' if dry_run else 'EXECUTE')
-    print(f"{action}  {name}", flush=True)
+               f"--label=run_id:ladder-68-{day.isoformat()}", "--label=stage:ladder-68", sql]
+    print(f"{'PLAN' if plan else 'EXECUTE'}  {name}", flush=True)
     if plan:
         print("PLAN  " + shlex.join(command), flush=True)
     else:
         subprocess.run(command, check=True)
-
-
-def statements(sql: str) -> list[str]:
-    """Split on unquoted semicolons, retaining literals and dropping comments."""
-    result, parts = [], []
-    cursor = 0
-    while cursor < len(sql):
-        char = sql[cursor]
-        if sql.startswith("--", cursor) or char == "#":
-            end = sql.find("\n", cursor)
-            cursor = len(sql) if end < 0 else end + 1
-            parts.append("\n")
-        elif sql.startswith("/*", cursor):
-            end = sql.find("*/", cursor + 2)
-            if end < 0:
-                raise ValueError("unterminated SQL comment")
-            cursor = end + 2
-            parts.append(" ")
-        elif char in ("'", '"', "`"):
-            delimiter = char * 3 if sql.startswith(char * 3, cursor) else char
-            start = cursor
-            cursor += len(delimiter)
-            while cursor < len(sql):
-                if sql[cursor] == "\\":
-                    cursor += 2
-                elif sql.startswith(delimiter, cursor):
-                    cursor += len(delimiter)
-                    break
-                else:
-                    cursor += 1
-            else:
-                raise ValueError("unterminated quoted SQL")
-            parts.append(sql[start:cursor])
-        elif char == ";":
-            if "".join(parts).strip():
-                result.append("".join(parts).strip())
-            parts = []
-            cursor += 1
-        else:
-            parts.append(char)
-            cursor += 1
-    if "".join(parts).strip():
-        result.append("".join(parts).strip())
-    return result
 
 
 if operation == "schema":
@@ -134,33 +106,16 @@ if operation == "schema":
     if len(reporting) != 8:
         raise SystemExit("migration requires exactly eight reporting DDL steps")
     for step in reporting:
-        submit(render(step, config, ctx), step.name, False,
+        submit(render(step, config, ctx), step.name,
                step.maximum_bytes_billed or 10737418240)
 else:
-    # Google documents that script dry runs stop at DDL and do not support TEMP
-    # TABLE. Validate each statement and inline the temporary relation's SELECT
-    # into its two INSERT consumers, without creating any validation tables.
-    # https://docs.cloud.google.com/bigquery/docs/multi-statement-queries#dry-run
-    for step in toposort(manifest.steps):
-        temporary: dict[str, str] = {}
-        for index, sql in enumerate(statements(render(step, config, ctx)), 1):
-            if sql.upper() in {"BEGIN TRANSACTION", "COMMIT TRANSACTION"}:
-                continue
-            match = re.fullmatch(r"CREATE TEMP TABLE ([A-Za-z_][A-Za-z_0-9]*) AS\s+(.+)",
-                                 sql, flags=re.IGNORECASE | re.DOTALL)
-            if match:
-                temporary[match[1]] = match[2]
-                sql = match[2]
-            else:
-                for name, query in temporary.items():
-                    sql = re.sub(rf"\bFROM\s+{re.escape(name)}\b",
-                                 lambda _: f"FROM ({query}) AS {name}", sql,
-                                 flags=re.IGNORECASE)
-            if re.match(r"(?:CREATE TEMP|DECLARE|CALL|EXECUTE|IF|FOR|WHILE)\b", sql,
-                        flags=re.IGNORECASE):
-                raise SystemExit(f"unvalidated script construct in {step.name}")
-            submit(sql, f"{step.name} statement {index}", True,
-                   step.maximum_bytes_billed or 10737418240)
+    # The per-statement dry run lives in deploy/lib/manifest_dry_run.py,
+    # shared with the operator's hand-run twin dry run.
+    items = manifest_items(manifest, config, ctx, render, toposort)
+    labels = job_labels(f"ladder-68-{day.isoformat()}", config.env, "ladder-68")
+    # MIGRATION_DRY_CLIENT: the deploy harness replaces bigquery.Client with a fake.
+    validate_items(items, config=config, day=day, labels=labels, plan=plan,
+                   run_id="migration-dry-run")
 PY_MIGRATION_SQL
 }
 
@@ -168,12 +123,25 @@ migration_manifest_sql schema
 if [[ "$STORAGE" == incremental ]]; then
   # pmax-pack retention derives the click-day list, refuses protected
   # tables/defaults and writes the original options before ALTER.
-  # Phase 68 precedes the phase-88 rehearsal;
-  # its reviewed migration record is the explicit provenance for this clearing.
+  # Phase 68 precedes the phase-88 rehearsal; its reviewed migration record,
+  # bound to this digest here after the PMAX_MIGRATION_REVIEWED check, is the
+  # provenance of this clearing, and the clearing mode can only clear.
+  if [[ "$PLAN" -eq 0 ]]; then
+    uv run python - "$MIGRATION_RECORD" "$IMAGE_REF" <<'PY_MIGRATION_REVIEWED'
+import sys
+
+from pmax_pack.retention import seed_clearing_record
+
+try:
+    seed_clearing_record(sys.argv[1], sys.argv[2])
+except ValueError as exc:
+    raise SystemExit(f"phase 68 migration record: {exc}") from None
+PY_MIGRATION_REVIEWED
+  fi
   run_cmd env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_CONFIG="$CONFIG_LOCAL" uv run pmax-pack retention
   run_cmd env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_CONFIG="$CONFIG_LOCAL" uv run pmax-pack retention \
     --apply --confirmed never --record "$MIGRATION_RECORD" --digest "$IMAGE_REF" \
-    --phase-88-record "$MIGRATION_RECORD (pre-88 clearing)"
+    --clearing-migration-record "$MIGRATION_RECORD"
 fi
 migration_manifest_sql dry
 run_cmd env PMAX_CONFIG="$CONFIG_LOCAL" uv run pmax-pack rebuild \

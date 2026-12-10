@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Scrubbed export of this product folder to a git target.
+# Scrubbed export of this product folder to a git target, as a release branch.
 # Test only against a local bare repository. Never pass a GitHub URL from CI.
+# A release pushes release/<version> on top of the target's main and never
+# rewrites main or forces any push; the pull request merges it.
 # Export is built from TRACKED files only (git ls-files), never a working-tree
 # rsync, so untracked and ignored files cannot be exported.
 set -euo pipefail
 
 usage() {
-  echo "usage: publish.sh --target <git-url-or-path> --mode skeleton|release --version vX.Y.Z --terms <path> [--dry-run]" >&2
+  echo "usage: publish.sh --target <git-url-or-path> [--mode release] --version vX.Y.Z --terms <path> [--dry-run]" >&2
   exit 2
 }
 
 TARGET=""
-MODE=""
+MODE="release"
 VERSION=""
 TERMS=""
 DRY_RUN=0
@@ -47,18 +49,20 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -n "$TARGET" && -n "$MODE" && -n "$VERSION" && -n "$TERMS" ]] || usage
-if [[ "$MODE" != "skeleton" && "$MODE" != "release" ]]; then
+[[ -n "$TARGET" && -n "$VERSION" && -n "$TERMS" ]] || usage
+# Release is the only mode; --mode release stays accepted for existing callers.
+if [[ "$MODE" != "release" ]]; then
   usage
 fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRUB="$ROOT/scripts/scrub_check.py"
 EXCLUDE="$ROOT/scripts/publish-exclude.txt"
+INCLUDE="$ROOT/scripts/publish-include.txt"
 FILTER="$ROOT/scripts/publish_filter.py"
 
-if [[ ! -f "$SCRUB" || ! -f "$EXCLUDE" || ! -f "$FILTER" ]]; then
-  echo "publish.sh: missing scrub_check.py, publish-exclude.txt, or publish_filter.py" >&2
+if [[ ! -f "$SCRUB" || ! -f "$EXCLUDE" || ! -f "$INCLUDE" || ! -f "$FILTER" ]]; then
+  echo "publish.sh: missing scrub_check.py, publish-exclude.txt, publish-include.txt, or publish_filter.py" >&2
   exit 2
 fi
 
@@ -100,15 +104,20 @@ fi
 
 EXPORT="$(mktemp -d "${TMPDIR:-/tmp}/pmax-pack-export.XXXXXX")"
 WORK=""
+GATES=""
 cleanup() {
   rm -rf "$EXPORT"
   if [[ -n "$WORK" ]]; then
     rm -rf "$WORK"
   fi
+  if [[ -n "$GATES" ]]; then
+    rm -rf "$GATES"
+  fi
 }
 trap cleanup EXIT
 
-git -C "$ROOT" ls-files -z -- . | "$PY" "$FILTER" --exclude "$EXCLUDE" --src "$ROOT" --dst "$EXPORT"
+git -C "$ROOT" ls-files -z -- . | "$PY" "$FILTER" --exclude "$EXCLUDE" --include "$INCLUDE" \
+  --src "$ROOT" --dst "$EXPORT"
 
 "$PY" "$SCRUB" --require-terms --terms "$TERMS" "$EXPORT"
 
@@ -125,33 +134,43 @@ git_ident() {
     "${@:2}"
 }
 
-if [[ "$MODE" == "skeleton" ]]; then
-  git -C "$EXPORT" init -q --initial-branch=main
-  git -C "$EXPORT" add -A
-  git_ident "$EXPORT" commit -q -m "pmax-pack ${MODE} ${VERSION}"
-  git -C "$EXPORT" push --force "$TARGET" main:main
-  if [[ -d "$TARGET" && -f "$TARGET/HEAD" ]]; then
-    git --git-dir="$TARGET" symbolic-ref HEAD refs/heads/main
-  fi
-else
-  WORK="$(mktemp -d "${TMPDIR:-/tmp}/pmax-pack-release.XXXXXX")"
-  BRANCH="release/${VERSION}"
-  # A second publish of the same version lands as a further commit on the
-  # existing release branch (fast-forward), so an open PR simply re-runs CI.
-  if ! git clone --branch "$BRANCH" "$TARGET" "$WORK" 2>/dev/null; then
-    rm -rf "$WORK"
-    mkdir -p "$WORK"
-    git clone --branch main "$TARGET" "$WORK"
-    git -C "$WORK" checkout -b "$BRANCH"
-  fi
-  rsync -a --delete --exclude .git "$EXPORT/" "$WORK/"
-  git -C "$WORK" add -A
-  if git -C "$WORK" diff --cached --quiet; then
-    echo "publish: export identical to $BRANCH head; nothing to commit" >&2
-  else
-    git_ident "$WORK" commit -q -m "pmax-pack ${MODE} ${VERSION}"
-  fi
-  git -C "$WORK" push -u "$TARGET" "$BRANCH"
-  echo "published $BRANCH at $(git -C "$WORK" rev-parse HEAD)"
-  echo "gh pr create --base main --head ${BRANCH} --title \"Release ${VERSION}\" --body \"Release ${VERSION}\""
+# Every push is preceded by `make gates` inside the exported tree, so what
+# lands on the target is what passed. The gates run in a throwaway git copy of
+# the export (the public repository is a git checkout), never in the export
+# itself, so the virtualenv and caches they create cannot reach the push.
+# A dry run exits above and never runs them.
+if ! command -v make >/dev/null 2>&1; then
+  echo "publish.sh: refusing: make is not installed, so the gates cannot run" >&2
+  exit 1
 fi
+GATES="$(mktemp -d "${TMPDIR:-/tmp}/pmax-pack-gates.XXXXXX")"
+cp -R "$EXPORT/." "$GATES/"
+git -C "$GATES" init -q --initial-branch=main
+git -C "$GATES" add -A
+git_ident "$GATES" commit -q -m "pmax-pack gates ${VERSION}"
+echo "publish: running make gates inside the exported tree" >&2
+if ! (cd "$GATES" && make gates </dev/null); then
+  echo "publish.sh: refusing: make gates failed inside the exported tree; nothing was pushed" >&2
+  exit 1
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/pmax-pack-release.XXXXXX")"
+BRANCH="release/${VERSION}"
+# A second publish of the same version lands as a further commit on the
+# existing release branch (fast-forward), so an open PR simply re-runs CI.
+if ! git clone --branch "$BRANCH" "$TARGET" "$WORK" 2>/dev/null; then
+  rm -rf "$WORK"
+  mkdir -p "$WORK"
+  git clone --branch main "$TARGET" "$WORK"
+  git -C "$WORK" checkout -b "$BRANCH"
+fi
+rsync -a --delete --exclude .git "$EXPORT/" "$WORK/"
+git -C "$WORK" add -A
+if git -C "$WORK" diff --cached --quiet; then
+  echo "publish: export identical to $BRANCH head; nothing to commit" >&2
+else
+  git_ident "$WORK" commit -q -m "pmax-pack release ${VERSION}"
+fi
+git -C "$WORK" push -u "$TARGET" "$BRANCH"
+echo "published $BRANCH at $(git -C "$WORK" rev-parse HEAD)"
+echo "gh pr create --base main --head ${BRANCH} --title \"Release ${VERSION}\" --body \"Release ${VERSION}\""

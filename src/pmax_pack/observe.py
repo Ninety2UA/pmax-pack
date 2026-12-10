@@ -22,6 +22,12 @@ from pmax_pack.loader import ensure_table
 from pmax_pack.redact import redact
 from pmax_pack.runner import run_query
 from pmax_pack.schema import OBSERVATION_TABLE
+from pmax_pack.termination import (
+    await_cancelled,
+    cancel_quietly,
+    check_stop,
+    is_done,
+)
 
 log = logging.getLogger(__name__)
 
@@ -177,8 +183,9 @@ def _winning_runs_sql(obs: str, stages: str, extra_obs_filter: str = "") -> str:
     )
 
 
-def _selected_from_winning(obs: str) -> str:
+def _selected_from_winning(obs: str, extra_obs_filter: str = "") -> str:
     cols = ",\n    ".join(f"o.{c}" for c in OBSERVATION_COLUMNS)
+    where = f"  WHERE {extra_obs_filter}\n" if extra_obs_filter else ""
     return (
         f"selected AS (\n"
         f"  SELECT\n"
@@ -188,8 +195,19 @@ def _selected_from_winning(obs: str) -> str:
         f"    ON o.account_id = w.account_id\n"
         f"    AND o.observed_date = w.observed_date\n"
         f"    AND o.run_id = w.run_id\n"
+        f"{where}"
         f")"
     )
+
+
+# The observation INSERT reads past readings only to carry a nonzero
+# click day into a synthetic zero, and only for click days inside the window.
+# Every stored reading has click_date < observed_date, so a reading observed
+# before the window start cannot contribute: both scans of the never-expiring
+# log, and the MAX(run_id) read, stop at the window start. The success events
+# in the stages table stay unbounded: their event_ts follows the wall clock,
+# not the observed date, so no bound on it follows from the window alone.
+_WINDOW_OBS_FILTER = "o.observed_date >= @window_start"
 
 
 def selected_observations_sql(project: str, raw_dataset: str, ops_dataset: str) -> str:
@@ -221,6 +239,9 @@ def observation_select_sql(project: str, raw_dataset: str, ops_dataset: str) -> 
     asset_groups = _qid(project, raw, "entities_asset_group")
     asset_links = _qid(project, raw, "entities_asset_group_asset")
     landed = _landed_ctes(project, raw)
+    winning = _winning_runs_sql(
+        obs, stages, "o.account_id = @account_id AND " + _WINDOW_OBS_FILTER,
+    )
     key_join = (
         "l.account_id = p.account_id\n"
         "    AND l.click_date = p.click_date\n"
@@ -234,8 +255,8 @@ def observation_select_sql(project: str, raw_dataset: str, ops_dataset: str) -> 
         f"    AND {_same_or_null('l.conversion_action', 'p.conversion_action')}"
     )
     return (
-        f"WITH {_winning_runs_sql(obs, stages, 'o.account_id = @account_id')},\n"
-        f"{_selected_from_winning(obs)},\n"
+        f"WITH {winning},\n"
+        f"{_selected_from_winning(obs, _WINDOW_OBS_FILTER)},\n"
         f"customer_today AS (\n"
         f"  SELECT DISTINCT account_id\n"
         f"  FROM {customer}\n"
@@ -429,7 +450,13 @@ def observation_export_sql(
     account_id: str | int,
     observed_date: date,
 ) -> str:
-    """One EXPORT DATA job: this account's rows for observed_date only."""
+    """One EXPORT DATA job: this run's rows for one account and observed_date.
+
+    The observation log is append-only, so a partition can hold the row sets
+    of several runs (a re-run, or a run that failed after its insert). The
+    run filter exports only the row set this run just wrote, which is the
+    winning run for the day because run ids sort by start time.
+    """
     uri = observation_export_uri(report_bucket, account_id, observed_date)
     source = observation_export_source(project, raw_dataset, observed_date)
     cols = ",\n  ".join(OBSERVATION_COLUMNS)
@@ -443,7 +470,8 @@ def observation_export_sql(
         f"  {cols}\n"
         f"FROM `{source}`\n"
         f"WHERE observed_date = @observed_date\n"
-        f"  AND account_id = @account_id"
+        f"  AND account_id = @account_id\n"
+        f"  AND run_id = @run_id"
     )
 
 
@@ -455,6 +483,7 @@ def _export_partition(
     report_bucket: str,
     account_id: str,
     observed_date: date,
+    run_id: str,
     timeout_seconds: float,
     labels: Mapping[str, str],
     maximum_bytes_billed: int,
@@ -466,12 +495,26 @@ def _export_partition(
         query_parameters=[
             bigquery.ScalarQueryParameter("observed_date", "DATE", observed_date),
             bigquery.ScalarQueryParameter("account_id", "INT64", int(account_id)),
+            bigquery.ScalarQueryParameter("run_id", "STRING", run_id),
         ],
         labels=dict(labels),
         maximum_bytes_billed=maximum_bytes_billed,
+        # Server-side bound too: a client wait alone leaves the export running.
+        job_timeout_ms=max(1, int(timeout_seconds * 1000)),
     )
+    check_stop()
     job = client.query(sql, job_config=job_config)
-    job.result(timeout=timeout_seconds)
+    try:
+        job.result(timeout=timeout_seconds)
+    except Exception:
+        # The export overwrites the backup file, so it is no read. The run
+        # survives any error here: a job not known to be DONE is cancelled,
+        # and once the cancel took effect it must not keep a SUCCESS run's
+        # lease.
+        if not is_done(job):
+            cancel_quietly(client, job)
+            await_cancelled(job)
+        raise
 
 
 def _observed_date_for(
@@ -586,6 +629,7 @@ def observe_accounts(
                 report_bucket=report_bucket,
                 account_id=str(account),
                 observed_date=observed_date,
+                run_id=run_id,
                 timeout_seconds=export_timeout,
                 labels=labels,
                 maximum_bytes_billed=cap,

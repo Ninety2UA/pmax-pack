@@ -8,7 +8,7 @@ import re
 
 import duckdb
 import pytest
-from sqlglot import transpile
+from sql.harness import duckdb_sql
 
 from pmax_pack import cli
 from pmax_pack.report import (
@@ -263,31 +263,27 @@ def test_asset_participation_ratio_sql_reports_sum_without_affecting_verdict() -
     con = duckdb.connect()
     con.execute(
         """
-CREATE TABLE mart_campaign_truth (
-  date DATE, account_id BIGINT, ad_network_type VARCHAR,
-  conversions DOUBLE, conversions_value DOUBLE,
-  all_conversions DOUBLE, all_conversions_value DOUBLE
-);
-CREATE TABLE mart_asset_performance (
+CREATE TABLE mart_performance_campaign (
   date DATE, account_id BIGINT, ad_network_type VARCHAR, metric_basis VARCHAR,
   network_conversions DOUBLE, network_conversions_value DOUBLE,
   network_all_conversions DOUBLE, network_all_conversions_value DOUBLE
 );
-INSERT INTO mart_campaign_truth VALUES
-  (DATE '2026-08-26', 1234567890, 'DISCOVER', 10, 20, 12, 24);
-INSERT INTO mart_asset_performance VALUES
+CREATE TABLE mart_performance_asset (
+  date DATE, account_id BIGINT, ad_network_type VARCHAR, metric_basis VARCHAR,
+  network_conversions DOUBLE, network_conversions_value DOUBLE,
+  network_all_conversions DOUBLE, network_all_conversions_value DOUBLE
+);
+INSERT INTO mart_performance_campaign VALUES
+  (DATE '2026-08-26', 1234567890, 'DISCOVER', 'NETWORK', 10, 20, 12, 24),
+  (DATE '2026-08-26', 1234567890, 'DISCOVER', 'PRIMARY', 99, 99, 99, 99);
+INSERT INTO mart_performance_asset VALUES
   (DATE '2026-08-26', 1234567890, 'DISCOVER', 'NETWORK', 10, 20, 12, 24),
   (DATE '2026-08-26', 1234567890, 'DISCOVER', 'NETWORK', 10, 20, 12, 24),
   (DATE '2026-08-26', 1234567890, 'DISCOVER', 'NETWORK', 10, 20, 12, 24);
 """
     )
     sql = cli._asset_participation_sql("fixture-project", "pmax_marts")
-    sql = re.sub(
-        r"`[^`]+\.([A-Za-z_][A-Za-z0-9_]*)`",
-        lambda match: f'"{match.group(1)}"',
-        sql,
-    ).replace("@as_of", "DATE '2026-08-26'")
-    rendered = transpile(sql, read="bigquery", write="duckdb")[0]
+    rendered = duckdb_sql(sql, {"report_day": date(2026, 8, 26)})
     rows = con.execute(rendered).fetchall()
     assert {row[2]: float(row[5]) for row in rows} == {
         "all_conversions": 3.0,
@@ -380,14 +376,9 @@ def test_seeded_assumed_current_cells_render_account_share_line() -> None:
         "(DATE '2026-08-26', 1234567890, 'assumed-current')"
     )
     sql = cli._assumed_current_sql("fixture-project", "pmax_marts")
-    sql = re.sub(
-        r"`[^`]+\.([A-Za-z_][A-Za-z0-9_]*)`",
-        lambda match: f'"{match.group(1)}"',
-        sql,
-    )
-    sql = sql.replace("@window_start", "DATE '2026-08-01'")
-    sql = sql.replace("@as_of", "DATE '2026-08-26'")
-    rendered = transpile(sql, read="bigquery", write="duckdb")[0]
+    rendered = duckdb_sql(sql, {
+        "window_start": date(2026, 8, 1), "as_of": date(2026, 8, 26),
+    })
     row = con.execute(rendered).fetchone()
     assert row is not None
     report = build_report(
@@ -671,8 +662,9 @@ def test_collector_error_text_cannot_inject_report_rows_or_lines() -> None:
 def test_budget_refresh_keeps_a_newer_latest_report(storage_client) -> None:
     from dataclasses import replace
 
-    old = build_report(_input(run_id="old-run"))
-    newer = build_report(_input(run_id="new-run"))
+    # Run ids sort by start time, as the CLI mints them.
+    old = build_report(_input(run_id="run-2026-08-25-20260825-040000000000"))
+    newer = build_report(_input(run_id="run-2026-08-26-20260826-040000000000"))
     write_report(storage_client, "report-bucket", old)
     write_report(storage_client, "report-bucket", newer)
     refreshed = build_report(replace(old.source, budget={"total_jobs": 7}))
@@ -686,10 +678,11 @@ def test_budget_refresh_keeps_a_newer_latest_report(storage_client) -> None:
 
 def test_budget_refresh_uses_generation_guard_after_read(storage_client, monkeypatch) -> None:
     from dataclasses import replace
-    from conftest import FakeBlob
+    from fakes import FakeBlob
 
-    old = build_report(_input(run_id="old-run"))
-    newer = build_report(_input(run_id="new-run"))
+    # Run ids sort by start time, as the CLI mints them.
+    old = build_report(_input(run_id="run-2026-08-25-20260825-040000000000"))
+    newer = build_report(_input(run_id="run-2026-08-26-20260826-040000000000"))
     write_report(storage_client, "report-bucket", old)
     refreshed = build_report(replace(old.source, budget={"total_jobs": 7}))
     original_upload = FakeBlob.upload_from_string
@@ -705,3 +698,147 @@ def test_budget_refresh_uses_generation_guard_after_read(storage_client, monkeyp
         storage_client, "report-bucket", refreshed, previous_markdown=old.markdown,
     )
     assert storage_client.store[latest]["data"] == newer.markdown
+
+
+def _parity(result: str) -> ParityRun:
+    return ParityRun(
+        run_date=date(2026, 8, 25),
+        result=result,
+        image_digest="sha256:abc",
+        query_hash="query-hash",
+        api_version="v25",
+        reference_commit="reference-commit",
+    )
+
+
+def test_a_current_failed_parity_result_is_a_warning() -> None:
+    """A FAIL parity result bound to this image no longer passes silently."""
+    passed = build_report(_input(parity=_parity("PASS")))
+    failed = build_report(_input(parity=_parity("FAIL")))
+    assert "most recent parity result is FAIL" not in passed.markdown
+    assert "- most recent parity result is FAIL" in failed.markdown
+    assert failed.exit_code == 0
+
+
+def test_an_unreadable_parity_row_renders_unreadable_and_does_not_fail(
+    monkeypatch,
+) -> None:
+    """One malformed parity detail row is a warning, not a nightly FAIL."""
+    monkeypatch.setattr(
+        cli, "_query_rows", lambda *args, **kwargs: [{"detail": "{not json"}],
+    )
+    from types import SimpleNamespace
+
+    ctx = SimpleNamespace(run_id="run-1")
+    config = SimpleNamespace(
+        deployment=SimpleNamespace(project="example-project"),
+        datasets=SimpleNamespace(ops="pmax_ops"),
+    )
+    parity = cli._latest_parity(object(), config, ctx)
+    assert parity.result == "UNREADABLE"
+    report = build_report(_input(parity=parity))
+    assert report.status == "PASS"
+    assert "- most recent parity result is UNREADABLE" in report.markdown
+    assert "- Date: -" in report.markdown
+
+
+def test_initial_publication_never_replaces_a_newer_runs_latest(storage_client) -> None:
+    """A slower, older run (a failure report written late) cannot overwrite
+    the latest.md a newer run already published."""
+    older = build_report(_input(run_id="run-2026-08-25-20260825-040000000000"))
+    newer = build_report(_input(run_id="run-2026-08-26-20260826-040000000000"))
+    write_report(storage_client, "report-bucket", newer)
+    write_report(storage_client, "report-bucket", older)
+    latest = f"reports/{older.deployment}/latest.md"
+    assert storage_client.store[latest]["data"] == newer.markdown
+    assert storage_client.store[older.object_name]["data"] == older.markdown
+
+
+def test_initial_publication_uses_the_generation_it_read(storage_client, monkeypatch) -> None:
+    """A writer that lands between the read and the write is not overwritten."""
+    from fakes import FakeBlob
+
+    older = build_report(_input(run_id="run-2026-08-25-20260825-040000000000"))
+    newer = build_report(_input(run_id="run-2026-08-26-20260826-040000000000"))
+    latest = f"reports/{older.deployment}/latest.md"
+    original_upload = FakeBlob.upload_from_string
+    raced: list[bool] = []
+
+    def race(blob, data, *args, **kwargs):
+        if blob.name == latest and data == older.markdown and not raced:
+            raced.append(True)
+            original_upload(blob, newer.markdown, content_type="text/markdown")
+        return original_upload(blob, data, *args, **kwargs)
+
+    monkeypatch.setattr(FakeBlob, "upload_from_string", race)
+    write_report(storage_client, "report-bucket", older)
+    assert storage_client.store[latest]["data"] == newer.markdown
+
+
+def test_latest_body_is_read_at_the_generation_checked_and_giving_up_warns(
+    storage_client, monkeypatch, caplog,
+) -> None:
+    """The body read carries the generation precondition; a pointer that
+    changes under every attempt leaves a warning instead of silence."""
+    from fakes import FakeBlob
+
+    report = build_report(_input(run_id="run-2026-08-25-20260825-040000000000"))
+    latest = f"reports/{report.deployment}/latest.md"
+    storage_client.bucket("report-bucket").blob(latest).upload_from_string("# PASS: old")
+    original_download = FakeBlob.download_as_text
+    preconditions: list = []
+
+    def moving(blob, *args, **kwargs):
+        preconditions.append(kwargs.get("if_generation_match"))
+        # Another writer lands between the metadata read and the body read.
+        storage_client.store[latest]["generation"] += 1
+        return original_download(blob, *args, **kwargs)
+
+    monkeypatch.setattr(FakeBlob, "download_as_text", moving)
+    with caplog.at_level("WARNING", logger="pmax_pack.report"):
+        write_report(storage_client, "report-bucket", report)
+    assert len(preconditions) == 3 and all(p is not None for p in preconditions)
+    assert storage_client.store[latest]["data"] == "# PASS: old"
+    assert "latest.md not replaced" in caplog.text
+
+
+def test_update_latest_false_uploads_only_the_run_report(storage_client) -> None:
+    report = build_report(_input(run_id="run-2026-08-25-20260825-040000000000"))
+    write_report(storage_client, "report-bucket", report, update_latest=False)
+    assert report.object_name in storage_client.store
+    assert f"reports/{report.deployment}/latest.md" not in storage_client.store
+
+
+@pytest.mark.parametrize("update_latest", [True, False])
+def test_budget_refresh_reads_latest_at_its_generation_and_only_when_it_may_write(
+    storage_client, monkeypatch, update_latest,
+) -> None:
+    """The refresh body read carries the generation precondition,
+    and a report that never touched latest.md does not read it on refresh."""
+    from dataclasses import replace
+
+    from fakes import FakeBlob
+
+    old = build_report(_input(run_id="run-2026-08-25-20260825-040000000000"))
+    write_report(storage_client, "report-bucket", old)
+    latest = f"reports/{old.deployment}/latest.md"
+    reads: list = []
+    original_download = FakeBlob.download_as_text
+
+    def recording(blob, *args, **kwargs):
+        if blob.name == latest:
+            reads.append(kwargs.get("if_generation_match"))
+        return original_download(blob, *args, **kwargs)
+
+    monkeypatch.setattr(FakeBlob, "download_as_text", recording)
+    refreshed = build_report(replace(old.source, budget={"total_jobs": 7}))
+    write_report(
+        storage_client, "report-bucket", refreshed, previous_markdown=old.markdown,
+        update_latest=update_latest,
+    )
+    if update_latest:
+        assert reads == [storage_client.store[latest]["generation"] - 1]
+        assert storage_client.store[latest]["data"] == refreshed.markdown
+    else:
+        assert reads == []
+        assert storage_client.store[latest]["data"] == old.markdown

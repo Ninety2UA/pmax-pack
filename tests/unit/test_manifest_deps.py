@@ -63,7 +63,7 @@ def _sql_access(sql: str, *, step_name: str = "fixture") -> SqlAccess:
 
     for statement in statements:
         supported = isinstance(statement, (
-            exp.Create, exp.Insert, exp.Delete, exp.TruncateTable,
+            exp.Create, exp.Insert, exp.Delete, exp.Merge, exp.TruncateTable,
             exp.Select, exp.SetOperation, exp.Transaction, exp.Commit, exp.Rollback,
         ))
         if isinstance(statement, exp.Create):
@@ -71,13 +71,16 @@ def _sql_access(sql: str, *, step_name: str = "fixture") -> SqlAccess:
                 statement.args.get("kind") in {"TABLE", "VIEW"}
                 and statement.find(exp.Clone, exp.LikeProperty) is None
             )
+        if isinstance(statement, exp.Merge):
+            # Only the partition replace: MERGE ... ON FALSE.
+            supported = statement.args["on"].sql() == "FALSE"
         assert supported and not isinstance(statement, exp.Command), (
             f"step {step_name}: unsupported statement "
             f"{type(statement).__name__}: {statement.sql(dialect='bigquery')}"
         )
 
         targets = []
-        if isinstance(statement, (exp.Create, exp.Insert, exp.Delete)):
+        if isinstance(statement, (exp.Create, exp.Insert, exp.Delete, exp.Merge)):
             target = statement.this
             if isinstance(target, exp.Schema):
                 target = target.this
@@ -272,7 +275,7 @@ def test_undeclared_read_names_edge(
     })
     with pytest.raises(AssertionError, match="undeclared read: writer -> reader"):
         _audit_dependencies(
-            manifest, render_inputs, {"writer": "score", "reader": "score"},
+            manifest, render_inputs, {"writer": "build", "reader": "build"},
         )
 
 
@@ -291,7 +294,7 @@ def test_unordered_writers_fail(
     })
     with pytest.raises(AssertionError, match="unordered writers: first <-> second"):
         _audit_dependencies(
-            manifest, render_inputs, {"first": "score", "second": "score"},
+            manifest, render_inputs, {"first": "build", "second": "build"},
         )
 
 
@@ -329,7 +332,7 @@ def test_declared_dependency_cannot_point_to_later_stage(
     )
     with pytest.raises(AssertionError, match="later-stage dependency: late -> early"):
         _audit_dependencies(
-            manifest, render_inputs, {"early": "score", "late": "lag"},
+            manifest, render_inputs, {"early": "build", "late": "validate"},
         )
 
 
@@ -348,9 +351,9 @@ def test_ordered_writers_and_reads_accept_dependency_closure(
         "reader": ["second"],
     })
     counts = _audit_dependencies(
-        manifest, render_inputs, {step.name: "score" for step in manifest.steps},
+        manifest, render_inputs, {step.name: "build" for step in manifest.steps},
     )
-    assert counts == {"score": 4 if transitive else 3}
+    assert counts == {"build": 4 if transitive else 3}
 
 
 def test_reader_must_depend_on_every_writer(
@@ -364,7 +367,7 @@ def test_reader_must_depend_on_every_writer(
     with pytest.raises(AssertionError, match="undeclared read: populate -> reader"):
         _audit_dependencies(
             manifest, render_inputs,
-            {step.name: "score" for step in manifest.steps},
+            {step.name: "build" for step in manifest.steps},
         )
 
 
@@ -407,8 +410,8 @@ def test_self_reads_external_inputs_and_same_named_temp_tables_are_safe(
         for name in ("first", "second")
     })
     assert _audit_dependencies(
-        manifest, render_inputs, {"first": "score", "second": "score"},
-    ) == {"score": 3}
+        manifest, render_inputs, {"first": "build", "second": "build"},
+    ) == {"build": 3}
 
 
 def test_critical_path_uses_statement_weights_and_resets_per_stage(
@@ -425,14 +428,14 @@ def test_critical_path_uses_statement_weights_and_resets_per_stage(
         "left": ["start"], "right": ["start"],
         "join": ["left", "right"], "next_stage": ["join"],
     })
-    stages = {step.name: "score" for step in manifest.steps}
-    stages["next_stage"] = "lag"
+    stages = {step.name: "build" for step in manifest.steps}
+    stages["next_stage"] = "validate"
     counts = _audit_dependencies(manifest, render_inputs, stages)
-    assert counts == {"score": 7, "lag": 2}
+    assert counts == {"build": 7, "validate": 2}
     _print_estimates(counts)
     assert capsys.readouterr().out.splitlines() == [
-        "score: critical path = 7 statements, estimated 8.4 seconds (1.2 s/statement)",
-        "lag: critical path = 2 statements, estimated 2.4 seconds (1.2 s/statement)",
+        "build: critical path = 7 statements, estimated 8.4 seconds (1.2 s/statement)",
+        "validate: critical path = 2 statements, estimated 2.4 seconds (1.2 s/statement)",
     ]
 
 
@@ -449,7 +452,7 @@ def test_values_scalar_subquery_read_is_a_dependency(
     with pytest.raises(AssertionError, match=f"{error}: writer -> reader"):
         _audit_dependencies(
             manifest, render_inputs,
-            {"writer": "lag" if later_stage else "score", "reader": "score"},
+            {"writer": "validate" if later_stage else "build", "reader": "build"},
         )
 
 
@@ -499,7 +502,7 @@ def test_unmodeled_statements_refused_with_step_and_sql(
     with pytest.raises(
         AssertionError, match="step unsupported: unsupported statement",
     ) as failure:
-        _audit_dependencies(manifest, render_inputs, {"unsupported": "score"})
+        _audit_dependencies(manifest, render_inputs, {"unsupported": "build"})
     assert sql.split()[0] in str(failure.value)
     assert "fixture-project" in str(failure.value)
 
@@ -516,7 +519,7 @@ def test_unqualified_persistent_read_is_refused(
         AssertionError, match="step reader: persistent read must be three-part",
     ) as failure:
         _audit_dependencies(
-            manifest, render_inputs, {"writer": "score", "reader": "score"},
+            manifest, render_inputs, {"writer": "build", "reader": "build"},
         )
     assert reference in str(failure.value)
 
@@ -534,7 +537,7 @@ def test_unqualified_persistent_write_is_refused(
     with pytest.raises(
         AssertionError, match="step writer: persistent write must be three-part",
     ) as failure:
-        _audit_dependencies(manifest, render_inputs, {"writer": "score"})
+        _audit_dependencies(manifest, render_inputs, {"writer": "build"})
     assert "pmax_marts.source" in str(failure.value)
 
 
@@ -548,14 +551,14 @@ def test_temp_tables_cannot_cross_scripts(
     }, {"second": ["first"]})
     with pytest.raises(AssertionError, match="step second:") as failure:
         _audit_dependencies(
-            manifest, render_inputs, {"first": "score", "second": "score"},
+            manifest, render_inputs, {"first": "build", "second": "build"},
         )
     assert reference in str(failure.value)
     assert "created earlier in this script" in str(failure.value)
 
 
 @pytest.mark.parametrize("mutation,step_name,expected", [
-    ("all-writes", "build_stg_entities_campaign", "build_stg_entities_campaign: no persistent writes"),
+    ("all-writes", "build_int_entities_campaign", "build_int_entities_campaign: no persistent writes"),
     (
         "all-writes", "mart_performance_campaign",
         "mart_performance_campaign: no persistent writes",
@@ -614,16 +617,21 @@ def test_production_manifest_dependencies(
             assert accesses[step.name].reads, f"{step.name}: no persistent reads"
         else:
             assert accesses[step.name].writes, f"{step.name}: no persistent writes"
-    # Capped cohort reconciliation adds reads of both staged lag tables and
-    # lookback windows. Update these exact totals when SQL changes real edges.
-    assert sum(len(item.reads) for item in accesses.values()) == 177, (
+    # Capped cohort reconciliation adds reads of both raw lag tables and
+    # lookback windows; the lookback windows read the asset-group conversion,
+    # lag and volume tables and the asset volume table as well. Update these
+    # exact totals when SQL changes real edges.
+    assert sum(len(item.reads) for item in accesses.values()) == 159, (
         "production read edges"
     )
-    assert sum(len(item.writes) for item in accesses.values()) == 118, (
+    assert sum(len(item.writes) for item in accesses.values()) == 87, (
         "production write edges"
     )
     counts = _audit_dependencies(manifest, render_inputs, stages)
-    assert counts == {"score": 28, "lag": 14, "cohort": 9, "validate": 1, "publish": 19}
+    # The snapshot builders are one MERGE each. Score, lag and cohort run
+    # as one build stage: its longest chain is 23 statements, where the
+    # three stages one after another were 12 + 12 + 9 = 33.
+    assert counts == {"build": 23, "validate": 1, "publish": 19}
     assert set(counts) == {stage for stage, subset in routed.items() if subset.steps}
     assert all(count > 0 for count in counts.values())
     with capsys.disabled():

@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 # Bootstrap or confirm the config object and record non-secret deployment state.
 
-if [[ "$UPGRADE" -eq 0 ]]; then
-  run_cmd gcloud storage cp "$CONFIG_LOCAL" "$CONFIG_URI" \
-    --project="$PROJECT" --quiet
+if [[ "$UPGRADE" -eq 0 || "${FIRST_DEPLOY_CONFIG_PENDING:-0}" -eq 1 ]]; then
+  # A first deploy creates the config object and never replaces one. An
+  # existing object belongs to a deployment this ladder did not detect. A first
+  # deploy resumed after phase 50 (phase 00 proved the object absent) uploads
+  # the same way.
+  if [[ "$PLAN" -eq 1 ]]; then
+    print_command gcloud storage cp "$CONFIG_LOCAL" "$CONFIG_URI" \
+      --if-generation-match=0 --project="$PROJECT" --quiet
+  else
+    gcloud storage cp "$CONFIG_LOCAL" "$CONFIG_URI" \
+      --if-generation-match=0 --project="$PROJECT" --quiet || \
+      die "first deploy refused to replace $CONFIG_URI: the object already exists or the upload failed"
+  fi
 fi
 
 capture_cmd CONFIG_OBJECT gcloud storage objects describe "$CONFIG_URI" --project="$PROJECT" \

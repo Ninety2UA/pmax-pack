@@ -1,7 +1,9 @@
 """Advisory partition checks for the manifest render gate (R18, KTD9).
 
 This is a syntactic WHERE check, not a proof of BigQuery partition pruning.
-JOIN ON/USING alone never counts as a predicate on the joined reader.
+JOIN ON/USING alone never counts as a predicate on the joined reader, and
+only a lower bound counts: `<= @as_of` alone reads every older partition.
+SQL built in the Python modules gets the same check and its own pin.
 
 The lint is advisory: a documented warning never fails rendering or the gate.
 The production policy pin fails on an undocumented new warning, a stale
@@ -14,22 +16,24 @@ Catalog completeness and disjoint exemption/deferred pairs are also checked.
 """
 from __future__ import annotations
 
+import re
 import warnings
 from dataclasses import dataclass, replace
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
 from sqlglot import exp, parse
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, TokenError
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
-from pmax_pack.config import Datasets, Tolerances
+from pmax_pack.observe import observation_insert_sql, selected_observations_sql
 from pmax_pack.pipeline import RunContext
 from pmax_pack.runner import Step, load_manifest, render
 from pmax_pack.schema import OBSERVATION_TABLE, OPS_TABLES, RAW_TABLES
+from python_sql_strings import PLACEHOLDER, python_strings
+from harness import render_inputs
 
 PRODUCT_ROOT = Path(__file__).parents[2]
 MANIFEST = PRODUCT_ROOT / "src/pmax_pack/manifest.yaml"
@@ -61,29 +65,7 @@ class Finding:
 
 def _inputs() -> tuple[SimpleNamespace, RunContext]:
     """Use deterministic offline inputs, as in the existing render gate."""
-    config = SimpleNamespace(
-        deployment=SimpleNamespace(project="fixture-project"),
-        datasets=Datasets(),
-        cohort_days=[1, 7, 30],
-        reporting_window_days=90,
-        storage="window",
-        tolerances=Tolerances(),
-    )
-    ctx = RunContext(
-        run_id="fixture-run",
-        mode="rebuild",
-        as_of=date(2026, 8, 25),
-        accounts_configured=["1"],
-        accounts_resolved=["1"],
-        image_digest="sha256:fixture",
-        credential_fingerprint="fixture",
-        checkpoint_hash="fixture",
-        window_start=date(2026, 8, 1),
-        window_end=date(2026, 8, 25),
-        timezone="UTC",
-        dry_run=True,
-    )
-    return config, ctx
+    return render_inputs()
 
 
 def _statements(sql: str) -> list[exp.Expression]:
@@ -278,12 +260,32 @@ def _validate_allowlist(
             assert source in sources, f"stale allow-list source: {reader} -> {source}"
 
 
+def _bounds_from_below(column: exp.Column) -> bool:
+    """True when the column is directly compared so that old partitions drop.
+
+    Equality, IN, BETWEEN and a `>=` or `>` with the column on the left (or
+    `<=`, `<` with it on the right) give a lower bound; anything else does not.
+    """
+    parent = column.parent
+    if isinstance(parent, exp.EQ):
+        return True
+    if isinstance(parent, (exp.In, exp.Between)):
+        return parent.this is column
+    if isinstance(parent, (exp.GTE, exp.GT)):
+        return parent.this is column
+    if isinstance(parent, (exp.LTE, exp.LT)):
+        return parent.expression is column
+    return False
+
+
 def _has_where_predicate(scope: Scope, alias: str, field: str) -> bool:
     """Find this alias's partition column in this SELECT's own WHERE clause.
 
     Without schemas for every source, an unqualified column is accepted only
     for a single-source SELECT. Predicates in nested queries belong to those
     queries; JOIN ON, USING, GROUP BY and projected columns never count.
+    Only a comparison that bounds the column from below counts: an
+    upper bound alone, such as `<= @as_of`, still reads every older partition.
     """
     where = scope.expression.args.get("where")
     if where is None:
@@ -292,6 +294,8 @@ def _has_where_predicate(scope: Scope, alias: str, field: str) -> bool:
         if column.find_ancestor(exp.Select) is not scope.expression:
             continue
         if column.name.casefold() != field.casefold():
+            continue
+        if not _bounds_from_below(column):
             continue
         if column.table:
             if column.table.casefold() == alias.casefold():
@@ -766,9 +770,9 @@ def test_production_warning_set_is_the_documented_deferred_set(
     documented = yaml.safe_load(
         ALLOWLIST.read_text(encoding="utf-8"),
     )["deferred_warnings"]
-    assert {entry["reader"] for entry in documented} == {
-        "mart_bp_campaign", "mart_bp_asset_group", "mart_bp_extended",
-    }
+    # Every production reader bounds its partitions, so nothing is deferred
+    # and a test run prints no partition warning.
+    assert documented == []
     _assert_policy_disjoint(allowlist, documented)
     found = [
         finding
@@ -788,6 +792,138 @@ def test_production_warning_set_is_the_documented_deferred_set(
         (entry["reader"], entry["source"], entry["alias"], entry["column"])
         for entry in documented
     }
+
+
+# SQL built in Python, outside the manifest. Each known unbounded read is
+# listed with the reason it stays unbounded; a new one fails this pin, as a new
+# template warning fails the production pin. Readers are module names, or the
+# builder function for SQL assembled from several pieces.
+OBSERVE_SUCCESS_EVENTS_UNBOUNDED = (
+    "Python lane: the observation INSERT bounds the observation log by "
+    "the window start; the observe success events stay unbounded, because "
+    "their event_ts follows the wall clock, not the observed date."
+)
+LATEST_READING_SELECTOR_UNBOUNDED = (
+    "Python lane: the general selector of the latest complete reading per "
+    "day stays unbounded for callers that want the whole history."
+)
+PYTHON_DEFERRED = {
+    ("observe.observation_insert_sql", "pmax_ops.stages", "stages",
+     "event_ts"): OBSERVE_SUCCESS_EVENTS_UNBOUNDED,
+    ("observe.selected_observations_sql", "pmax_raw.raw_observations", "o",
+     "observed_date"): LATEST_READING_SELECTOR_UNBOUNDED,
+    ("observe.selected_observations_sql", "pmax_ops.stages", "stages",
+     "event_ts"): LATEST_READING_SELECTOR_UNBOUNDED,
+    ("cli", f"{PLACEHOLDER}.assertion_results", "assertion_results", "event_ts"): (
+        "Python lane: the report reads its own run's assertion rows by run_id "
+        "with no event_ts bound."
+    ),
+    ("cli", f"{PLACEHOLDER}.stages", "stages", "event_ts"): (
+        "Python lane: the report reads the latest parity row with no event_ts "
+        "bound."
+    ),
+}
+_SQL_WORD = re.compile(r"\b(?:SELECT|DELETE|MERGE|UPDATE)\b")
+
+
+def _python_readers(
+    partitions: dict[str, str],
+) -> tuple[list[tuple[str, list[exp.Expression]]], dict[str, str]]:
+    """SQL from the Python builders and from every parseable module string."""
+    config, _ = _inputs()
+    project, datasets = config.deployment.project, config.datasets
+    readers = [
+        ("observe.observation_insert_sql",
+         _statements(observation_insert_sql(project, datasets.raw, datasets.ops))),
+        ("observe.selected_observations_sql",
+         _statements(selected_observations_sql(project, datasets.raw, datasets.ops))),
+    ]
+    for string in python_strings():
+        if not _SQL_WORD.search(string.text):
+            continue
+        try:
+            statements = _statements(string.text)
+        except (ParseError, TokenError):
+            continue
+        if any(statement.find(exp.Table) for statement in statements):
+            readers.append((string.module.removesuffix(".py"), statements))
+    # Static strings name tables as `{project}.{dataset}.name`; match them by
+    # table name where that name is unique across datasets.
+    names: dict[str, set[str]] = {}
+    for key in partitions:
+        names.setdefault(key.split(".")[-1], set()).add(key)
+    placeholder_partitions = {
+        f"{PLACEHOLDER}.{PLACEHOLDER}.{name}": partitions[next(iter(keys))]
+        for name, keys in names.items() if len(keys) == 1
+    }
+    return readers, {**partitions, **placeholder_partitions}
+
+
+def _python_findings(partitions: dict[str, str]) -> set[tuple[str, str, str, str]]:
+    readers, catalog = _python_readers(partitions)
+    # The pin below reports these; recording keeps them out of the run's output.
+    with warnings.catch_warnings(record=True):
+        found = [
+            finding
+            for reader, statements in readers
+            for finding in _lint(reader, statements, catalog, {})
+        ]
+    return {
+        (finding.reader, _source_key(finding.table), finding.alias, finding.column)
+        for finding in found
+    }
+
+
+def test_python_built_sql_warning_set_is_the_documented_set(
+    production: tuple[Rendered, dict[str, str]],
+) -> None:
+    """The advisory inventory covers SQL the Python modules submit."""
+    _, partitions = production
+    readers, _ = _python_readers(partitions)
+    assert len(readers) > 10
+    assert _python_findings(partitions) == set(PYTHON_DEFERRED)
+    for reason in PYTHON_DEFERRED.values():
+        assert reason.strip()
+
+
+def test_python_pass_flags_an_upper_bound_only_reader(
+    production: tuple[Rendered, dict[str, str]],
+) -> None:
+    """The planted reader is linted through the same placeholder catalog."""
+    _, partitions = production
+    _, catalog = _python_readers(partitions)
+    planted = _statements(
+        f"SELECT * FROM `{PLACEHOLDER}.{PLACEHOLDER}.mart_performance_campaign` AS t "
+        "WHERE t.date <= @as_of"
+    )
+    with pytest.warns(PartitionPredicateWarning):
+        found = _lint("cli", planted, catalog, {})
+    assert [(finding.alias, finding.column) for finding in found] == [("t", "date")]
+
+
+@pytest.mark.parametrize(
+    "predicate, bounded",
+    [
+        ("p.date <= @as_of", False),
+        ("p.date < @as_of", False),
+        ("@as_of >= p.date", False),
+        ("p.date IS NOT NULL", False),
+        ("p.date >= DATE_SUB(@as_of, INTERVAL 7 DAY)", True),
+        ("p.date > DATE_SUB(@as_of, INTERVAL 7 DAY)", True),
+        ("DATE_SUB(@as_of, INTERVAL 7 DAY) <= p.date", True),
+        ("p.date = @as_of", True),
+        ("p.date IN (@as_of)", True),
+        ("p.date BETWEEN DATE_SUB(@as_of, INTERVAL 7 DAY) AND @as_of", True),
+    ],
+)
+def test_only_a_lower_bound_is_a_partition_predicate(predicate: str, bounded: bool) -> None:
+    """`<= @as_of` alone still reads every older partition."""
+    sql = f"SELECT p.date FROM sample AS p WHERE {predicate}"
+    with warnings.catch_warnings(record=True) as emitted:
+        warnings.simplefilter("always", PartitionPredicateWarning)
+        found = _lint("reader", _statements(sql), {"sample": "date"}, {})
+    assert (found == []) is bounded
+    assert (not emitted) is bounded
 
 
 def test_lag_lookback_source_is_bounded_before_left_join() -> None:

@@ -1,10 +1,15 @@
 """Dataset-reference lint contracts for the SQL tree."""
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import yaml
@@ -15,7 +20,7 @@ SCRIPT = PRODUCT / "scripts" / "lint_dataset_refs.py"
 SQL_ROOT = PRODUCT / "src" / "pmax_pack" / "sql"
 MANIFEST = PRODUCT / "src" / "pmax_pack" / "manifest.yaml"
 OPERATIONS = PRODUCT / "docs" / "operations.md"
-SQL_DIRECTORIES = ("ddl", "stg", "int", "mart", "views", "assertions")
+SQL_DIRECTORIES = ("ddl", "int", "mart", "views", "assertions")
 WRONG_REFERENCE_FORMS = (
     pytest.param(
         "{{ project }}.{{ marts_dataset }}.volume_campaign",
@@ -32,22 +37,33 @@ WRONG_REFERENCE_FORMS = (
 )
 
 
+def _lint_module():
+    spec = importlib.util.spec_from_file_location("lint_dataset_refs", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _run_lint(
     sql_root: Path | None = None,
     manifest: Path | None = None,
-) -> subprocess.CompletedProcess[str]:
-    command = [sys.executable, str(SCRIPT)]
+    python_root: Path | None = None,
+):
+    """Run the lint's main() in this process (one interpreter start per file
+    instead of per case); the real-tree case below still runs the script."""
+    argv = [str(SCRIPT)]
     if sql_root is not None:
-        command.append(str(sql_root))
+        argv.append(str(sql_root))
     if manifest is not None:
-        command.extend(["--manifest", str(manifest)])
-    return subprocess.run(
-        command,
-        cwd=PRODUCT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+        argv.extend(["--manifest", str(manifest)])
+    if python_root is not None:
+        argv.extend(["--python-root", str(python_root)])
+    module = _lint_module()
+    out = io.StringIO()
+    with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
+        code = module.main()
+    return SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr="")
 
 
 def _copy_sql_tree(tmp_path: Path) -> Path:
@@ -57,21 +73,24 @@ def _copy_sql_tree(tmp_path: Path) -> Path:
 
 
 def test_real_sql_tree_has_valid_dataset_references():
-    result = _run_lint()
+    # Run as a script once, so the command the gate runs is itself covered.
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT)], cwd=PRODUCT, capture_output=True, text=True, check=False,
+    )
 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_swapped_raw_and_marts_references_fail_with_precise_locations(tmp_path: Path):
     sql_root = _copy_sql_tree(tmp_path)
-    raw_path = sql_root / "stg" / "stg_volume_campaign.sql"
+    raw_path = sql_root / "int" / "int_observation_cells.sql"
     marts_path = sql_root / "int" / "int_performance_campaign.sql"
     raw_text = raw_path.read_text(encoding="utf-8")
     marts_text = marts_path.read_text(encoding="utf-8")
-    raw_reference = "{{ raw_dataset }}.volume_campaign"
-    marts_reference = "{{ marts_dataset }}.stg_volume_campaign"
-    mutated_raw_reference = "{{ marts_dataset }}.volume_campaign"
-    mutated_marts_reference = "{{ raw_dataset }}.stg_volume_campaign"
+    raw_reference = "{{ raw_dataset }}.raw_observations"
+    marts_reference = "{{ marts_dataset }}.v_int_entities_campaign"
+    mutated_raw_reference = "{{ marts_dataset }}.raw_observations"
+    mutated_marts_reference = "{{ raw_dataset }}.v_int_entities_campaign"
     assert raw_reference in raw_text
     assert marts_reference in marts_text
 
@@ -92,14 +111,14 @@ def test_swapped_raw_and_marts_references_fail_with_precise_locations(tmp_path: 
 
     assert result.returncode == 1
     assert (
-        "stg/stg_volume_campaign.sql:"
+        "int/int_observation_cells.sql:"
         f"{next(i for i, line in enumerate(raw_text.splitlines(), 1) if mutated_raw_reference in line)}: "
-        "{{ marts_dataset }}.volume_campaign is not a marts table"
+        "{{ marts_dataset }}.raw_observations is not a marts table"
     ) in result.stdout
     assert (
         "int/int_performance_campaign.sql:"
         f"{next(i for i, line in enumerate(marts_text.splitlines(), 1) if mutated_marts_reference in line)}: "
-        "{{ raw_dataset }}.stg_volume_campaign is not a raw table"
+        "{{ raw_dataset }}.v_int_entities_campaign is not a raw table"
     ) in result.stdout
 
 
@@ -249,13 +268,14 @@ def test_templated_table_name_is_reported_as_unresolvable(tmp_path: Path):
     ) in result.stdout
 
 
-def test_operations_docs_bound_lint_to_sql_templates():
+def test_operations_docs_name_both_lint_passes():
     text = " ".join(OPERATIONS.read_text(encoding="utf-8").split())
 
     assert (
-        "Public CI lints SQL template dataset references under "
-        "`src/pmax_pack/sql`; Python-embedded SQL is outside this lint's scope."
+        "Public CI lints dataset references in the SQL templates under "
+        "`src/pmax_pack/sql` and in the SQL the Python modules build."
     ) in text
+    assert "outside this lint's scope" not in text
 
 
 def test_every_existing_sql_file_is_linted(tmp_path: Path):
@@ -369,3 +389,29 @@ def test_reporting_registry_accepts_registered_tables_and_refuses_others(
         ("performance", "marts"), ("performance", "unknown"),
     ]:
         assert f".{table} is not a {dataset} table" in bad.stdout
+
+
+def test_python_fstring_references_are_linted(tmp_path: Path):
+    package = tmp_path / "pkg"
+    package.mkdir()
+    module = package / "reader.py"
+    module.write_text(
+        'SQL = f"SELECT * FROM `{project}.{config.datasets.ops}.stages`"\n'
+        'RAW = f"SELECT * FROM `{project}.{raw_dataset}.entities_customer`"\n',
+        encoding="utf-8",
+    )
+    assert _run_lint(python_root=package).returncode == 0
+    module.write_text(
+        'SQL = f"SELECT * FROM `{project}.{config.datasets.ops}.stages`"\n'
+        'RAW = f"SELECT * FROM `{project}.{raw_dataset}.mart_campaign_truth`"\n',
+        encoding="utf-8",
+    )
+    result = _run_lint(python_root=package)
+    assert result.returncode == 1
+    assert "reader.py:2: {raw_dataset}.mart_campaign_truth is not a raw table" in result.stdout
+    assert "stages" not in result.stdout
+
+
+def test_real_package_fstring_references_are_valid():
+    module = _lint_module()
+    assert module.lint_python_refs(PRODUCT / "src" / "pmax_pack", SQL_ROOT, MANIFEST) == []

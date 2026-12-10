@@ -21,8 +21,23 @@ excluded from the public export.
 
 ## Daily execution and failure handling
 
-`run` executes extract, load, observe, backfill, score, lag, cohort, validate,
-publish and report in that order. The default reporting window is 90 days.
+`run` executes extract, load, observe, backfill, build, validate, publish and
+report in that order. The build stage is one manifest call over every mart
+step (scores, lag and cohorts), so independent chains overlap as their
+dependencies allow; ledger rows written before v2.2.0 name its three former
+stages `score`, `lag` and `cohort` instead. Manifest steps run in a pool
+of 24 workers, and when more steps are ready than workers are free, the step
+with the longest chain of steps still behind it starts first. Raw loads
+run in a pool of 17 workers, one per raw table; the per-table metadata calls
+before them run in the same pool, and every one finishes before a load starts. At the start of each manifest call one table listing per target
+dataset shows which tables exist, and a `ddl` step whose table already exists
+is not submitted, since its `CREATE TABLE IF NOT EXISTS` would change nothing. A dry run, `rebuild --dry-run` included, still submits every step. Views
+are always submitted: no documented guarantee says the stored view query
+equals the rendered SQL text, so a skip could leave an old view in place.
+Extraction makes one Google Ads call for `entities_asset` and
+`entities_asset_group_asset` (same resource and filter) and splits its rows by
+each table's columns; their rows carry that query's `query_hash`.
+The default reporting window is 90 days.
 The daily pull includes the partial run day; reporting publishes complete
 click days from `as_of - reporting_window_days` through `as_of - 1`. Reporting
 DDL runs before one transaction replaces all eight reporting tables. A HARD
@@ -36,6 +51,80 @@ image digest, window and per-stage results in the report to diagnose a failure;
 a recent file timestamp alone does not prove a successful publish. Check the
 row-level `as_of` in reporting when a chart appears stale, then check its
 configured cache freshness.
+
+A daily `run` on its default date that ends SUCCESS with a PASS report and a
+report link writes one structured line to standard output after the linked
+ledger row, a bare JSON object that Cloud Logging reads as `jsonPayload`:
+`{"severity": "INFO", "event": "pmax_daily_run_success", "mode": "run",
+"as_of": "YYYY-MM-DD", "run_id": "...", "message": "pmax daily run
+succeeded"}`. The missed-night alert counts these lines. A skipped run, a
+failed run, a FAIL report, a rebuild, a dry run and a run for an older
+`PMAX_AS_OF` date write none. A run that finds the lease held exits before any
+account resolution, window query or checkpoint read, so its SKIPPED ledger rows
+may list the configured accounts rather than a resolved set. The ladder's
+first-run executions take the first-run budget directly and are no exception.
+The load and backfill stages count the fact rows they reject (no date, or
+dated outside the requested window) in their stage detail; the report shows
+the counts per table as the SOFT check `load_rejected_rows`, zero on a
+healthy night.
+
+The ledger's last row for a run carries the report link and keeps the cause:
+a failed run names the stage it reached (empty when it failed before the first
+stage) and the handled error, or the report's hard failures; a skipped run
+keeps `lease held`. A failure report is written while the run still holds the
+lease, and `latest.md` is replaced only when no later run already owns it.
+
+A cancelled or timed-out execution receives SIGTERM. It submits no further
+BigQuery job and sends one cancel to each job it has running, all within one
+three second budget, with no retry and no wait for a final state. It records
+FAILED with the stage reached and the error `terminated by SIGTERM (cancel or
+task timeout)` and never deletes the lease: it rewrites it under its own run
+id with a later expiry (a RENEWED lease event), so no other run starts while a
+job of this run can still finish or stop. It then writes a report without
+BigQuery reads, its own run object only, and exits inside Cloud Run's ten
+second grace. The lease is kept two minutes only when the run can show that
+no job of its own can still change a table: no job submission was under way
+or cut short by the signal, and every open job got its cancel call back
+without an error. Otherwise a job may run on to its own time limit, so the
+lease is kept that long plus one minute: 6 minutes for a raw load, swap or
+checkpoint reset, 31 minutes for a SQL step or an observation write, 3 minutes
+for the observation export. The cancels go out one after another inside the
+three second budget, so with more than about 15 jobs open at the signal (the
+build stage runs up to 24 steps at once) the budget can run out and the lease
+is then kept for the longer time. A read that changes no table, such as the
+retention metadata read or a ledger read, is cancelled too but never keeps
+the lease. A run that ends with a job still open for another reason keeps the
+lease by the same rule: a client timeout, or a job submission whose answer
+was lost (a dropped connection, a server error, a retry that gave up), since
+only a request BigQuery refused proves that no job was created. Once a run
+starts writing its exit row and settling its lease, a later SIGTERM is
+ignored: a run that wrote SUCCESS stays SUCCESS and still
+writes its daily success line. Parity and `checkpoint reset` settle their
+lease the same way. A run that fails before it holds the lease, or after
+losing it, also writes only its own run object and never `latest.md`.
+
+Each renewal extends the lease by the mode's budget (run and rebuild 7 h,
+first run 25 h, parity 2 h), at most one lease write every five seconds. A
+stage of many SQL steps renews as its steps complete, at most every ten
+minutes, so a long rebuild keeps its lease while it makes progress. A run
+refuses to write once less than five minutes of its lease remain, and a
+report read is bounded by 300 s or the lease time left and refused once the
+lease expired. A run whose lease was taken over fails at its next renewal or
+before its next raw table write, naming the lost lease. An execution killed
+without SIGTERM keeps the lease until it expires; the run that then takes it
+over writes the missing exit row: FAILED, `ended without an exit row; closed
+by run <run id>`. A live run also closes a run older than 25 h that holds no
+lease; a verification rebuild closes only the run it took its own lease from.
+An unexpired lease that names no run counts as held by a run nobody can name:
+a retention apply refuses on it, and a live run that finds the verification
+lease in that state closes no stale run that night.
+
+These safeguards cost a healthy night about 4 to 7 s: one read of the
+verification lease and one ledger query at start, a lease check before each
+of the 17 raw table writes, and the `entities_customer` load held back until
+the other loads finished. In return no run replaces raw tables under a lease
+it lost, a partial load never leaves a snapshot day that reads as complete,
+and every run that died without an exit row gets one.
 
 The report and the run ledger use different status words. The report headline
 is PASS, or FAIL when a HARD assertion failed. The ledger records the execution
@@ -61,7 +150,11 @@ stage can succeed even if a later stage fails. Its rows stay in the append-only
 log, and the pack selects the lexically greatest run ID among successful
 observe stages for that account and observed date. A later successful same-day
 observe therefore replaces the selected reading without deleting the earlier
-rows.
+rows. The observed date is the account's local date, while the run day is the
+UTC date: an account ahead of UTC can file its reading under the day after the
+run day. The cohort build reads observed dates through `as_of` plus one day so
+that reading counts; a rebuild for an earlier `as_of` therefore also reads a
+next-day reading when one exists.
 Tomorrow's run has a different `observed_date` and cannot recreate today's
 missed reading. Cohort carry rules may bridge a gap for at most five calendar days, but they
 do not turn it into a measurement.
@@ -194,10 +287,12 @@ default enters the hash. Changing the requested start or advancing the calendar
 changes the chunk plan without invalidating completed chunks under the same
 query contract. Family D remains the daily entity snapshot.
 
-The hash changes once at this upgrade, so the pack re-extracts existing
-incremental history once under the new hash. After that, checkpoints stay
-reusable while the family A/B/C query texts and API version stay unchanged.
-Budget that drain before upgrading. Phase 70 starts one supervised incremental
+The hash changed once at the v2.1.0 upgrade, so that upgrade re-extracted
+existing incremental history once under the new hash. The v2.2.0 upgrade keeps
+the hash: it changes only family D queries, and the API version stays the
+same. Checkpoints stay reusable while the family A/B/C query texts and API
+version stay unchanged; budget the re-extraction before any upgrade that
+changes them. Phase 70 starts one supervised incremental
 `run` as the plan probe; its `pending_after` is authoritative. A zero ends the
 loop after that one execution, which still counts against
 `PMAX_FIRST_RUN_MAX_EXECUTIONS`.
@@ -225,7 +320,7 @@ The standalone backfill mode does not take a new daily observation; keep the
 
 ## Rebuild and publish controls
 
-A rebuild runs score, lag, cohort, validate, publish and report. It neither
+A rebuild runs build, validate, publish and report. It neither
 extracts nor observes. `--target-dataset` must be the configured live marts or
 marts verify dataset; selecting the verify target also redirects publication
 to reporting verify. Lease scope includes both destination datasets.
@@ -238,14 +333,23 @@ uv run pmax-pack rebuild \
 ```
 
 Substitute the configured dataset name and a real ISO date. Review the dry run
-before a real rebuild. `--window-start=YYYY-MM-DD` widens the derived history,
-clamped to the wall, and refuses a date after `--as-of`. It does not
-widen the published reporting window.
+before a real rebuild. A BigQuery dry run of a multi-statement step would check
+only its first statement, so the dry run checks each statement of such a step on
+its own: it leaves out `BEGIN TRANSACTION` and `COMMIT TRANSACTION`, checks a
+temporary table as its SELECT inside the statements that read it, and stops at
+the first statement that does not validate, naming the step and the statement
+number. The step's estimate is the sum over its statements; a real run
+still sends each step as one job. `--window-start=YYYY-MM-DD` widens the derived history,
+clamped to the wall, and refuses a date after `--as-of` or after
+`--as-of` minus `reporting_window_days`: publish replaces the whole reporting
+window, so a narrower rebuild would republish days it never rebuilt. It does
+not widen the published reporting window.
 
-For a real production rebuild, the older-as-of check runs once after lease
-acquisition and before the score stage or any mart rewrite; a verification
-rebuild takes no lease and runs the check first, also before the score stage or
-any mart rewrite.
+The older-as-of check runs once, after lease acquisition and before the build
+stage or any mart rewrite. A production rebuild holds the pipeline lease. A
+verification rebuild holds a lease of its own, keyed by its marts dataset
+(`lease-<dataset>.json` in the report bucket) and never the pipeline lease, so
+a second verification rebuild into the same datasets is SKIPPED.
 The publish stage records that decision without repeating the check; the
 production lease excludes a concurrent publish.
 
@@ -265,6 +369,100 @@ restatement_margin_days)`, with source `config_fallback`. It records
 `dry-run: report collectors skipped`, reports the estimate, and publishes
 nothing. This is not evidence of live assertion results or fresh reporting.
 
+### Checking the numbers
+
+Two read-only operator tools compare published numbers. Both take the project
+and dataset names from `PMAX_CONFIG` (or `--config`), and every name can be
+overridden by an argument. Neither writes to BigQuery. Floats are compared with
+an absolute and a relative tolerance (both `1e-9` by default), never bit for
+bit. NULL equals NULL, except in check 7 (`cohort_values`), where a measured
+or carried cell needs a number.
+
+`scripts/twin_diff.py` says exactly what changed between two versions of the
+same tables, for example the live tables and a verify rebuild:
+
+```bash
+uv run python scripts/twin_diff.py snapshot --out SNAPSHOTS/live
+uv run python scripts/twin_diff.py snapshot --twin --out SNAPSHOTS/twin
+uv run python scripts/twin_diff.py diff SNAPSHOTS/live SNAPSHOTS/twin
+```
+
+`snapshot` copies the eight published tables (`--with-marts` adds the mart
+tables, `--tables` names others) into `snapshot.duckdb` in the output folder.
+`--twin` reads the reporting verify and marts verify datasets. `diff` compares
+each table on its key columns and prints rows only in A, rows only in B, and
+for rows in both the columns that differ, with counts and, for numeric
+columns, the sum of the differences. `run_id` is ignored; `--ignore` adds
+columns and `--key TABLE=COLS` sets the key of a table the tool does not know.
+`--expect FILE` takes a JSON file of allowed differences per table, such as
+`{"tables": {"cohort_campaign": {"added_keys": 120, "changed_columns":
+["click_day_cost"]}}}`, and passes only when the differences are exactly those;
+`changed_columns` may also map each column to its exact changed-row count. Exit
+code 0 means identical (or exactly as expected), 1 different, 2 a usage error.
+`--json` prints the result for machines. Keep snapshots outside the repository.
+
+`scripts/number_check.py` checks a set of published tables against the raw
+data and, when given, against Google Ads exports:
+
+```bash
+uv run python scripts/number_check.py --gads EXPORT.csv [EXPORT.csv ...]
+uv run python scripts/number_check.py --twin --allow spending_keys --json
+uv run python scripts/number_check.py --twin --raw-as-of 2026-03-10T05:00:00Z
+```
+
+`--reporting-window-days N` sets the reporting window and overrides the
+config's (default: the config's `reporting_window_days`, else 90).
+
+| Check | Compares, and fails when |
+|---|---|
+| 1 `raw_performance` | every number column of the five published performance tables against the latest raw rows: NETWORK rows and `campaign_truth` against the raw volume row of the key and network, CONVERSION_ACTION rows against the raw conversion row of the key, network and action. It fails on a key on one side only, a key with more than one row, a row on another basis or a number that differs; descriptive columns are not compared |
+| 2 `spending_keys` | the raw keys with cost above zero against the PRIMARY and ALL_CONVERSIONS cohort rows. It fails when such a key has no row at a configured age that is due and within the reporting window and the account's shortest settings window, or a campaign or asset-group key has no row at all on a basis; the asset D0 row before the account's first snapshot is not expected |
+| 3 `cohort_cost` | each cohort key's `click_day_cost` against the NETWORK cost of the same key, and fails when they differ |
+| 4 `provenance` | the provenance, reason and cost columns of the cohort and performance tables. It fails on an `unavailable` cell without a reason or with a number, a reason on any other cell, a provenance the pipeline never writes, or a NULL cost |
+| 6 `gads` | each export row against `performance_campaign` summed over networks for the same campaign and day, week or range, at the precision the export shows (clicks and impressions exactly, other figures rounded half up to the export's decimals). It fails on a difference, and on an export with no figure inside the published days |
+| 7 `cohort_values` | each campaign and asset-group cohort cell against the latest raw lag rows by the bucket-to-age rule of `int_lag_prefix.sql` (an uncapped final window rung against every lag row with a known lag, one off a bucket boundary against the raw total), and each asset cell against the stored observation `int_observation_cells.sql` selects, on the windows check 8 derives. It fails on a number, unknown-lag sum, provenance or unavailable reason the raw data does not give, a cell published twice, or a complete window rung that does not reconcile with Google's click-day total: the volume row for `PRIMARY` and `ALL_CONVERSIONS`, the action's own conversion row for a named action |
+| 8 `cohort_rows` | the cohort rows and their `window_days`, `window_provenance` and `is_window_rung` against those the raw data, the config and the settings snapshots give by the rules of `int_lookback_windows.sql`, read from the marts dataset's stored snapshot days, else from the latest raw loads. An action's window follows a setting changed after the click ([cohorts](cohorts.md)). It fails on a missing row, an extra row or a window column that differs |
+| 9 `published_as_of` | the dates, `as_of` and `run_id` of every published table. It fails on a row dated outside the published window or without an `as_of` or `run_id`, on more than one `as_of` or run across the tables, or on an `as_of` other than `--as-of` |
+
+There is no check 5: the pipeline's nightly assertion `assert_cross_grain_identity` compares the two cohort
+grains with each other.
+
+The date range defaults to the reporting window that ends the day before the
+run day (`as_of` minus `reporting_window_days` through `as_of` minus one day),
+widened to any day a published table holds outside it, which check 9 fails (`--start` and `--end` narrow it), and
+the ages to the config's `cohort_days`. A day of that window
+that the raw data holds and the published tables lack, the first or the last
+day included, is a failure. Checks 2, 7 and 8 read
+the run ledger in the config's ops dataset (`--ops-dataset` names another)
+for the observe runs that succeeded and for the account's first snapshot;
+checks 7 and 8 read its `runs` table for the window start of the run that
+published. `--as-of DATE` names the `as_of` the published tables must carry.
+Checks 7 and 8 read the settings snapshots from the marts dataset's stored
+tables (`--marts-dataset`, by default the config's `marts`, or `marts_verify`
+with `--twin`), or without them from the raw `entities_conversion_action`,
+`entities_customer` and `entities_campaign` tables; check 2 bounds its
+windows with the raw and the stored settings rows.
+`--raw-as-of` takes a UTC moment in ISO
+8601 with an offset or `Z` and reads every table of the raw and ops datasets
+as it stood then, through BigQuery time travel (`FOR SYSTEM_TIME AS OF`, at
+most seven days back); the published or twin tables, and the marts dataset's
+stored entity tables, are read as they are.
+Use it to repeat a proof against a twin rebuilt before a nightly load, after
+that load has restated days in raw. The output header names the moment. A
+value that is no timestamp, has no offset or lies in the future is refused
+before any query, and `--duckdb` refuses the option. The export parser
+reads a time series (`Date,<Metric>`), a campaign report for the whole range,
+and the same report by `Week` or `Day`; it skips summary rows, which carry `Total` or a label that starts with
+`Total:` in a column up to the campaign column (a campaign named `Total Sales`
+is kept; one whose name starts with `Total:` is read as a summary row and
+skipped), cuts the first
+and last week to the date range, and compares only Performance Max campaigns.
+A time series names no campaign, so it is compared with every campaign in the
+table unless `--series-campaign` names one. Days outside the published window
+are listed, not compared; an export file with no row inside the published
+days is a failure. Exit code 0 means every check passed; `--allow`
+names checks known to fail, which are then reported as `KNOWN`.
+
 ## Runtime budget and query cost
 
 The report's budget block measures startup from CLI process entry, stage span,
@@ -282,8 +480,16 @@ history, report query frequency and cache freshness, so read spend from
 billing data, not from elapsed time.
 
 `Total jobs: N (submissions)` counts client submissions. A multi-statement
-script is one submission. Reconcile real nightly runs only, using the exact
-run ID and execution bounds:
+script is one submission. `Bytes billed` and `Child jobs` add the
+statistics of every query job whose wait ended with the job done: the billed
+bytes of the job (a script's include its statements) and the statements a
+script ran, which `Total jobs` does not count. `finished query jobs` says how
+many submissions the two sums cover; a job cancelled or never waited on is
+not in them, and a retried job counts its last attempt only. A second table
+under the stage table gives the same three numbers per stage, and each
+stage's ledger `detail` carries them as `bytes_billed`, `child_jobs` and
+`measured_jobs`. Reconcile real nightly runs only, using the exact run ID and
+execution bounds:
 
 ```sql
 SELECT
@@ -662,7 +868,7 @@ has a streaming buffer, reset refuses before deleting anything. Read the
 table metadata with `OPS_DATASET` set to the configured ops dataset:
 
 ```bash
-bq show --project_id="$PROJECT" --format=prettyjson \
+bq --project_id="$PROJECT" show --format=prettyjson \
   "$PROJECT:$OPS_DATASET.load_checkpoints"
 ```
 
@@ -701,24 +907,36 @@ Use `deploy/deploy.sh --plan` to inspect phases and ownership. It performs
 read-only target checks and resolves a continuation generation without writing
 it. `--plan` prints configured principals, including editor addresses; never
 commit it. API enablement, IAM, Workload Identity Federation (WIF), invoker
-binding, migration, retention, review, resume
+binding, migration, retention, review, resume, the build bucket's 30-day
+delete rule on `source/` (phase 20 applies it only when `PMAX_CONFIRMED_PHASES`
+lists `20-build-lifecycle`, and otherwise prints what it left out and goes on)
 and destructive recovery are operator-owned. Alert setup also requires the
-operator's evidence and confirmations before resume.
+operator's evidence and confirmations before resume. Phase 60 leaves the
+Scheduler job paused with no retries; phase 95 sets its three retries after
+it has read back phase 90's missed-night policy as enabled, then resumes it.
 
 The [migration guide](migrations/v2.1.0.md) binds config, image, signature and
 ladder generation across two passes. An explicit `PMAX_IMAGE_REF` takes
-precedence; automatic unfinished-generation reuse requires the same repository
-HEAD within seven days. A rollback sets `PMAX_IMAGE_REF` to the prior digest
+precedence; automatic unfinished-generation reuse requires that the tree of the
+product folder at HEAD is the one the generation recorded and that the
+generation is no more than seven days old. A rollback sets `PMAX_IMAGE_REF` to the prior digest
 only after the schema/config/retention preparation described there. It runs
-the recorded anchor checkout's own ladder without building. The anchor does not
-publish to `pmax_reporting`, so reporting stays at the last candidate `as_of`;
-tell consumers that date.
+the recorded anchor checkout's own ladder without building. The anchor is the
+release live before the upgrade, named in `rollback-anchor.txt`; phase 88
+rehearses its rollback on the twins. A v2.1.0 anchor republishes
+`pmax_reporting` for the recorded reporting date; a v2.0.3 anchor does not
+publish, so reporting stays at the last candidate `as_of`; tell consumers that
+date.
 
 Public CI is fixture-only and credential-free. It never federates to Google
-Cloud. Public CI lints SQL template dataset references under
-`src/pmax_pack/sql`; Python-embedded SQL is outside this lint's scope.
-The advisory partition lint scans the rendered manifest, also excluding SQL
-embedded in Python. Documented partition warnings are advisory; a new
-undocumented warning fails the warning pin. The retained WIF pool has no
+Cloud. Public CI lints dataset references in the SQL templates under
+`src/pmax_pack/sql` and in the SQL the Python modules build. A reference
+through a generic dataset variable cannot be resolved by the lint and is left
+to the tests that execute that SQL.
+The advisory partition lint and the wall-clock check scan the rendered
+manifest and the SQL built in the Python modules. The partition lint counts
+only a lower bound on the partition column. Documented partition warnings are
+advisory, and the one deliberate Python clock read (the loader's UTC-date
+guard) is listed; a new undocumented one of either kind fails its pin. The retained WIF pool has no
 workflow bound to it; remove it with the public
 [pool and provider procedure](../deploy/iam.md#remove-the-unused-wif-pool) when no longer needed.

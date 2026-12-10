@@ -5,1142 +5,7 @@ set -euo pipefail
 # shellcheck source=lib.sh
 # shellcheck disable=SC1091
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
-# Public migration and private operating duties are one ordered contract.
-uv run python - "$ROOT" <<'PY_U17'
-from pathlib import Path
-import re
-import sys
-import unittest
-
-root = Path(sys.argv[1])
-PIN_EVENTS = []
-# Public hex-placeholder allow-list is empty. <digest>, <commit>, PROJECT,
-# and RECOVERY are textual placeholders and never need a hex exemption.
-PUBLIC_HEX_PLACEHOLDERS = frozenset()
-
-REVIEWED_GO_NO_GO_SOURCES = {'Step 0 operator role / UTC time / rollback pair': 'Current Job digest beside recorded anchor '
-                                                    'digest; image-only readback below, no '
-                                                    'principal addresses',
- 'CLI and ADC same-operator check before each pass': 'Identity recipe below: match/mismatch only, '
-                                                     'user ADC, impersonation unset',
- 'Paused state and settled executions': '`gcloud scheduler jobs describe pmax-pack-daily '
-                                        '--project="$PROJECT" --location="$REGION" '
-                                        "--format='value(state)'`; `gcloud run jobs executions "
-                                        'list --job=pmax-pack-daily --project="$PROJECT" '
-                                        '--region="$REGION" '
-                                        "--format='json(metadata.name,status.completionTime)'` "
-                                        'with every completionTime present; phase-68 lease guard',
- 'Accepted storage / reporting window / ALTER_DAY / published AS_OF': 'Validated config and '
-                                                                      'explicit storage ruling; '
-                                                                      'ALTER_DAY for accepted '
-                                                                      'loss, AS_OF from the '
-                                                                      'published report',
- 'Config saved / original generation / checksum': 'Config save commands below; '
-                                                  '`config-pre-v2.1.0.generation.txt`',
- 'Uploaded config generation / phase-65 match': '`gcloud storage objects describe "$CONFIG_URI" '
-                                                '--project="$PROJECT" '
-                                                "--format='value(generation)'`; `deployment.yaml`",
- 'editor count and config generation / listed organization count': 'Count-only config recipe '
-                                                                   "below; verify every editor's "
-                                                                   'organization privately, never '
-                                                                   'paste addresses',
- 'Raw loss planning value / pass-2 accepted value: click days / rows / bytes / boundary-day rows': 'Repeat '
-                                                                                                   'migration '
-                                                                                                   'Q1 '
-                                                                                                   'on '
-                                                                                                   'pass-2 '
-                                                                                                   'ALTER_DAY '
-                                                                                                   'before '
-                                                                                                   'phase '
-                                                                                                   '89, '
-                                                                                                   'joined '
-                                                                                                   'to '
-                                                                                                   'the '
-                                                                                                   'derived '
-                                                                                                   'ALTER '
-                                                                                                   'list; '
-                                                                                                   're-accept '
-                                                                                                   'after '
-                                                                                                   'any '
-                                                                                                   'day '
-                                                                                                   'change',
- 'Mart loss planning value / pass-2 accepted value: click days / rows / bytes / boundary-day rows': 'Repeat '
-                                                                                                    'migration '
-                                                                                                    'Q1 '
-                                                                                                    'on '
-                                                                                                    'pass-2 '
-                                                                                                    'ALTER_DAY '
-                                                                                                    'before '
-                                                                                                    'phase '
-                                                                                                    '89; '
-                                                                                                    'keep '
-                                                                                                    'both '
-                                                                                                    'planning '
-                                                                                                    'and '
-                                                                                                    'accepted '
-                                                                                                    'values',
- 'Raw and marts max_time_travel_hours / planned deadline': 'Migration Q2 and metadata recipe '
-                                                           'below: recorded hours and '
-                                                           'metadata/default provenance for both '
-                                                           'datasets; planned ALTER time plus '
-                                                           'smaller recorded hours',
- 'Every ALTER table: minimum day / row count / additive sums, planning and pass-2 affected range': 'Repeat '
-                                                                                                   'migration '
-                                                                                                   'Q4 '
-                                                                                                   'on '
-                                                                                                   'pass-2 '
-                                                                                                   'ALTER_DAY '
-                                                                                                   'immediately '
-                                                                                                   'before '
-                                                                                                   'launch; '
-                                                                                                   'enumerate '
-                                                                                                   'actual '
-                                                                                                   'additive '
-                                                                                                   'columns '
-                                                                                                   'and '
-                                                                                                   'bind '
-                                                                                                   'accepted '
-                                                                                                   'cutoff',
- 'Live option map all NULL / live dataset defaults unset': 'Migration Q3 plus Q2 on '
-                                                           'raw/marts/ops/reporting; missing row '
-                                                           'means NULL only after confirming table '
-                                                           'presence',
- 'Eight views present / cutover readers = zero / covered log interval': 'VIEWS query below plus Q5 '
-                                                                        'over 60 days; exclude '
-                                                                        'CREATE_VIEW, DROP_VIEW '
-                                                                        'and runtime jobs; record '
-                                                                        'actual Data Access '
-                                                                        'log-bucket coverage, 30 '
-                                                                        'days by default',
- 'Observation triples: pass 1 preserved / pass 2 active': 'Separate regular files: immutable `observation-before-<digest>-<generation>-pass1.json`, preserved `observation-before-<digest>-<generation>-pass2.json`, and mutable `observation-before.json`; record preserved pass 1 and active pass 2 in `observation-gate-<digest>.json` beside the after reading',
- 'Phase 40 Looker account / agents / editor actAs / iamcredentials enabled': 'IAM readback '
-                                                                             'summaries below, '
-                                                                             'compared with '
-                                                                             'phase-10/40 plan; '
-                                                                             'editor and agent '
-                                                                             'counts, roles and '
-                                                                             'config generation '
-                                                                             'only',
- 'Conditional operator Token Creator binding count / expiry reuse / stale binding removal': 'Count-only '
-                                                                                            'IAM '
-                                                                                            'summary '
-                                                                                            'and '
-                                                                                            'phase-40 '
-                                                                                            'evidence; '
-                                                                                            'same '
-                                                                                            'PMAX_LOOKER_PROBE_EXPIRES_AT '
-                                                                                            'on '
-                                                                                            'both '
-                                                                                            'passes',
- 'Phase 75 Looker positive pre-check green': 'Inside phase 75 after its two executions; operator '
-                                             'identity through the time-bound grant; a refusal '
-                                             'stops phase 75',
- 'Optional twin column drop-and-re-add probe': 'Advisory one-column probe on one disposable twin '
-                                               'table before pass 2, recorded if run',
- 'Labels on datasets / both buckets / Job': 'Phase-80 `resource_labels` in parity evidence: app, '
-                                            'env and other_label_count',
- 'Phase-70 run / parity run / one signature': 'Bound digest-keyed evidence and operator-authored '
-                                              'review; report and parity verified at 85',
- 'Phase-88 twin/anchor rehearsal / probes corroborated': '`rehearsal-evidence-<digest>.json`; '
-                                                         'latest matching '
-                                                         '`looker-probes-<attempt-id>.json` with '
-                                                         '`image_ref`, route per dataset, all '
-                                                         'audit slots filled; execute its recorded '
-                                                         'command with `--freshness`',
- 'Phase-89 original_inventory / pass-2 confirmed value / actual deadline': 'First ALTER timestamp '
-                                                                           'plus smaller recorded '
-                                                                           'raw/marts hours and '
-                                                                           'metadata/default '
-                                                                           'provenance; compare '
-                                                                           'retention-<digest>.json '
-                                                                           'and retain the earlier '
-                                                                           'verified deadline',
- 'Phase-90 failure notification / SKIPPED silence': '`alert-proof-<digest>.json`, `alert-submission-<digest>.json` and `lease-drill-evidence-<digest>-pass1.json` all validated against the active ladder generation, with execution and timestamp provenance matched; operator verified this generation\'s pass-2 email and pass-1 SKIPPED silence before TTY yes or before setting both flags and listing 95 on re-entry',
- 'Phase-95 observation triple after / resume': '`observation-after.json`, `observation-gate-<digest>.json` with preserved pass 1, active pass 2 and after readings, signed review, valid alert proof, and `resume-evidence-<digest>.json` bound to the active ladder generation',
- 'Immediate reporting reconciliation / eight views absent / six columns present': 'Migration '
-                                                                                  'labelled and '
-                                                                                  'capped '
-                                                                                  'reconciliation '
-                                                                                  'SQL on '
-                                                                                  'identical full '
-                                                                                  'click days and '
-                                                                                  'counting/key '
-                                                                                  'grain; '
-                                                                                  'VIEWS/COLUMNS; '
-                                                                                  'phase-70 '
-                                                                                  'publish SUCCESS',
- 'Immediate options exactly on list / labels present / probes denied': 'Q3 against expected map, '
-                                                                       'phase-80 labels, phase-88 '
-                                                                       'direct/API/query denial '
-                                                                       'evidence and audit '
-                                                                       'corroboration',
- 'First Looker-side read / principal match / log timestamp and insert ID': 'Data Access summary '
-                                                                           'below after a real '
-                                                                           'chart refresh: match '
-                                                                           'to configured Looker '
-                                                                           'account, never the '
-                                                                           'address',
- 'Immediate flip detector: zero unexplained readers': 'Weekly credential-flip detector procedure '
-                                                      'below, covering cutover to now',
- 'Scheduled run 1 and 2: run_id / Cloud Run start and end / four-span budget / report lines': 'Saved '
-                                                                                              'real '
-                                                                                              'reports '
-                                                                                              'and '
-                                                                                              'execution '
-                                                                                              'describes; '
-                                                                                              'each '
-                                                                                              'under '
-                                                                                              '2,000 '
-                                                                                              'lines, '
-                                                                                              'budget '
-                                                                                              'block '
-                                                                                              'present, '
-                                                                                              'no '
-                                                                                              'orphan '
-                                                                                              'landing '
-                                                                                              'tables',
- 'Parent-job reconciliation': 'Run recipe below once per selected nightly baseline; parent_job_id '
-                              'IS NULL and exact run_id label; scripts count once, matching '
-                              '`(submissions)`',
- '+24 h minimum partition per raw/mart click-day table / drift line': 'Q1 minimum_day compared to '
-                                                                      '`AS_OF - '
-                                                                      'reporting_window_days - 1` '
-                                                                      'using the published report '
-                                                                      'date; actual report drift '
-                                                                      'silent',
- '+72 h minimum partition per raw/mart click-day table / drift line': 'Same Q1 and actual report; '
-                                                                      'record never-expire '
-                                                                      'exceptions separately, not '
-                                                                      'as failures',
- 'Second scheduled run drift / outstanding boundary lag': 'SOFT drift line absent; record any '
-                                                          'asynchronously pending row removal '
-                                                          'without repeating unchanged ALTERs',
- 'Final operator decision / UTC / evidence path': 'All relevant stages completed; no live value '
-                                                  'inferred from this template'}
-
-def normalized(text):
-    return ' '.join(text.replace('**', '').split())
-
-
-class MigrationDocumentTests(unittest.TestCase):
-    """Pin operator rules where they apply; never print private documents."""
-
-    def document(self, name, private=False):
-        self.active_path = name
-        path = root / name
-        if private and not path.exists() and not (root / 'deployments').is_dir():
-            self.skipTest('private document absent from public export')
-        self.assertTrue(path.is_file(), f'missing migration document: {name}')
-        return path.read_text()
-
-    def scope(self, doc, start, end=None):
-        doc, start = doc.replace('**', ''), start.replace('**', '')
-        end = end.replace('**', '') if end is not None else None
-        self.assertTrue(start in doc, f'missing section: {start}')
-        tail = doc[doc.index(start) + len(start):]
-        if end is not None:
-            self.assertTrue(end in tail, f'missing section end: {end}')
-            return tail[:tail.index(end)]
-        if start.startswith('#'):
-            level = len(start) - len(start.lstrip('#'))
-            following = re.search(r'^#{1,' + str(level) + r'} ', tail, re.M)
-            if following:
-                return tail[:following.start()]
-        return tail
-
-    def pin(self, name, text, needle):
-        PIN_EVENTS.append((name, self.active_path, 'literal', needle, text))
-        with self.subTest(pin=name):
-            self.assertTrue(normalized(needle) in normalized(text),
-                            f'Document pin {name}: required rule missing or inverted')
-
-    def pattern(self, name, text, expression):
-        PIN_EVENTS.append((name, self.active_path, 'regex', expression, text))
-        with self.subTest(pin=name):
-            self.assertTrue(re.search(expression, text, re.S | re.I) is not None,
-                            f'Document pin {name}: required structure missing or inverted')
-
-    def absent(self, name, text, needle):
-        PIN_EVENTS.append((name, self.active_path, 'absent', needle, text))
-        with self.subTest(pin=name):
-            self.assertTrue(needle not in text,
-                            f'Document pin {name}: prohibited content present')
-
-    def forbidden_sql(self, name, text, expression):
-        PIN_EVENTS.append((name, self.active_path, 'forbidden_sql', expression, text))
-        with self.subTest(pin=name):
-            self.assertTrue(re.search(expression, text, re.S | re.I) is None,
-                            f'Document pin {name}: target reads its own historical version')
-
-    def ordered(self, name, text, items):
-        positions = []
-        for index, item in enumerate(items):
-            self.pin(f'{name}.{index + 1}', text, item)
-            positions.append(normalized(text).find(normalized(item)))
-        with self.subTest(pin=name):
-            self.assertTrue(-1 not in positions and positions == sorted(positions),
-                            f'Document pin {name}: required order changed')
-        PIN_EVENTS.append((name, self.active_path, 'order', items, text))
-
-    def sql(self, section, name):
-        blocks = re.findall(r'```sql\n(.*?)\n[ \t]*```', section, re.S)
-        self.assertTrue(bool(blocks), f'Document pin {name}: SQL block missing')
-        return '\n'.join(blocks)
-
-    def row(self, table, key):
-        matches = [line for line in table.splitlines()
-                   if line.startswith('|') and key in line.split('|')[1]]
-        self.assertTrue(len(matches) == 1, f'Document input row {key}: missing or duplicate')
-        return matches[0]
-
-    def test_two_pass_inputs_and_signature_recovery(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        first = self.scope(doc, '### Pass 1 inputs', '### Execute: pass 1')
-        second = self.scope(doc, '### Pass 2 inputs', '### Execute: pass 2')
-        first_values = {
-            'Ordinary deployment inputs': 'Project, region, config URI, existing credential file, operator/deployer members, organization and notification channel; see [Bootstrap inputs](../../deploy/iam.md#bootstrap-inputs)',
-            'PMAX_PARITY_LOCAL_CONFIRMED': "Set only after executing phase 80's printed LOCAL command successfully; stop and continue if not yet available",
-            'PMAX_PARITY_DATE': 'A complete data day used by that LOCAL parity run; refresh if the calendar changed',
-            'PMAX_MIGRATION_REVIEWED': 'Schema and retention review completed above',
-            'PMAX_CONFIRMED_PHASES': 'Off a TTY: `10-apis,40-iam,45-wif,55-invoker,68-migration`; operator confirms each printed human-run change',
-            'PMAX_SIGNED_REVIEW': 'Unset. Run pass 1 with stdin closed (`</dev/null`), or leave the phase-85 YAML prompt empty on a TTY, so it stops without validating a signature',
-            'PMAX_RETENTION_CONFIRMED': '`never` on pass 1 whenever storage is incremental, even when the option map is already NULL; window mode leaves confirmation to pass 2',
-            'PMAX_IMAGE_REF': 'May remain unset for eligible automatic reuse of an unfinished pass-1 generation; an explicit digest always wins on unsigned and signed invocations and bypasses the age and repository-HEAD checks; pin the reviewed digest for the signed pass',
-            'PMAX_FORCE_BUILD': 'With `PMAX_IMAGE_REF` unset and no signature, deliberately start a fresh generation and build; this is the escape after automatic reuse refuses for a mismatched `repository_head_commit` or a generation older than seven days, and has no effect on explicit image selection',
-            'PMAX_LOOKER_PROBE_EXPIRES_AT': 'Reviewed future UTC `YYYY-MM-DDTHH:MM:SSZ`, covering both passes, the signature delay and pass-2 phase-88 probes; missing, malformed or past values refuse',
-            'PMAX_TAKE_SNAPSHOTS': 'Optional seven-day snapshots of marts base tables only; raw, ops, reporting and landing tables are not snapshotted; record the date',
-        }
-        for key, value in first_values.items():
-            self.pin('pass1.' + key, self.row(first, key), value)
-        second_values = {
-            'Pass-1 inputs': 'Preserve reviewed config and human-run confirmations; refresh both credentials',
-            'PMAX_ANCHOR_CONFIG': 'Saved `config-pre-v2.1.0.yaml`, matching project/raw/ops/verify/accounts and excluding cohort day 0',
-            'PMAX_NOTIFICATION_CHANNEL': 'Verified operator notification channel',
-            'PMAX_IMAGE_REF': 'Full reviewed image reference including digest; mandatory with a signature, no build',
-            'PMAX_SIGNED_REVIEW': 'Operator-authored YAML bound to pass-1 evidence',
-            'PMAX_RETENTION_CONFIRMED': 'Exact echoed `reporting_window_days + 1`, or `never` for incremental',
-            'PMAX_PARITY_LOCAL_CONFIRMED': 'Set only after the LOCAL parity run for the explicit pass-2 date succeeded against the pinned digest, before launching pass 2',
-            'PMAX_PARITY_DATE': 'Keep the pass-1 date explicitly, or run LOCAL parity for a fresh complete day with `PMAX_IMAGE_DIGEST` set to the pinned reference before launch; never leave this unset on pass 2',
-            'PMAX_ALERT_CONFIRMED': 'Set only after proof and both source records validate for the active ladder generation and the operator has verified its pass-2 failed-execution email; the unlisted phase-95 TTY yes sets this after verification; required before listed 95 can pass phase 00',
-            'PMAX_SKIPPED_ALERT_SILENT': 'Set only after proof and both source records validate for the active ladder generation and the operator has verified silence for that generation\'s preserved pass-1 SKIPPED execution; required with the email confirmation before resume',
-            'PMAX_CONFIRMED_PHASES': 'Off a TTY, add `89-retention` to the pass-1 list; leave 95 unlisted for the run that produces proof, then verify both observations and add `95-resume` with both flags on re-entry; on a TTY omit 89 for the day/count check and omit 95 for its email/silence prompt; a listed 95 always requires existing proof and both flags at phase 00; never list `85-review`',
-            'PMAX_LOOKER_PROBE_EXPIRES_AT': 'The SAME future UTC value as pass 1, still covering phase 88; extending it adds a second conditional binding requiring cleanup',
-            'PMAX_ANCHOR_CHECKOUT': "Fresh clean verification clone at the deployment's recorded anchor commit; never the separate rollback execution clone into which current deployment records are copied",
-            'PMAX_TAKE_SNAPSHOTS': 'Refresh the seven-day marts-base-table snapshots on a different pass-2 day; raw, ops, reporting and landing tables remain outside snapshot scope',
-        }
-        for key, value in second_values.items():
-            self.pin('pass2.' + key, self.row(second, key), value)
-        retry = self.scope(doc, '### Refusal and signature recovery')
-        self.pin('retry.genuine', retry,
-                 'For a genuine upgrade, a refusal after 85 costs one more signature: '
-                 'settle the cause, refresh both credentials, repeat phases 68 to 80 '
-                 'through the ladder to the next review stop, sign the refreshed '
-                 'evidence, then re-run with all pass-2 inputs.')
-        self.pin('retry.never_yes', retry, 'Never use `--yes`.')
-        self.absent('retry.no_yes_command', '\n'.join(re.findall(r'```(?:bash|sh)\n(.*?)\n```', retry, re.S)), '--yes')
-        self.pin('retry.fresh_continuation', retry,
-                 'A fresh deployment has a separate continuation rule: same-digest SUCCESS '
-                 'first-run evidence keeps the window default and skips the upgrade-only observation and anchor branches '
-                 'until phase 95 completes the active ladder generation.')
-        self.pin('retry.generation_bound_completion', retry,
-                 'The completion record `resume-evidence-<digest>.json` contains both digest and generation; '
-                 "a previous generation's same-digest marker cannot complete a new generation.")
-        self.pin('retry.same_signature', retry,
-                 'If the signed fresh-deployment pass fails at 88, 89, 90 or 95, retry with '
-                 'the same signature and no anchor inputs; phase 85 revalidates the same evidence.')
-        execute = self.scope(doc, '### Execute: pass 1')
-        self.pin('pass1.stdin', execute, '--upgrade </dev/null')
-        self.pin('pass1.phase80_stop', execute, 'The first invocation stops at phase 80 with the printed LOCAL parity command.')
-        self.pin('pass1.pin_digest', execute, 'Check that `previous-image.txt` still names the pre-upgrade image, not the candidate.')
-        self.pin('pass1.reuse_rule', execute, 'automatic reuse of an unfinished generation requires its `repository_head_commit` to equal `git rev-parse HEAD` in the repository containing the product root and its `started_at` to be between zero and seven days old.')
-        self.pin('pass1.force_build', execute, 'A failed age or repository-HEAD check refuses automatic reuse with `PMAX_FORCE_BUILD=1` guidance; that escape applies only while the explicit reference is unset.')
-        self.pin('pass1.explicit_wins', execute, 'An explicit `PMAX_IMAGE_REF` always wins, unsigned or signed, and bypasses both the age and repository-HEAD checks without rebuilding; the signature and recorded continuation identity still bind the pass.')
-        self.absent('pass1.no_age_check_on_explicit', execute, 'remains subject to the same source and age checks')
-        self.pin('pass1.precheck_inside75', execute, 'Positive Looker table-read control is the last step of phase 75; a refusal stops phase 75; require green before signing')
-        self.pin('pass1.review_stop', self.row(execute, '85'), 'stdin closed')
-        execute2 = self.scope(doc, '### Execute: pass 2')
-        self.pin('pass2.tty_stdin', execute2, 'For the TTY route, remove `</dev/null` and leave 95 unlisted so phase 95 can prompt after proof exists; verify the pass-2 email and recorded pass-1 silence before answering yes.')
-        self.pin('pass2.non_tty_two_invocations', execute2, 'For the non-TTY route, leave 95 unlisted while phase 90 produces proof and the ladder stops before resume; verify both observations before the later invocation with both flags set and 95 listed.')
-        self.pin('pass2.precheck_inside75', self.row(execute2, 'inside 75'),
-                 'Repeated as the last step of phase 75; a refusal stops phase 75')
-        self.pin('pass2.repeats70', execute2, 'Phase 70 nevertheless runs its full work again: upgrade rebuild plus publish in window mode, and rebuild/publish, supervised incremental runs and the initial-history rebuild in incremental mode.')
-        for value in ('rollback-anchor.txt', 'anchor_source_commit', 'anchor_public_tag', 'anchor_public_commit'):
-            self.pin('anchor.record.' + value, execute2, value)
-        self.pin('anchor.verifies_own_record', execute2, 'Phase 88 verifies the clean checkout against that record.')
-        self.pin('pass1.reuses_probe_grant', execute, 'Reuse the same probe expiry for both passes and retries.')
-        self.pin('pass1.removes_stale_grant', execute, 'remove the stale conditional binding at hand-over using its exact recorded condition, without removing the still-needed current grant')
-        self.absent('anchor.no_private_image', doc, 'sha256:')
-        # Lookarounds instead of word boundaries: a bare 64-character digest or a
-        # 41-plus character run has no word boundary inside it and must be caught.
-        hex_pattern = r'(?<![0-9a-zA-Z])[0-9a-f]{7,}(?![0-9a-zA-Z])'
-        hex_tokens = set(re.findall(hex_pattern, doc))
-        self.assertTrue(hex_tokens <= PUBLIC_HEX_PLACEHOLDERS,
-                        'Document pin anchor.no_hex_identifier: undocumented hex literal')
-        PIN_EVENTS.append(('anchor.no_hex_identifier', self.active_path,
-                           'hex_tokens', hex_pattern, doc))
-
-    def test_guards_precede_externally_visible_steps(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        for name, end in (('resource scope', '### Execute: pass 1'),
-                          ('schema and readers', '### Execute: pass 1'),
-                          ('retention', '### Execute: pass 2'),
-                          ('resume', '### Execute: pass 2')):
-            self.ordered('guard.order.' + name, doc, ('### Guard: ' + name, end))
-        resource = self.scope(doc, '### Guard: resource scope')
-        self.pin('guard.authorize_creation', resource,
-                 'The operator verifies the project, billing, `app=pmax` label, parent '
-                 'organization, region, exact account allowlist, timezone, private buckets '
-                 'and all configured dataset names before permitting dataset creation in phase 20.')
-        self.pin('guard.refresh_each_pass', resource,
-                 'Refresh both the CLI login and local Application Default Credentials '
-                 'immediately before each pass')
-        self.pin('guard.adc_same_operator', resource, 'Both credentials must identify the same operator account before each pass.')
-        self.pin('guard.adc_match_only', resource, 'principal with the CLI account in memory and record only match or mismatch.')
-        self.pin('guard.adc_fail_closed', resource, 'A mismatch or an unavailable principal is NO-GO.')
-        schema = self.scope(doc, '### Guard: schema and readers')
-        self.pin('guard.zero_readers', schema, 'Zero readers is required before phase 68')
-        self.pin('guard.eight_views', schema,
-                 'Verify the eight old views are present in `INFORMATION_SCHEMA.VIEWS`:')
-        self.pin('guard.save_before_ddl', schema,
-                 'Before any view drop or column addition, save the anchor image and its source '
-                 'checkout, validate the saved config, record the observation triple, inspect '
-                 'the six existing cohort schemas, and have a recovery-table location ready.')
-        retention = self.scope(doc, '### Guard: retention')
-        self.pin('retention.static_before_pass1', retention, 'Before pass 1, review the static managed retention inventory and run Q2 and Q3 against existing datasets only.')
-        self.pin('retention.preview_after20', retention, 'At the first phase-80 stop, run the full live preview with the validated `CONFIG_LOCAL`; reporting now exists and no phase-89 expiration has occurred.')
-        self.pin('retention.incremental_preview', retention, 'In incremental mode, phase 68 runs the full live preview after phase 20 and before its clearing ALTERs.')
-        self.absent('retention.no_early_preview', retention,
-                    'Before either pass, preview the config-derived retention map:')
-        self.pin('retention.no_reporting_prerequisite', retention, 'An anchor deployment may have no reporting dataset yet; do not require the full live preview before phase 20 creates it.')
-        self.pin('retention.storage_change_ladder', retention, 'A storage change on an already-upgraded v2.1.0 deployment is another v2.1.0 ladder run; it does not route through the v2.0.3 rollback appendix.')
-        self.pin('retention.loss_refresh', retention, 'Recompute Q1 and Q4 with the pass-2 `ALTER_DAY` immediately before launch and accept the live loss count again before phase 89.')
-        self.pin('retention.loss_two_dates', retention, 'Record both planning and accepted values.')
-        self.pin('retention.metadata_not_fallback', retention, "Independently read dataset metadata and record the effective value and its source as above; an absent field in a successful response is not a NO-GO.")
-        self.pin('retention.metadata_call_failure', retention,
-                 'A failed dataset-metadata call is NO-GO.')
-        self.pin('retention.metadata_or_default', retention,
-                 'If a successful response omits `maxTimeTravelHours`, record the documented default '
-                 'of 168 hours with `time_travel_hours_source: default`; when present, record '
-                 'its value with `time_travel_hours_source: metadata`.')
-        self.pin('retention.tty_day_check', retention,
-                 'On a TTY, leave `89-retention` out of `PMAX_CONFIRMED_PHASES`; the phase-89 '
-                 'prompt is the pause for a new-day recomputation before any ALTER.')
-        self.pin('retention.non_tty_no_stop', retention,
-                 'Off a TTY there is no stop between phases 88 and 89: phase 00 requires '
-                 '`89-retention` in the list and phase 89 runs right after 88')
-        self.pin('retention.non_tty_post_alter_count', retention,
-                 'record the post-ALTER count read from `INFORMATION_SCHEMA.PARTITIONS` as the '
-                 'accepted loss (each crossed boundary adds one expired click day per table); '
-                 'no re-invocation is needed.')
-        self.absent('retention.no_stop_before_89_off_tty', retention, 'stop before phase 89 and re-invoke')
-        self.pin('retention.static_inventory_config', retention,
-                 'config = load_config(sys.argv[1])')
-        self.pin('retention.static_inventory_manifest', retention,
-                 "manifest = load_manifest(Path(pmax_pack.__file__).parent / 'manifest.yaml')")
-        self.pin('retention.static_inventory_print', retention,
-                 'print(json.dumps(expected_retention(config, manifest), indent=2, sort_keys=True))')
-        self.pin('retention.marts_then_raw', retention,
-                 'Phase 89 applies only differing values, marts first, raw last.')
-        self.pin('retention.null_start', retention,
-                 'For an anchor upgrade the live managed option map starts all NULL.')
-        self.pin('retention.own_deadline', retention, "Compute the deadline from those recorded values, using the earlier operator-derived deadline if the ladder's record differs.")
-        resume = self.scope(doc, '### Guard: resume')
-        self.pin('resume.triple_gate', resume,
-                 'On upgrades, the phase-95 observation gate compares its after reading with the preserved pass-1 baseline and records pass 1, active pass 2 and after readings before resuming Scheduler.')
-        self.pin('resume.tty_email', resume, 'On a TTY, verify the pass-2 failure email and pass-1 SKIPPED silence at the phase-95 prompt before answering yes.')
-        self.pin('resume.non_tty_email', resume, 'Off a TTY, the unlisted human-run phase stops before resume; verify both observations, then set both flags to `1`, list `95-resume`, and re-enter with the same reviewed digest and applicable signed evidence.')
-        self.pin('resume.listed_95_requires_proof', resume, 'Whenever `95-resume` is listed, phase 00 requires valid existing proof and both flags, on and off a TTY. Either flag set without proof refuses.')
-        self.pin('resume.missing_email_paused', resume, 'A missing email keeps Scheduler paused.')
-        self.pin('resume.plan_readonly_generation', resume, '`--plan` resolves the active ladder generation read-only before phase 00 and validates alert-proof against it as the live pass does')
-        self.pin('resume.alert_archive', resume, 'builds and validates the new record in a temporary file, preserves the current record\'s exact bytes beside it as `<record name without .json>-<prior generation>.json`, records that archived path once')
-        self.pin('resume.generation_bound_alert_records', resume, 'The current `alert-proof-<digest>.json`, `alert-submission-<digest>.json` and `lease-drill-evidence-<digest>-pass1.json` each carry the active ladder generation.')
-        self.pin('resume.older_generation_proof_refused', resume, "A retry may reuse a same-generation submission or proof, but no previous generation's record can authorize resume.")
-        self.absent('resume.no_launch_commitment', resume, 'commitments at pass-2 launch')
-
-    def test_rollback_order_and_recovery_table(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        rollback = self.scope(doc, '## Rollback appendix')
-        self.ordered('rollback.steps', rollback,
-                     ('1. Pause Scheduler', '2. Stop expiration',
-                      '3. Drop the added column', '4. Restore the saved config',
-                      '5. Run the anchor checkout'))
-        self.pin('rollback.recovery_before_anchor', rollback,
-                 'Any expired-row recovery runs after step 2 and before step 5, inside the recorded deadline.')
-        self.pin('rollback.anchor_waits', rollback, 'The anchor ladder waits for recovery and reconciliation;')
-        self.pin('rollback.twin_drop', rollback, 'Also run `DROP TABLE IF EXISTS` on the same six cohort table names in the marts verify twin only, before the anchor ladder.')
-        self.pin('rollback.fresh_clone', rollback, "Run the anchor checkout's own ladder from a fresh rollback execution clone at the recorded anchor commit")
-        self.pin('rollback.copy_deployment', rollback, 'deployment.yaml')
-        self.pin('rollback.copy_pointer', rollback, 'previous-image.txt')
-        self.pin('rollback.copy_baseline', rollback, 'observation-before.json')
-        self.pin('rollback.frozen', rollback, 'Dashboards remain at the last published as_of')
-        recover = self.scope(doc, '### Recover expired rows before rollback_deadline')
-        self.pin('rollback.labelled_capped_runner', rollback, 'Run every printed NULL ALTER, six live DROP COLUMN statements, disposable twin DROP TABLE, recovery CTAS and recovery transaction through the labelled runner in Evidence query recipes, with a bytes cap sized to the recovered range.')
-        self.pin('recovery.dataset_eu', rollback, "Set `RECOVERY` to the incident's named EU dataset (for example `pmax_recovery`), labeled `app=pmax` and the config `env`, with no grant to pmax-looker.")
-        self.pin('recovery.inventory_copies', rollback, 'Inventory its recovery tables in the incident record for deletion after reconciliation; creating a recovery dataset requires the earlier scope review and operator authorization.')
-        self.pin('recovery.utc_binding', recover, 'before_alter:TIMESTAMP:')
-        self.pin('recovery.cutoff_binding', recover, 'cutoff:DATE:')
-        self.pin('recovery.offset_reason', recover, 'An unqualified `FOR SYSTEM_TIME AS OF` timestamp defaults to America/Los_Angeles, so the explicit UTC binding prevents a shifted recovery.')
-        self.pin('recovery.dataset_scope', rollback, 'with no grant to pmax-looker.')
-        self.pin('recovery.labels', recover, '--label=stage:audit')
-        self.pin('recovery.cap', recover, '--maximum_bytes_billed=')
-        sql = self.sql(recover, 'recovery.sql')
-        self.pattern('recovery.materialize_before_transaction', sql,
-                     r'CREATE TABLE\s+`PROJECT\.RECOVERY\.recovered_table`\s+AS\s+SELECT\s+\*\s+'
-                     r'FROM\s+`PROJECT\.DATASET\.TABLE`\s+FOR SYSTEM_TIME AS OF\s+@before_alter\s+'
-                     r'WHERE\s+click_date\s*<\s*@cutoff\s*;\s*BEGIN TRANSACTION;')
-        self.pattern('recovery.insert_from_copy', sql,
-                     r'INSERT INTO\s+`PROJECT\.DATASET\.TABLE`\s*\([^;]+?\)\s+SELECT\s+[^;]+?'
-                     r'FROM\s+`PROJECT\.RECOVERY\.recovered_table`\s*;\s*COMMIT TRANSACTION;')
-        self.forbidden_sql('recovery.no_own_history_anywhere', sql,
-                           r'INSERT\s+INTO\s+`(?P<target>[^`]+)`[^;]*?'
-                           r'(?:FROM|JOIN)\s+`(?P=target)`\s+FOR SYSTEM_TIME AS OF')
-        self.absent('recovery.no_history_inside_transaction',
-                    sql.split('BEGIN TRANSACTION;')[-1], 'FOR SYSTEM_TIME AS OF')
-        self.pin('recovery.no_false_restore', recover, 'never claim NULL restored the rows')
-        self.pin('reupgrade.twin_drop', recover, 'For a re-upgrade, phase 88 automatically drops the six disposable cohort tables in the marts verify twin once before rebuilding the candidate schema.')
-        self.pin('reupgrade.no_recreation', recover, 'without another whole-table drop or recreation from anchor DDL. No live table is dropped by this twin cleanup.')
-
-    def test_rollback_preserves_cohort_reading_before_column_drop(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        rollback = self.scope(doc, '## Rollback appendix')
-        self.ordered('rollback.cohort_order', rollback,
-                     ('2. Stop expiration', '2a. Preserve the pre-migration cohort reading',
-                      '3. Drop the added column', '4. Restore the saved config',
-                      '5. Run the anchor checkout'))
-        for name, needle in (
-            ('capture_before_drop', 'Materialize every recovery CTAS immediately after step 2, while cohort_counting still exists; run its DELETE and INSERT only after step 3, with explicit columns omitting cohort_counting.'),
-            ('window', "Compute anchor_window_start as max(anchor.start_date, rollback as_of minus requested_days), where requested_days is the longest complete live click-through lookback plus anchor.restatement_margin_days or max(anchor.cohort_days) plus that margin when Family-D evidence is absent or incomplete."),
-            ('evidence', 'Before dropping the marker, save the following evidence separately for each of the six cohort tables.'),
-            ('restore', 'For click dates older than the anchor window start, restore the pre-migration contents from time travel or an eligible phase-25 marts snapshot.'),
-            ('before_migration', 'For cohort recovery, choose before_alter strictly before the first ladder-68 ALTER, even when the retention record names a later expiration ALTER.'),
-            ('snapshot', 'A snapshot is eligible only if it was taken before that first migration ALTER; a refreshed pass-2 snapshot may already contain the new reading.'),
-            ('gap', 'Outside time travel and without an eligible snapshot, copy only the marked rows older than the anchor window start to the recovery dataset, then delete those same rows from live before step 3.'),
-            ('gap_notice', 'Record the missing click-date range and counts in both the incident record and the consumer notice.'),
-            ('assumption', 'Stated assumption: gaps are preferable to silently shifted values.'),
-            ('recovery_order', 'After step 3, run only the replacement transaction below, projecting the exact remaining target columns from the already materialized recovery table.'),
-        ):
-            self.pin('rollback.cohorts.' + name, doc.replace('`', ''), needle)
-        self.pin('rollback.cohorts.recorded_scope', doc,
-                 'The phase-88 record names anchor_window_uncovered_days as a config-derived reference band, with anchor_window_uncovered_days_source set to config.')
-        self.pin('rollback.cohorts.actual_scope', doc,
-                 "The live uncovered band can be smaller or larger than this reference band; recompute the actual boundary at rollback.")
-        self.pin('rollback.cohorts.render_unchanged', doc,
-                 "Phase 88 still renders the anchor scripts over the candidate reporting window, so its success does not prove that a real anchor run will rewrite that entire interval.")
-        sql = self.sql(rollback, 'rollback.cohort_evidence')
-        for table in ('int_lag_prefix_campaign', 'int_lag_prefix_asset_group',
-                      'int_observation_cells', 'mart_cohort_campaign',
-                      'mart_cohort_asset_group', 'mart_cohort_asset'):
-            self.pin('rollback.cohorts.table.' + table, sql, 'PROJECT.MARTS.' + table)
-        for expression in ('GROUP BY cohort_counting', 'MIN(click_date)', 'MAX(click_date)',
-                           'COUNT(*)', "label.key = 'stage' AND label.value = 'ladder-68'",
-                           "statement_type = 'ALTER_TABLE'", 'INFORMATION_SCHEMA.JOBS_BY_PROJECT',
-                           'cohort_counting IS NOT NULL AND click_date < @anchor_window_start'):
-            self.pin('rollback.cohorts.sql.' + expression, sql, expression)
-        book = self.document('RUNBOOK.md', private=True)
-        mirror = self.scope(book, '### Upgrade rollback')
-        self.ordered('rollback.mirror_order', mirror,
-                     ('Materialize recovery CTAS', 'Then drop `cohort_counting`',
-                      'Run the recovery DELETE and INSERT', 'Restore the saved'))
-        for needle in ('gaps are preferable to silently shifted values',
-                       'incident record and the consumer notice',
-                       'anchor_window_uncovered_days', 'longest live click-through lookback'):
-            self.pin('rollback.mirror.' + needle, mirror, needle)
-
-    def test_recovery_source_and_quarantine_verification_order(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        quarantine = self.scope(doc, 'Outside time travel and without an eligible snapshot,', '3. Drop the added column')
-        self.ordered('rollback.quarantine_check_before_delete', quarantine,
-                     ('CREATE TABLE `PROJECT.RECOVERY.quarantined_cohort_table`',
-                      "In one script, assert that the recovery copy's row count equals the live predicate's row count immediately before BEGIN TRANSACTION, with DELETE following only after the assertion succeeds.",
-                      'ASSERT (SELECT COUNT(*)', "AS 'quarantine copy incomplete';", 'BEGIN TRANSACTION;', 'DELETE FROM `PROJECT.MARTS.COHORT_TABLE`', 'COMMIT TRANSACTION;'))
-        self.pattern('rollback.quarantine_same_scope', self.sql(quarantine, 'quarantine.sql'),
-                     r'CREATE TABLE[^;]+WHERE cohort_counting IS NOT NULL AND click_date < @anchor_window_start;'
-                     r'.*DELETE FROM[^;]+WHERE cohort_counting IS NOT NULL AND click_date < @anchor_window_start;')
-        for name, needle in (
-            ('jobs_binding', 'Find that first migration timestamp in the labelled JOBS view, binding migration_start_time to the recorded start of this upgrade; a missing timestamp stops time-travel recovery until resolved.'),
-            ('jobs_deadline', 'Bind migration_start_time as an explicit UTC TIMESTAMP in the evidence runner and verify the returned value is still inside the time-travel window before using it as before_alter in the recovery CTAS.'),
-            ('snapshot_copy', 'For snapshot recovery, materialize the same older click-date range from that saved snapshot into the recovery table instead of the historical live-table read, then use the same replacement transaction after step 3.'),
-            ('quarantine_per_table', 'Bind anchor_window_start as a DATE and run this separately for each named cohort table, with a distinct recovery table per source:'),
-            ('cohort_recovery_projection', 'For cohort reading recovery, bind cutoff to the anchor window start in both files and omit cohort_counting from both INSERT and SELECT columns.'),
-            ('timestamp_source', 'For cohort recovery, use the pre-migration timestamp from step 2a even when no retention record exists; for other expired rows, use a timestamp before the first expiration ALTER recorded for that table.'),
-        ):
-            self.pin('rollback.detail.' + name, doc.replace('`', ''), needle)
-        recovery = self.scope(doc, '### Recover expired rows before rollback_deadline')
-        self.pin('rollback.runner_source', recovery,
-                 'before_alter:TIMESTAMP:<UTC ISO with Z, before first ladder-68 ALTER for cohorts or first retention ALTER otherwise>')
-        self.absent('rollback.no_late_cohort_timestamp', recovery,
-                    "strictly before the table's first ALTER in retention-<digest>.json>")
-        q7 = self.scope(doc, '**Q7, closed-month stability.**', '**Legacy-view inventory.**')
-        for needle in ('--parameter="closed_month_end:DATE:<ISO first day of month>"',
-                       'Repeat for raw `volume_campaign`, `volume_asset_group`, and `volume_asset`:',
-                       'Also record row counts for raw `conv_campaign`, `conv_asset_group`, `conv_asset`, `lag_campaign`, and `lag_asset_group`; these fact schemas have no cost column, so replace `SUM(cost_micros)` with `CAST(NULL AS INT64)` and record cost as not applicable, never as an inferred zero.',
-                       'Replace `FACT_TABLE` with each literal table name; all eight raw fact tables use `date` as their partition column.',
-                       'Run this through the labelled, bytes-capped evidence runner, adding'):
-            self.pin('closed_month.detail.' + needle, q7, needle)
-        book = self.document('RUNBOOK.md', private=True)
-        for needle in ('See the migration Q7 recipe and preserve both readings with the Go/No-Go evidence.',
-                       'While `cohort_counting` exists, save per-table marker counts and minimum and maximum click dates for all six cohort tables, using the migration appendix.',
-                       'Compute `requested_days` as the chosen lookback plus `anchor.restatement_margin_days`, then `anchor_window_start` as `max(anchor.start_date, rollback as_of minus requested_days)`; restore pre-migration rows before that start from a time-travel copy made before the first ladder-68 ALTER or an eligible phase-25 snapshot.',
-                       'Without either source, copy marked rows before that start into recovery and delete those exact live rows before dropping the marker: gaps are preferable to silently shifted values.',
-                       'Run the recovery DELETE and INSERT after the column drop, with explicit remaining columns that omit `cohort_counting`.',
-                       'The phase-88 `anchor_window_uncovered_days` is a config-derived reference band, with `anchor_window_uncovered_days_source` set to `config`; the live band can be smaller or larger, so recompute the boundary at rollback.',
-                       'The anchor rehearsal still uses the candidate reporting window.'):
-            self.pin('rollback.mirror.detail.' + needle, book, needle)
-
-    def test_closed_month_stability_is_required_in_both_storage_modes(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        self.pin('closed_month.before_step0', self.scope(doc, '## Step 0: operator preparation'),
-                 'Before step 0 changes anything, save Q7 for every fact table; repeat it after phase 70 using the same closed-month boundary.')
-        self.pin('closed_month.go', self.scope(doc, '## Go/No-Go and after-invariants'),
-                 'Q7 requires exact row-count and cost-sum equality for closed months wholly older than the phase-70 re-extraction start; record and resolve every difference in intersecting closed months before GO, in both incremental and window modes.')
-        q7 = self.scope(doc, '**Q7, closed-month stability.**', '**Legacy-view inventory.**')
-        for needle in ('For each fact table, save row counts and SUM of cost by closed month before step 0 and after phase 70.',
-                       'Bind the same closed_month_end DATE in both reads to the first day of the month containing the pre-upgrade as_of.',
-                       'Compare the union of before and after month keys, including missing or newly populated months; treat a missing month as zero rows and zero additive cost for comparison, preserving its missing status in the evidence.',
-                       'Require exact row-count and applicable cost-sum equality only for closed months whose end-exclusive date is on or before the phase-70 re-extraction start.'):
-            self.pin('closed_month.rule.' + needle, q7.replace('`', ''), needle)
-        for needle in ('DATE_TRUNC(date, MONTH) AS closed_month', 'COUNT(*) AS row_count',
-                       'SUM(cost_micros) AS cost_micros', 'WHERE date < @closed_month_end',
-                       'GROUP BY closed_month', 'ORDER BY closed_month'):
-            self.pin('closed_month.sql.' + needle, self.sql(q7, 'closed_month'), needle)
-        book = self.document('RUNBOOK.md', private=True)
-        self.pin('closed_month.private', book,
-                 'Before resume, Q7 compares every fact table before step 0 and after phase 70 in both incremental and window modes: exact equality applies only to closed months whose end-exclusive date is on or before the phase-70 re-extraction start (phase-70 as_of minus reporting_window_days).')
-
-    def test_asset_reason_column_rename_and_agent_boundaries(self):
-        for path in ('docs/migrations/v2.1.0.md', 'docs/releases/v2.1.0.md'):
-            doc = self.document(path)
-            self.pin('asset_reasons.rename', doc,
-                     "`v_asset_performance.asset_primary_status_reasons` (ARRAY<STRING>) becomes `pmax_reporting.asset_performance.asset_primary_status_reasons_text` (STRING joined with ', '), so UNNEST filters become string matches.")
-        for path in ('AGENTS.md', 'RUNBOOK.md'):
-            doc = self.document(path, private=True)
-            for needle in ('twin-only apply under agent-safe phase 88',
-                           'live apply only from human-run phases 68 and 89',
-                           'Never run `--apply` by hand', 'never author `PMAX_RETENTION_CONFIRMED`',
-                           '`--phase-88-record`', '`PMAX_IMAGE_DIGEST`',
-                           'operator-only: an intentional reporting-date rollback; on an older-as-of refusal, stop and report'):
-                self.pin('agent_boundary.' + needle, doc, needle)
-        for path in ('docs/operations.md', 'docs/cohorts.md'):
-            doc = self.document(path)
-            self.pin('rebuild.guard_placement', doc,
-                     'For a real production rebuild, the older-as-of check runs once after lease acquisition and before the score stage or any mart rewrite; a verification rebuild takes no lease and runs the check first, also before the score stage or any mart rewrite.')
-            self.pin('rebuild.guard_cached', doc,
-                     'The publish stage records that decision without repeating the check; the production lease excludes a concurrent publish.')
-
-    def test_anchor_boundary_uses_complete_live_evidence_and_saved_config(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        rollback = self.scope(doc, '2a. Preserve the pre-migration cohort reading', '3. Drop the added column')
-        for name, needle in (
-            ('inputs', 'In the saved anchor checkout, load the saved anchor config with its own config parser at rollback as_of and record start_date, restatement_margin_days, max(cohort_days), and the complete configured accounts list.'),
-            ('account_selection', "The evidence query binds the configured account list, which equals the anchor's resolved set in allowlist mode; when the saved anchor config sets bulk_expansion: true, bind the resolved account set recorded by the last successful anchor run instead (the resolved_accounts field of that run's report), since the anchor expands the MCC at run time, or use the config fallback when that record is unavailable."),
-            ('runner', 'Run the following single evidence query through the labelled, bytes-capped runner, binding as_of as the rollback DATE and anchor_accounts as ARRAY<STRING> containing every account in the selected set.'),
-            ('complete', 'Use longest_live_lookback_days only when account_count equals the nonzero selected account count bound in anchor_accounts and the value is positive; otherwise the Family-D evidence is incomplete, so use max(anchor.cohort_days) as the lookback fallback.'),
-            ('reference_formula', 'anchor_window_uncovered_days = max(0, W - (max(anchor.cohort_days) + anchor.restatement_margin_days))'),
-            ('inputs_evidence', 'Save the query job ID, result, resolved anchor inputs, chosen lookback source, rollback as_of, and recomputed anchor_window_start with the incident evidence.'),
-        ):
-            self.pin('rollback.anchor.' + name, rollback.replace('`', ''), needle)
-        self.pin('rollback.anchor.effective_boundary', rollback.replace('`', ''),
-                 'Add the saved margin to the chosen lookback to obtain requested_days, then subtract that depth from rollback as_of and use the later of that date and the saved start_date.')
-        self.pin('rollback.anchor.missing_source', rollback.replace('`', ''),
-                 'When the source tables are absent, record that condition and use the config fallback; any other query error stops this recipe.')
-        self.absent('rollback.anchor.no_reporting_field', rollback, 'reporting_window_days')
-        evidence = self.sql(rollback, 'rollback.anchor.sql')
-        for name, needle in (
-            ('load_stage', "WHERE stage = 'load' AND account_id IS NULL"),
-            ('snapshot_as_of', 'WHERE c.snapshot_date <= @as_of'),
-            ('latest_stage', 'PARTITION BY run_id ORDER BY event_ts DESC'),
-            ('success', "WHERE status = 'SUCCESS'"),
-            ('account_filter', 'CAST(c.account_id AS STRING) IN UNNEST(@anchor_accounts)'),
-            ('latest_snapshot', 'PARTITION BY c.account_id ORDER BY c.snapshot_date DESC, c.run_id DESC'),
-            ('action_identity', 'ON a.account_id = s.account_id AND a.snapshot_date = s.snapshot_date AND a.run_id = s.run_id'),
-            ('positive_evidence', 'WHERE a.click_through_lookback_window_days IS NOT NULL'),
-            ('per_account_max', 'MAX(a.click_through_lookback_window_days) AS max_window_days'),
-            ('longest', 'MAX(max_window_days) AS longest_live_lookback_days'),
-            ('account_count', 'COUNT(DISTINCT account_id) AS account_count'),
-        ):
-            self.pin('rollback.anchor.sql.' + name, evidence, needle)
-        self.absent('rollback.anchor.no_invented_lower_bound', evidence, '37 MONTH')
-        book = self.document('RUNBOOK.md', private=True)
-        for name, needle in (
-            ('inputs', 'Read start_date, restatement_margin_days, max(cohort_days), and all configured accounts with the saved anchor checkout and config parser at rollback as_of.'),
-            ('missing_source', 'When the source tables are absent, record that condition and use the config fallback; any other query error stops this recipe.'),
-            ('account_selection', "The evidence query binds the configured account list, which equals the anchor's resolved set in allowlist mode; when the saved anchor config sets bulk_expansion: true, bind the resolved account set recorded by the last successful anchor run instead (the resolved_accounts field of that run's report), since the anchor expands the MCC at run time, or use the config fallback when that record is unavailable."),
-            ('query', 'Use the migration appendix labelled, bytes-capped Family-D query for the longest live click-through lookback; require every account in the selected set bound in anchor_accounts and a positive result, falling back to max(anchor.cohort_days) only for incomplete evidence.'),
-            ('reference', 'anchor_window_uncovered_days = max(0, W - (max(anchor.cohort_days) + anchor.restatement_margin_days))'),
-        ):
-            self.pin('rollback.anchor.mirror.' + name, book.replace('`', ''), needle)
-
-    def test_rollback_reference_band_has_no_retired_upper_bound_claim(self):
-        for path in ('docs/migrations/v2.1.0.md', 'RUNBOOK.md'):
-            doc = self.document(path, private=(path == 'RUNBOOK.md'))
-            for name, wording in (('upper_bound', 'upper bound'),
-                                  ('at_most', 'at most the recorded band')):
-                self.absent('rollback.reference_retired.' + name, doc.lower(), wording)
-
-    def test_quarantine_assertion_and_committed_delete_count_are_required(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        quarantine = self.scope(doc, 'Outside time travel and without an eligible snapshot,', '3. Drop the added column')
-        sql = self.sql(quarantine, 'quarantine.guarded_sql')
-        self.pattern('rollback.quarantine.transaction_guard', sql,
-                     r"ASSERT \(SELECT COUNT\(\*\) FROM `PROJECT\.MARTS\.COHORT_TABLE`"
-                     r"\s+WHERE cohort_counting IS NOT NULL AND click_date < @anchor_window_start\)"
-                     r"\s*= \(SELECT COUNT\(\*\) FROM `PROJECT\.RECOVERY\.quarantined_cohort_table`\)"
-                     r"\s+AS 'quarantine copy incomplete';\s*BEGIN TRANSACTION;\s*DELETE FROM")
-        self.pattern('rollback.quarantine.single_script', quarantine,
-                     r"```sql\s+ASSERT [^;]+AS 'quarantine copy incomplete';"
-                     r"\s*BEGIN TRANSACTION;\s*DELETE FROM `PROJECT\.MARTS\.COHORT_TABLE`"
-                     r"\s+WHERE cohort_counting IS NOT NULL AND click_date < @anchor_window_start;"
-                     r"\s*COMMIT TRANSACTION;\s*```")
-        self.pin('rollback.quarantine.assertion_failure', quarantine,
-                 'Run ASSERT and the following transaction in the same script without session mode and without an exception handler; a failed assertion aborts that script before BEGIN TRANSACTION, so the DELETE never runs.')
-        self.pin('rollback.quarantine.automatic_rollback', quarantine,
-                 "A failed DELETE or COMMIT is rolled back automatically instead of leaving an open session holding the table's mutation lock.")
-        for name, needle in (
-            ('count_rule', "Record the DELETE child job's dml_statistics.deleted_row_count from INFORMATION_SCHEMA.JOBS_BY_PROJECT and require it to equal the recovery copy count."),
-            ('commit_rule', 'Require exactly one successful script row, one successful COMMIT_TRANSACTION child, and one successful DELETE child for that recorded script job ID; missing, failed, duplicate, or unequal evidence stops rollback before the column drop.'),
-            ('parent_caveat', "Use the DELETE child's DML statistics, never the SCRIPT parent's statistics or a sum across unrelated jobs."),
-        ):
-            self.pin('rollback.quarantine.' + name, quarantine.replace('`', ''), needle)
-        for name, needle in (
-            ('bounded_jobs', 'WHERE creation_time BETWEEN @quarantine_started_at AND @quarantine_finished_at'),
-            ('script_binding', 'job_id = @quarantine_script_job_id OR parent_job_id = @quarantine_script_job_id'),
-            ('script_success', "COUNTIF(job_id = @quarantine_script_job_id AND statement_type = 'SCRIPT' AND state = 'DONE' AND error_result IS NULL) AS successful_scripts"),
-            ('delete_success', "COUNTIF(parent_job_id = @quarantine_script_job_id AND statement_type = 'DELETE' AND state = 'DONE' AND error_result IS NULL) AS successful_deletes"),
-            ('commit_success', "COUNTIF(parent_job_id = @quarantine_script_job_id AND statement_type = 'COMMIT_TRANSACTION' AND state = 'DONE' AND error_result IS NULL) AS successful_commits"),
-            ('delete_count', "MAX(IF(statement_type = 'DELETE' AND parent_job_id = @quarantine_script_job_id, dml_statistics.deleted_row_count, NULL)) AS deleted_row_count"),
-            ('copy_count', '(SELECT COUNT(*) FROM `PROJECT.RECOVERY.quarantined_cohort_table`) AS recovery_copy_count'),
-            ('count_equality', 'deleted_row_count = recovery_copy_count AS copy_count_matches'),
-        ):
-            self.pin('rollback.quarantine.sql.' + name, sql, needle)
-        book = self.document('RUNBOOK.md', private=True)
-        self.pin('rollback.quarantine.mirror.automatic_rollback', book,
-                 "A failed DELETE or COMMIT is rolled back automatically instead of leaving an open session holding the table's mutation lock.")
-        for needle in ('In the same quarantine script, without session mode and without an exception handler, place ASSERT immediately before BEGIN TRANSACTION to compare the live predicate count with the recovery copy count, with quarantine copy incomplete as the refusal; a failed assertion stops the script before the transaction opens or the DELETE runs.',
-                       "Record the successful DELETE child job's dml_statistics.deleted_row_count from INFORMATION_SCHEMA.JOBS_BY_PROJECT and require equality with the copy count; verify the recorded parent script and its COMMIT_TRANSACTION child succeeded, using the bounded evidence query in the appendix before dropping the marker."):
-            self.pin('rollback.quarantine.mirror.' + needle, book.replace('`', '').replace("'", ''), needle.replace("'", ''))
-
-    def test_closed_month_boundary_and_differences_are_reviewable(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        q7 = self.scope(doc, '**Q7, closed-month stability.**', '**Legacy-view inventory.**')
-        for name, needle in (
-            ('start', 'Compute the phase-70 re-extraction start as its recorded as_of minus reporting_window_days from the config used for that run.'),
-            ('straddle', 'A closed month that straddles this boundary intersects the re-extraction window and belongs in the review group.'),
-            ('deltas', 'For every difference in an intersecting closed month, record direction and size as after minus before for rows and applicable cost; a decrease is a loss signal requiring operator investigation and resolution before GO.'),
-            ('both_modes', 'Apply these rules in both incremental and window modes; retain the before and after values and operator resolution with the Q7 evidence.'),
-        ):
-            self.pin('closed_month.boundary.' + name, q7.replace('`', ''), needle)
-        self.pin('closed_month.end_exclusive', q7,
-                 'DATE_ADD(closed_month, INTERVAL 1 MONTH) <= DATE_SUB(@phase70_as_of, INTERVAL @reporting_window_days DAY)')
-        self.absent('closed_month.no_retention_exception', q7, 'any deliberate retention loss')
-        book = self.document('RUNBOOK.md', private=True)
-        self.pin('closed_month.mirror_review', book,
-                 'For closed months that intersect that window, including a month straddling its start, record every difference with direction and size (after minus before); investigate and resolve decreases as loss signals before GO, preserving operator review in the Q7 evidence.')
-
-    def test_rollback_before_phase89_has_no_required_retention_record(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        rollback = self.scope(doc, '## Rollback appendix')
-        self.pin('rollback.pre89_no_record', rollback,
-                 'Before phase 89 reaches its first ALTER, a failure at rebuild, validation or '
-                 'anchor rehearsal can leave no retention record.')
-        self.pin('rollback.null_without_record', rollback,
-                 'verify the live option map is all NULL and record that no expiration ALTER occurred')
-        self.pin('rollback.write_ahead', rollback,
-                 'If any phase-89 ALTER was attempted, its write-ahead record must exist even on '
-                 'partial failure: use that original inventory.')
-        self.pin('rollback.deadline_refusal', rollback, 'Refuse a recovery read outside that deadline.')
-        self.pin('rollback.print_only', rollback, 'This is print-only.')
-        self.pin('rollback.original_inventory_only', rollback,
-                 'Stop expiration, when the phase-89 record exists, on exactly the '
-                 '`original_inventory` in `retention-<digest>.json`.')
-        self.pin('rollback.no_old_expiration', rollback, 'keep them NULL, never restore the old expiration.')
-
-    def test_observation_baseline_matches_phase25_raw_dataset(self):
-        doc = self.document('RUNBOOK.md', private=True)
-        recipe = self.scope(doc, '### Config save and observation recipes')
-        self.pin('observation.raw_baseline', self.sql(recipe, 'observation.baseline'),
-                 'FROM `PROJECT.RAW.raw_observations`;')
-        self.absent('observation.no_ops_baseline', doc, 'PROJECT.OPS.raw_observations')
-        recovery = self.scope(doc, '### Upgrade rollback')
-        self.pin('observation.raw_window', recovery, "If the incident is within the raw dataset's actual time-travel window, recover `raw_observations` from the configured raw dataset.")
-        self.pin('observation.raw_metadata', recovery, 'Record its actual time-travel hours and `time_travel_hours_source` from the metadata recipe above, plus the pre-incident UTC timestamp, in observation-recovery evidence before the read.')
-        self.pin('observation.ops_only_ops', recovery, 'The ops time-travel window applies only to tables stored in ops, never to `raw_observations`.')
-        record = self.scope(doc, '### v2.1.0 reference Go/No-Go (pending)')
-        self.pin('observation.preserve_pass1', record, 'record preserved pass 1 and active pass 2 in `observation-gate-<digest>.json` beside the after reading')
-        self.absent('observation.no_symlink', record, 'symlink to')
-        self.pin('observation.unchanged_sentence', record,
-                 'The migration itself must leave the observation triple unchanged.')
-        phase = (root / 'deploy/phases/25-dry-run.sh').read_text()
-        self.assertTrue('${DATASET_RAW}.raw_observations' in phase,
-                        'phase 25 must still read raw observations')
-
-    def test_incremental_cost_and_config_edges(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        config = self.scope(doc, '## Step 0: operator preparation', '### Pass 1 inputs')
-        self.pin('config.variables', doc, '`CONFIG_LOCAL` is the validated local config copy prepared in step 0, with explicit storage; it is not the saved pre-upgrade config.')
-        self.pin('config.env_variable', doc, '`PMAX_ENV` is its `env` value.')
-        self.pin('config.upload_single_sitting', config, 'The new-config upload and pass 1 through phase 70 happen in one sitting, before the next scheduled morning: the anchor cannot parse cohort day 0 and the new image needs phase 68\'s schema.')
-        self.pin('config.starts_after_morning', config, "Start after that morning's scheduled run in the deployment timezone (`timezone_override`) has completed.")
-        self.pin('config.scalars', config, 'An unquoted all-digit value or boolean scalar is refused.')
-        self.pin('config.month_start', config,
-                 'In incremental mode `start_date` must be the first day of a month;')
-        self.pin('config.editor_prefix', config, '40 accepts only `user:` editors and `serviceAccount:` service agents.')
-        self.pin('config.agent_prefix', config, 'The config parser accepts either principal prefix in either list, but phase 40 accepts only `user:` editors and `serviceAccount:` service agents.')
-        self.pin('config.rollback_pair', config, 'current Job digest beside the recorded anchor digest')
-        incremental = self.scope(doc, '### Incremental variant and wall-time budget')
-        self.pin('incremental.month_count', incremental,
-                 '`month_count = 12 * (E.year - S.year) + E.month - S.month + 1`')
-        self.pin('incremental.probe', incremental,
-                 'Phase 70 first rebuilds/publishes, then starts one supervised incremental run as the plan probe.')
-        self.pin('incremental.zero_counts', incremental,
-                 'Its `pending_after` is authoritative: zero ends the loop after that one execution, '
-                 'which counts against `PMAX_FIRST_RUN_MAX_EXECUTIONS`')
-        self.pin('incremental.history', incremental,
-                 'then perform the initial-history rebuild with `--window-start=<clamped-start-date>`.')
-        self.pin('incremental.repeat_budget', incremental, 'Apply this wall-time budget, credential window and supervised stop to pass 2 and every repeat of phases 68 to 80: each re-executes the full phase-70 sequence, including the supervised probe and initial-history rebuild in incremental mode.')
-        self.pin('incremental.credential_budget', incremental,
-                 'Set a supervised stop time within the credential window.')
-
-    def test_private_go_no_go_has_sources_and_no_fabricated_results(self):
-        doc = self.document('RUNBOOK.md', private=True)
-        record = self.scope(doc, '### v2.1.0 reference Go/No-Go (pending)')
-        self.pin('record.fixed_ruling', record, 'operator ruling is `storage: window`')
-        self.pin('record.probe_expiry', record, 'PMAX_LOOKER_PROBE_EXPIRES_AT')
-        self.pin('record.raw_loss', record, 'Raw loss planning value / pass-2 accepted value: click days / rows / bytes / boundary-day rows')
-        self.pin('record.mart_loss', record, 'Mart loss planning value / pass-2 accepted value: click days / rows / bytes / boundary-day rows')
-        self.pin('record.sources', record, 'Repeat migration Q1 on pass-2 ALTER_DAY before phase 89, joined to the derived ALTER list; re-accept after any day change')
-        self.pin('record.metadata', record, "Migration Q2 and metadata recipe below: recorded hours and metadata/default provenance for both datasets; planned ALTER time plus smaller recorded hours")
-        self.pin('record.additive', record, 'Repeat migration Q4 on pass-2 ALTER_DAY immediately before launch; enumerate actual additive columns and bind accepted cutoff')
-        self.pin('record.saved_config', record, 'config-pre-v2.1.0.generation.txt')
-        self.pin('record.snapshot_scope', record, 'These optional seven-day snapshots cover marts base tables only; raw, ops, reporting and landing tables are not snapshotted.')
-        self.pin('record.optional_probe', record, 'Advisory one-column probe on one disposable twin table before pass 2, recorded if run')
-        self.pin('record.empty_policy', record, 'NO-GO until filled')
-        lines = record.splitlines()
-        start = next((i for i, line in enumerate(lines) if line.startswith('| Stage / record field | Value |')), None)
-        self.assertTrue(start is not None, 'Document pin record.table: missing value table')
-        fields = 0
-        for line in lines[start + 2:]:
-            if not line.startswith('|'):
-                break
-            cells = [cell.strip() for cell in line.strip().strip('|').split('|')]
-            self.assertTrue(len(cells) == 3, 'Document pin record.table: expected three cells')
-            field, value, source = cells
-            allowed = value == '' or (value == '`storage: window`' and 'storage' in field.lower())
-            self.assertTrue(allowed, 'Document pin record.blank_values: fabricated value in template')
-            self.assertTrue(field in REVIEWED_GO_NO_GO_SOURCES,
-                            'Document pin record.sources: unreviewed source row')
-            name = f'record.source.{fields + 1:02d}'
-            expected = REVIEWED_GO_NO_GO_SOURCES[field]
-            with self.subTest(pin=name):
-                self.assertTrue(normalized(source) == normalized(expected),
-                                f'Document pin {name}: source cell changed or contains a result')
-                self.assertTrue(re.search(r'\b(?:GO|NO-GO)\b', source) is None,
-                                f'Document pin {name}: source cell contains a decision')
-            PIN_EVENTS.append((name, self.active_path, 'source_cell', (field, expected), line))
-            fields += 1
-        self.assertTrue(fields == len(REVIEWED_GO_NO_GO_SOURCES),
-                        'Document pin record.table: missing reviewed Go/No-Go source row')
-        PIN_EVENTS.append(('record.blank_values', self.active_path, 'blank_table', '| Stage / record field | Value |', record))
-        privacy = self.scope(doc, '### Operator identity and private evidence')
-        self.pin('evidence.no_addresses', privacy,
-                 'Every operator-written evidence file records principals by count and role, never by address.')
-        self.pin('identity.adc_fail_closed', privacy, 'A mismatch or an unavailable principal is NO-GO, including missing email scope or tokeninfo failure.')
-        self.pin('evidence.ladder_records_private', privacy,
-                 'Ladder-written records such as `deployment.yaml` and '
-                 '`retention_operator_account` can carry principal addresses and are private '
-                 'by contract; do not copy those addresses into operator-written evidence.')
-        self.pin('private.listed_95_requires_proof', doc,
-                 'Whenever `95-resume` is listed, phase 00 requires valid existing proof and both flags, '
-                 'on a TTY as well as off one. Setting either flag before proof exists refuses.')
-        self.pin('private.flags_after_proof', doc,
-                 'For the pass-2 run that first produces proof for the active ladder generation, leave both alert flags unset and leave `95-resume` out of that list, even if the same image digest has proof from an older generation.')
-        self.pin('private.plan_readonly_generation', doc, 'plan: no active ladder generation; alert-proof validation runs on the live pass')
-        self.pin('private.alert_archive', doc, 'an existing archive with identical bytes is accepted on retry, while different bytes refuse with the archive name.')
-        self.pin('private.alert_archive_atomic', doc, 'atomically renames the prepared record into place')
-        self.pin('private.alert_temp_cleanup', doc, 'A refused validation removes that temporary file.')
-        self.pin('private.generation_bound_alert_records', doc,
-                 'The current `alert-proof-<digest>.json`, `alert-submission-<digest>.json` and `lease-drill-evidence-<digest>-pass1.json` each carry a `generation` field.')
-        self.pin('private.explicit_ref_wins', doc,
-                 'An explicit `PMAX_IMAGE_REF` always wins on unsigned and signed invocations: phase 50 uses that reference without a build or an age/source-commit check')
-        self.absent('private.no_age_check_on_explicit', doc, 'remains subject to the same source and age checks')
-        self.absent('private.no_launch_commitment', doc, 'are commitments at pass-2 launch')
-        self.pin('private.generation_bound_completion', doc,
-                 "an older generation's completion record does not complete a new generation using the same image.")
-        self.pin('pass1.private_digest_source', record,
-                 "from `deployment.yaml`'s `image:` field written by phase 65 or the "
-                 "`PMAX_IMAGE_DIGEST=` value in phase 80's printed LOCAL line, for the signed pass.")
-        metadata = self.scope(doc, '### Config save and observation recipes')
-        self.pin('metadata.private_default', metadata,
-                 'If a successful dataset metadata response omits `maxTimeTravelHours`, '
-                 'record 168 hours with `time_travel_hours_source: default`; otherwise '
-                 'record the value with `time_travel_hours_source: metadata`.')
-        self.pin('metadata.private_failed_call', metadata,
-                 'A failed dataset metadata call is NO-GO; a successful response '
-                 'with the time-travel field absent uses the documented default:')
-        self.pin('metadata.recipe_effective_hours', metadata,
-                 'maxTimeTravelHours: ((.maxTimeTravelHours // "168") | tonumber)')
-        self.pin('metadata.recipe_provenance', metadata,
-                 'time_travel_hours_source: (if .maxTimeTravelHours == null then "default" else "metadata" end)')
-        self.pin('evidence.scratch_outside', privacy, 'Raw address-bearing IAM, execution and audit-log outputs go only to a local scratch path outside the repository, then are deleted after their count/role or match/mismatch summary is written.')
-
-    def test_after_invariants_and_real_run_reconciliation(self):
-        doc = self.document('RUNBOOK.md', private=True)
-        recon = self.scope(doc, '### Scheduled-run budget reconciliation')
-        self.pin('budget.real_runs', recon, 'This recipe applies to real nightly runs only.')
-        self.pin('budget.parent_sql', recon, 'Excluding child jobs makes the submission count comparable and avoids counting a script and its statements twice.')
-        self.pin('budget.parent_sql.fragment', self.sql(recon, 'budget.sql'), 'AND parent_job_id IS NULL')
-        self.pin('budget.run_id_sql', self.sql(recon, 'budget.sql'), "WHERE label.key = 'run_id' AND label.value = @run_id")
-        self.pin('budget.scripts_once', recon,
-                 "Scripts count once, matching the report's `(submissions)` line; do not add child jobs a second time.")
-        weekly = self.scope(doc, '### Weekly credential-flip detector')
-        self.pin('detector.cadence', weekly, 'every Monday after the scheduled run')
-        self.pin('detector.allowed_auditor', weekly, 'An audit-labelled job is exempt only when its principal is the recorded operator account or runtime service account and it has both `app=pmax` and `stage=audit`.')
-        self.pin('detector.weekly_exemption', weekly, 'The weekly check requires both audit labels and a recorded operator/runtime principal for any audit exemption; labels on another principal never exempt it.')
-        self.pin('detector.spoofed_labels', weekly, 'Caller-set labels alone never authorize a reader; any other principal with those labels is an unexplained reader.')
-    def test_public_after_invariants_and_evidence_recipes(self):
-        doc = self.document('docs/migrations/v2.1.0.md')
-        intro = self.scope(doc, '# Upgrade to v2.1.0', '## Prepare the guards before step 0')
-        self.pin('evidence.never_commit_plan', intro,
-                 '`--plan` prints configured principals, including editor addresses; never commit it.')
-        self.pin('evidence.private_scratch_permissions', intro, 'umask 077')
-        self.pin('evidence.unique_scratch', intro,
-                 'EVIDENCE_SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/pmax-migration-evidence.XXXXXX")')
-        self.pin('evidence.scratch_fail_closed', intro, ': "${EVIDENCE_SCRATCH:?')
-        self.pin('evidence.scratch_strict_shell', intro, 'set -euo pipefail\numask 077')
-        self.pin('evidence.scratch_cleanup', intro,
-                 "trap 'rm -rf \"$EVIDENCE_SCRATCH\"' EXIT")
-        self.pin('dates.alter_day', intro,
-                 '`ALTER_DAY` is the UTC day of the proposed live retention ALTER;')
-        self.pin('dates.published_as_of', intro,
-                 "`AS_OF` is the published run's reporting date, read from its report; "
-                 'use it for Q6 and the +24 h/+72 h reporting-window checks, not for loss acceptance.')
-        recipes = self.scope(doc, '## Evidence query recipes', '**Q1, live partition loss and minimums.**')
-        commands = [line for block in re.findall(r'```bash\n(.*?)\n```', recipes, re.S)
-                    for line in block.replace('\\\n', ' ').splitlines()
-                    if line.startswith('bq query ')]
-        self.assertTrue(len(commands) == 1, 'Document pin evidence.runner: missing unique query runner')
-        runner = commands[0]
-        for label, option in (
-            ('cap', '--maximum_bytes_billed="$EVIDENCE_BYTES_CAP"'),
-            ('app', '--label=app:pmax'),
-            ('env', '--label="env:$PMAX_ENV"'),
-            ('audit', '--label=stage:audit'),
-        ):
-            self.pin('evidence.runner.' + label, runner, option)
-        self.pin('dates.cutoff_alter_day', recipes,
-                 'set `CUTOFF` to the ISO date computed from the pass-2 `ALTER_DAY` and window.')
-        q1 = self.scope(doc, '**Q1, live partition loss and minimums.**', '**Q2')
-        self.pin('dates.q1_cutoff_alter_day', q1, 'Bind `@cutoff` to\n`ALTER_DAY - reporting_window_days - 1`')
-        after_dates = self.scope(doc, '## Go/No-Go and after-invariants')
-        self.pin('dates.after_bound_published_as_of', after_dates, 'is at or after `AS_OF - reporting_window_days - 1` in window mode')
-        self.pin('dates.q6_published_as_of', after_dates, "`AS_OF - R` through `AS_OF - 1`, using the published report's `AS_OF` in Q6")
-        after = self.scope(doc, '## Go/No-Go and after-invariants')
-        for name, needle in (
-            ('all_null', 'Live option map all NULL for an anchor upgrade, eight legacy views present before 68, dataset defaults unset, and cutover query returns zero readers.'),
-            ('iamcredentials', 'Looker account created with listed organization agents, all editors are users of those organizations, `iamcredentials` enabled, pre-check green.'),
-            ('labels', 'Resource labels applied and parity evidence records them; rollback image and clean source checkout verified; snapshots refreshed on a different pass-2 day.'),
-            ('preserve_pass1', 'Preserve the separate regular `observation-before-<digest>-<generation>-pass1.json` and `observation-before-<digest>-<generation>-pass2.json` in the Go/No-Go evidence directory; `observation-before.json` remains the regular active reading.'),
-            ('both_triples', 'Record preserved pass 1, active pass 2 and the after reading from `observation-gate-<digest>.json`. The migration itself must leave the observation triple unchanged; explain manual/drill additions and require no component regression from the preserved pass-1 baseline.'),
-            ('allowed_auditor', 'Audit labels exempt a job only when its principal is the recorded operator or runtime service account; any other labelled principal is unexplained.'),
-        ):
-            self.pin('after.' + name, after, needle)
-        query = self.scope(doc, '**Q5, pre-drop cutover readers.**', '**Q6, reporting versus marts.**')
-        self.pin('cutover.exclude_ddl', self.sql(query, 'cutover.sql'), "statement_type NOT IN ('CREATE_VIEW', 'DROP_VIEW')")
-        self.pin('cutover.exclude_runtime', self.sql(query, 'cutover.sql'), 'user_email != @runtime_account')
-        self.pin('cutover.audit_principal', self.sql(query, 'cutover.sql'), 'user_email IN (@operator_account, @runtime_account)')
-        self.pin('cutover.covered_interval', query, 'covered interval')
-        q6 = self.scope(doc, '**Q6, reporting versus marts.**', '## Rollback appendix')
-        self.pin('reporting.reconciliation_recipe', q6,
-                 'Run after publication through the labelled, capped runner above, as the recorded operator.')
-        self.pin('reporting.all_eight', q6,
-                 'Repeat the pattern for all eight reporting tables, taking the exact source, grouping, additive columns and cohort inclusion predicates from `src/pmax_pack/sql/reporting/publish_reporting.sql`;')
-        self.pin('reporting.source_sql', self.sql(q6, 'reporting.sql'), 'FROM `PROJECT.MARTS.mart_campaign_truth`')
-        self.pin('reporting.target_sql', self.sql(q6, 'reporting.sql'), 'FROM `PROJECT.REPORTING.campaign_truth`')
-        self.pin('reporting.full_join', self.sql(q6, 'reporting.sql'), 'FROM expected AS e FULL OUTER JOIN actual AS a USING (date)')
-        self.pin('reporting.absolute_tolerance', q6,
-                 '--parameter="absolute_tolerance:FLOAT64:$ABSOLUTE_TOLERANCE"')
-        self.pin('reporting.relative_tolerance', q6,
-                 '--parameter="relative_tolerance:FLOAT64:$RELATIVE_TOLERANCE"')
-        q6_sql = self.sql(q6, 'reporting.sql')
-        for field in ('conversions', 'conversions_value', 'all_conversions',
-                      'all_conversions_value'):
-            self.pin('reporting.null_mismatch.' + field, q6_sql,
-                     f'(e.{field} IS NULL) != (a.{field} IS NULL)')
-            self.pin('reporting.tolerance.' + field, q6_sql,
-                     f'ABS(e.{field} - a.{field}) > @absolute_tolerance + '
-                     f'@relative_tolerance * GREATEST(ABS(e.{field}), ABS(a.{field}))')
-            self.absent('reporting.no_exact_float.' + field, q6_sql,
-                        f'e.{field} IS DISTINCT FROM a.{field}')
-        self.pin('evidence.public_count_only', doc,
-                 'Operator-written evidence records principals by count and role, never by address; the config generation identifies the editor list.')
-
-    def test_paused_morning_duty_and_offboarding_order(self):
-        doc = self.document('RUNBOOK.md', private=True)
-        morning = self.scope(doc, '### Paused-morning duty')
-        self.pin('morning.every_day', morning, 'On every paused scheduled morning from step 0 through phase-95 resume, check PAUSED and no live lease/incomplete execution, then run:')
-        self.pin('morning.single_sitting', morning, "Step 0's config upload and pass 1 through phase 70 must happen in one sitting after that morning's scheduled run in the deployment timezone has completed.")
-        self.pin('morning.saved_config', morning, 'If phase 70 cannot finish before the next morning, re-upload the saved pre-v2.1.0 config bytes from their recorded generation before that morning, record the restored generation, run the manual execution, then re-upload the new config and record that generation before resuming pass 1.')
-        self.pin('morning.two_generations', morning, 'record the restored generation, run the manual execution, then re-upload the new config and record that generation before resuming pass 1.')
-        offboard = self.scope(doc, '### Reader-account offboarding')
-        self.ordered('offboarding.steps', offboard,
-                     ('last seven days', 'Notify or repoint', 'Disable',
-                      'token mint and a chart refresh fail',
-                      'Remove the reporting dataset access entry and bindings', '30-day hold'))
-        self.pin('offboarding.disabled_readback', offboard, "--format='value(disabled)'")
-        self.pin('offboarding.disabled_reason', offboard, "The token-mint failure must name the disabled account in the private scratch result; a failure caused only by the operator's expired Token Creator grant is not proof.")
-        incident = self.scope(doc, '### Incident checkpoint reset and deletion boundary')
-        self.pin('checkpoint.wait_buffer', incident,
-                 'Wait until `tables.get` shows no `streamingBuffer` on `load_checkpoints`, then re-run the same reset:')
-
-    def test_public_operations_recovery_contract(self):
-        doc = self.document('docs/operations.md')
-        scopes = {
-            'checkpoint': '## History checkpoints',
-            'observe': '## Daily execution and failure handling',
-            'publish': '## Rebuild and publish controls',
-            'detector': '## Credential-flip detector',
-            'incident': '## Incident deletion and recovery',
-            'budget': '## Runtime budget and query cost',
-        }
-        for name, needle in (
-            ('checkpoint.hash', 'The checkpoint hash contains only the family A, B and C query texts plus the Google Ads API version.'),
-            ('checkpoint.start_independent', 'Neither an explicit start_date nor the omitted-start default enters the hash.'),
-            ('observe.deployment_timezone', 'Deployments require timezone_override; the observe stage uses that timezone.'),
-            ('checkpoint.backfill_lease', 'Backfill acquires the shared run lease mode, so it cannot overlap another holder of the pipeline lease.'),
-            ('observe.deadline', 'Complete the observe stage before midnight in the deployment timezone.'),
-            ('observe.selection', 'Its rows stay in the append-only log, and the pack selects the lexically greatest run ID among successful observe stages for that account and observed date.'),
-            ('publish.guard', 'A real rebuild refuses to replace a newer reporting generation unless --allow-older-as-of is supplied.'),
-            ('publish.dry_guard', 'In a dry run the older-as-of publish guard is recorded as not evaluated (dry run), so an older-date refusal appears only on a real run.'),
-            ('detector.cadence', 'Run the credential-flip detector in the Go/No-Go after-invariants, every Monday after the scheduled run, and after editor or data-source changes.'),
-            ('detector.identity', 'Audit labels exempt only the recorded operator or runtime principal with both app=pmax and stage=audit; labels on another principal never authorize it.'),
-            ('incident.observations', 'Delete the approved observed_date partitions together with their Avro copies.'),
-            ('incident.outside_window', 'Reset the approved account/month checkpoint, supervise backfill to re-land the chunk, then rebuild with --window-start covering those dates.'),
-            ('incident.in_window', '| Click days inside the re-pull window | They cannot be durably removed while the account remains configured.'),
-            ('incident.no_mid_ladder', 'Incident deletion is operator-owned and never runs mid-ladder.'),
-            ('incident.case2_observation_rows', 'Delete the reviewed range from every click-day table and copy, including observation rows for those click dates.'),
-            ('incident.case_pair', 'Always perform the observation/Avro case for the affected history.'),
-            ('incident.re_record', 'After deletion, re-record the active observation-before.json using the phase-25 query against the raw dataset and record the deletion and new triple in the incident record.'),
-            ('incident.no_erasure', 'Do not claim immediate physical erasure.'),
-            ('incident.retention', 'After a deletion, BigQuery keeps the data recoverable for the effective time-travel window, from two to seven days, followed by seven more days of fail-safe retention.'),
-            ('checkpoint.buffer', 'If load_checkpoints has a streaming buffer, reset refuses before deleting anything.'),
-            ('budget.parents', 'Excluding child jobs makes the submission count comparable and avoids counting a script and its statements twice.'),
-        ):
-            heading = '## Incident deletion and recovery' if name == 'checkpoint.buffer' else scopes[name.split('.')[0]]
-            self.pin('operations.' + name, self.scope(doc, heading).replace('`', ''), needle)
-        self.pin('operations.budget.parents.sql', self.sql(self.scope(doc, scopes['budget']), 'operations.budget.sql'), 'AND parent_job_id IS NULL')
-        protection = self.scope(doc, '## Identities, credentials and data protection')
-        for name, needle in (
-            ('fields', 'The pack extracts aggregate advertising performance and entity configuration, including account and advertising-entity IDs; it does not extract end-user identifiers.'),
-            ('principals', 'The permitted data principals are the runtime service account, the named operator, and the dedicated Looker service account on reporting only.'),
-            ('sharing', "Share reports with named users or the client's domain, never link sharing."),
-            ('audit', "Data Access audit logs identify the principal for successful reads and remain available for the log bucket's configured retention period, normally 30 days for the default bucket."),
-            ('expiry', 'Automatic partition expiry produces no `TableDataChange` entry in this per-principal trail; inspect partition metadata to prove retention.'),
-            ('avro', "Observation Avro copies under `observations/<account>/<observed_date>/` are outside the report bucket's lifecycle."),
-            ('quota', 'The per-user daily query quota bounds Looker queries only under on-demand pricing.'),
-        ):
-            self.pin('operations.protection.' + name, protection, needle)
-        offboarding = self.scope(doc, '### Reader-account offboarding')
-        self.pin('operations.protection.revocation', offboarding, 'Remove the reporting dataset access entry and bindings: every listed service-agent Token Creator binding, every operator probe binding including stale conditions, and every editor Service Account User binding.')
-        self.absent('operations.retired_hash', doc, 'default-90d')
-        self.absent('operations.retired_dry_source', doc, 'dry_run_config_fallback')
-
-    def retention_provenance(self, name, private=False):
-        doc = self.document(name, private=private)
-        self.pin('retention.recorded_provenance.' + name, doc,
-                 'The retention record carries `time_travel_hours` and '
-                 '`time_travel_hours_source` for raw and marts, including each attempt.')
-        self.pin('retention.machine_identity.' + name, doc,
-                 'Before invoking retention, the ladder verifies the ADC user principal '
-                 'against the CLI account through tokeninfo and refuses a mismatch '
-                 'or an unavailable verified principal.')
-
-    def test_public_retention_record_and_operator_check_provenance(self):
-        self.retention_provenance('docs/migrations/v2.1.0.md')
-
-    def test_private_retention_record_and_operator_check_provenance(self):
-        self.retention_provenance('RUNBOOK.md', private=True)
-
-    def incident_baseline(self, name, heading, private=False):
-        doc = self.scope(self.document(name, private=private), heading)
-        for rule, needle in (
-            ('preserve', 'An incident never edits or lowers a preserved per-generation pass baseline.'),
-            ('abandon', "If an unfinished generation's preserved pass-1 baseline predates the deletion, abandon that generation and never resume it."),
-            ('fresh', 'A fresh generation may reuse the same reviewed image digest; phase 25 captures its own generation-bound pass-1 baseline and the phase-95 observation gate reads that path from the validated continuation record.'),
-            ('build', '`PMAX_FORCE_BUILD=1` with `PMAX_IMAGE_REF` unset starts a build and a generation; it does not guarantee a new digest.'),
-            ('collision', 'If the same generation already has a conflicting preserved pass baseline, stop; never delete or lower prior evidence, including baselines from earlier generations.'),
-        ):
-            self.pin('incident.baseline.' + rule + '.' + name, doc, needle)
-
-    def test_public_incident_deletion_starts_a_fresh_baseline(self):
-        self.incident_baseline('docs/operations.md', '## Incident deletion and recovery')
-        self.incident_baseline('docs/migrations/v2.1.0.md', '### Guard: resume')
-
-    def test_private_incident_deletion_starts_a_fresh_baseline(self):
-        self.incident_baseline('RUNBOOK.md', '### Incident checkpoint reset and deletion boundary', private=True)
-
-    def detector_positive_controls(self, name, heading, private=False):
-        doc = self.scope(self.document(name, private=private), heading)
-        for rule, needle in (
-            ('logging', 'Verify BigQuery DATA_READ audit logging is enabled for the project with no exemptedMembers.'),
-            ('sink', 'Verify the log sink delivers these reads to the bucket queried.'),
-            ('positive', 'Require at least one positive matched Looker or runtime read in the interval.'),
-            ('inconclusive', 'Zero unexplained readers without that positive control is inconclusive, not a pass.'),
-        ):
-            self.pin('detector.control.' + rule + '.' + name, doc.replace('`', ''), needle)
-
-    def test_public_detector_positive_controls(self):
-        self.detector_positive_controls('docs/operations.md', '## Credential-flip detector')
-        self.detector_positive_controls('docs/migrations/v2.1.0.md', '## Go/No-Go and after-invariants')
-
-    def test_private_detector_positive_controls(self):
-        self.detector_positive_controls('RUNBOOK.md', '### Weekly credential-flip detector', private=True)
-
-    def test_public_operations_editor_credential_fallback(self):
-        doc = self.document('docs/operations.md')
-        self.pin('operations.editor.credential_fallback',
-                 self.scope(doc, '## Identities, credentials and data protection'),
-                 "Editing a service-account data source without `actAs` switches it to the editor's personal credentials.")
-
-    def test_public_looker_editor_credential_fallback(self):
-        doc = self.document('docs/looker.md')
-        self.pin('looker.editor.credential_fallback',
-                 self.scope(doc, '## Share, hand over, and revoke'),
-                 "Editing a service-account data source without `actAs` switches it to the editor's personal credentials.")
-
-    def test_public_bootstrap_inputs(self):
-        doc = self.document('deploy/iam.md')
-        section = self.scope(doc, '## Bootstrap inputs')
-        block = re.search(r'```bash\n(.*?)\n```', section, re.S)
-        self.assertIsNotNone(block, 'bootstrap shell block')
-        for variable in ('PMAX_DEPLOYER_MEMBER', 'PMAX_OPERATOR_MEMBER',
-                         'PMAX_GITHUB_REPOSITORY_ID', 'PMAX_GITHUB_OWNER_ID',
-                         'PMAX_OAUTH_PUBLISHING_STATUS'):
-            self.pin('bootstrap.' + variable, block.group(1), 'export ' + variable + '=')
-        self.pin('bootstrap.oauth_publishing_values', section,
-                 '`production` for user type External with publishing status In production, '
-                 'or `internal` for user type Internal, which has no publishing status')
-
-    def test_public_quota_billed_byte_basis(self):
-        doc = self.document('deploy/iam.md')
-        quota = self.scope(doc, '### Measure and prove the query quota')
-        self.pin('quota.billed_basis', quota,
-                 'Size `PMAX_CI_DAILY_QUERY_QUOTA_MIB` from billed bytes; processed bytes are diagnostic only.')
-        self.pin('quota.rate_normalization', quota,
-                 'For higher-rate operations, reconcile the rate-normalized usage in Quotas & System Limits before choosing the allowance.')
-        self.pin('quota.billed_sql', self.sql(quota, 'quota.sql'),
-                 'CAST(CEIL(SUM(total_bytes_billed) / 1048576.0) AS INT64) AS measured_mib')
-
-    def test_public_looker_sharing_and_asset_counting(self):
-        doc = self.document('docs/looker.md')
-        self.pin('looker.sharing', self.scope(doc, '## Share, hand over, and revoke'),
-                 "Share reports with named users or the client's domain, never link sharing.")
-        self.pin('looker.cohort_asset.counting', self.scope(doc, '### `pmax_reporting.cohort_asset`'),
-                 "Counting filter: `cohort_counting = 'arp_calendar'`; apply the cohort filters")
-
-
-if __name__ == '__main__':
-    unittest.main(argv=['u17'], verbosity=2)
-PY_U17
-[[ "${PMAX_DOCS_ONLY:-0}" != 1 && "${U17_DOCS_ONLY:-0}" != 1 ]] || exit 0
+# Document pins: tests/unit/test_deploy_documents.py.
 
 uv run python - "$ROOT" <<'PY_ALERT_IMAGE'
 from pathlib import Path
@@ -1203,6 +68,8 @@ import yaml
 from pmax_pack.config import load_config
 
 root, base = map(Path, sys.argv[1:])
+sys.path.insert(0, str(root / 'deploy/lib'))
+import rollback_release  # noqa: E402
 
 
 class MigrationRetentionDeployTests(unittest.TestCase):
@@ -1288,16 +155,65 @@ if command == 'uv':
                 return [{'table_name': table.rsplit('.', 1)[-1], 'option_name': 'partition_expiration_days',
                          'option_value': value} for table, value in options.items()
                         if table.rsplit('.', 1)[0] == dataset]
-            if 'SCHEMATA_OPTIONS' in sql:
-                return [{'schema_name': name, 'option_name': 'max_time_travel_hours', 'option_value': hours}
-                        for name, hours in [('pmax_raw', 48), ('pmax_marts', 72)]]
             if sql.startswith('ALTER TABLE'):
                 table, value = re.search(r'ALTER TABLE `([^`]+)` SET OPTIONS \(partition_expiration_days = (NULL|\d+)\)', sql).groups()
                 options[table] = None if value == 'NULL' else int(value)
                 state_path.write_text(json.dumps(options))
                 return []
             raise AssertionError('unexpected retention SQL: ' + sql)
-        with patch.object(cli, '_load_runtime_dependencies', return_value=SimpleNamespace(config=config, bq_client=object())), patch.object(retention, '_query', side_effect=query):
+        class DatasetClient:
+            # get_dataset metadata: time travel set on raw and marts only.
+            def get_dataset(self, dataset):
+                from google.cloud.bigquery import Dataset
+                project, name = dataset.split('.')
+                hours = {'pmax_raw': '48', 'pmax_marts': '72'}.get(name)
+                resource = {'datasetReference': {'projectId': project, 'datasetId': name}}
+                if hours: resource['maxTimeTravelHours'] = hours
+                return Dataset.from_api_repr(resource)
+        class LeaseBucket:
+            # No lease object: the ladder's idle check already refused a live one.
+            def blob(self, name):
+                from google.api_core.exceptions import NotFound
+                def missing(*a, **k): raise NotFound(name)
+                return SimpleNamespace(download_as_text=missing)
+        storage = SimpleNamespace(bucket=lambda name: LeaseBucket())
+        # A live apply verifies the operator's user ADC and reads the Scheduler
+        # and the executions itself, at the moment of mutation. The ladder's
+        # gcloud fake already answered PAUSED and settled; python_scheduler and
+        # python_execution model a change between the two looks.
+        from google.oauth2.credentials import Credentials
+        def log_read(name, args):
+            with open(os.environ['U11_LOG'], 'a') as f:
+                f.write(json.dumps({'command': name, 'args': args}) + '\n')
+        def tokeninfo(url, data=None, timeout=None, allow_redirects=None):
+            assert url == 'https://oauth2.googleapis.com/tokeninfo' and data == [('access_token', 'TEST_ADC_TOKEN_NEVER_PRINT')]
+            assert allow_redirects is False
+            log_read('apply_tokeninfo', [])
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None,
+                                   json=lambda: {'email': 'operator@example.test', 'email_verified': 'true'})
+        class Answer:
+            def __init__(self, body): self.status_code, self.body = 200, body
+            def json(self): return self.body
+        class IdleSession:
+            def get(self, url, params=None, timeout=None, allow_redirects=None):
+                assert allow_redirects is False
+                log_read('idle_read', [url, json.dumps(params or {}, sort_keys=True)])
+                if 'cloudscheduler.googleapis.com' in url:
+                    return Answer({'state': 'ENABLED' if fault == 'python_scheduler' else 'PAUSED'})
+                if (params or {}).get('pageToken') == 'page-1':
+                    return Answer({'executions': [{'name': 'late'} if fault == 'python_execution'
+                                                  else {'name': 'old', 'completionTime': '2026-09-17T01:00:00Z'}]})
+                return Answer({'executions': [{'name': 'done', 'completionTime': '2026-09-18T01:00:00Z'}],
+                               'nextPageToken': 'page-1'})
+            def close(self): pass
+        def session(credentials):
+            assert credentials.quota_project_id == config.deployment.project
+            return IdleSession()
+        with patch.object(cli, '_load_runtime_dependencies', return_value=SimpleNamespace(config=config, bq_client=DatasetClient(), storage_client=storage)), patch.object(retention, '_query', side_effect=query), \
+                patch('google.auth.default', return_value=(Credentials('TEST_ADC_TOKEN_NEVER_PRINT'), None)), \
+                patch.object(Credentials, 'refresh', lambda self, request: None), \
+                patch('requests.post', side_effect=tokeninfo), \
+                patch.object(retention, '_authorized_session', side_effect=session, create=True):
             sys.exit(cli.main(command_args))
     if args[:3] == ['run', 'python', '-']:
         import subprocess
@@ -1315,7 +231,8 @@ google.auth.default = lambda **kw: (Credentials("TEST_ADC_TOKEN_NEVER_PRINT"), N
 Credentials.refresh = lambda self, request: None
 def tokeninfo(url, **kwargs):
     assert url == "https://oauth2.googleapis.com/tokeninfo"
-    assert kwargs["params"] == [("access_token", "TEST_ADC_TOKEN_NEVER_PRINT")]
+    assert kwargs["data"] == [("access_token", "TEST_ADC_TOKEN_NEVER_PRINT")]
+    assert kwargs["allow_redirects"] is False
     assert 0 < kwargs["timeout"] <= 30
     with open(os.environ["U11_LOG"], "a") as stream:
         stream.write(json.dumps({"command":"adc_tokeninfo", "args":[]}) + "\\n")
@@ -1325,10 +242,31 @@ def tokeninfo(url, **kwargs):
     if fault == "adc_missing_email": data.pop("email")
     if fault == "adc_unverified_email": data["email_verified"] = "false"
     if fault == "adc_service_email": data["email"] = "runtime@fixture.iam.gserviceaccount.com"
-    return Mock(json=lambda: data, raise_for_status=lambda: None)
-requests.get = tokeninfo
+    return Mock(status_code=200, json=lambda: data, raise_for_status=lambda: None)
+requests.post = tokeninfo
 """
             code = prelude + '\nexec(compile(' + repr(code) + ', "<adc-check>", "exec"))'
+        if '# MIGRATION_DRY_CLIENT' in code:
+            prelude = """
+import json, os
+from google.cloud import bigquery
+class FakeDryJob:
+    errors = None
+class FakeDryClient:
+    def __init__(self, project=None, location=None):
+        with open(os.environ["U11_LOG"], "a") as stream:
+            stream.write(json.dumps({"command": "bq_client", "args": [project, location]}) + "\\n")
+    def query(self, sql, job_config=None):
+        with open(os.environ["U11_LOG"], "a") as stream:
+            stream.write(json.dumps({"command": "bq_dry", "args": [sql], "dry_run": job_config.dry_run,
+                "cap": job_config.maximum_bytes_billed, "labels": job_config.labels,
+                "params": sorted(p.name for p in job_config.query_parameters)}) + "\\n")
+        if os.environ.get("U11_FAULT") == "dry_invalid":
+            raise RuntimeError("400 injected dry-run validation error")
+        return FakeDryJob()
+bigquery.Client = FakeDryClient
+"""
+            code = prelude + '\nexec(compile(' + repr(code) + ', "<migration-dry>", "exec"))'
         if fault == 'submission_write' and '".submission-"' in code:
             prelude = """
 from pathlib import Path
@@ -1345,6 +283,8 @@ Path.open = fail_submission_write
 if command == 'git':
     if len(args) == 4 and args[0] == '-C' and args[2:] == ['rev-parse', 'HEAD']:
         print(('c' if fault == 'wrong_anchor' else 'b' if fault == 'public_anchor' else 'a') * 40); sys.exit(0)
+    if len(args) == 4 and args[0] == '-C' and args[2:] == ['rev-parse', 'HEAD:./']:
+        print('d' * 40); sys.exit(0)
     if args[2:] == ['status', '--porcelain', '--untracked-files=all']:
         paths = {'anchor_tracked': ' M README.md',
                  'anchor_untracked_src': '?? src/pmax_pack/injected.py',
@@ -1355,10 +295,21 @@ if command == 'git':
         sys.exit(0)
     sys.exit(2)
 if command == 'gcloud':
-    if args[:3] == ['config', 'get-value', 'account']:
+    if args[:3] == ['config', 'get', 'account']:
         print('runtime@fixture.iam.gserviceaccount.com' if fault == 'adc_service_email' else os.environ['RUNTIME_SA'] if fault == 'runtime_operator' else ('' if fault == 'empty_operator' else 'operator@example.test'))
-    elif args[:4] == ['alpha', 'monitoring', 'policies', 'list']: print('test-policy')
-    elif args[:4] == ['alpha', 'monitoring', 'policies', 'update']: pass
+    elif args[:3] == ['monitoring', 'policies', 'list']:
+        # A first deploy has no missed-run policy yet: the phase must create it.
+        # value(name,enabled) answers as gcloud prints it: the name, a tab, then
+        # True or False, or nothing when the API left the field unset.
+        name = '' if fault == 'success_metric_missing' and 'missed daily run' in text else 'test-policy'
+        if name and 'value(name,enabled)' in text:
+            name += '\t' + {'missed_policy_disabled': 'False', 'missed_policy_unset': ''}.get(fault, 'True')
+        print(name)
+    elif args[:3] in (['monitoring', 'policies', 'update'], ['monitoring', 'policies', 'create']): pass
+    elif args[:3] == ['logging', 'metrics', 'describe']:
+        if fault == 'success_metric_missing':
+            print('ERROR: (gcloud.logging.metrics.describe) NOT_FOUND: metric does not exist', file=sys.stderr); sys.exit(1)
+    elif args[:3] in (['logging', 'metrics', 'create'], ['logging', 'metrics', 'update']): pass
     elif args[:3] == ['run', 'jobs', 'execute']:
         if fault == 'alert_submit_error': sys.exit(1)
         print('failed-probe-execution')
@@ -1368,7 +319,7 @@ if command == 'gcloud':
         elif fault == 'alert_no_failed_tasks': print('2026-09-18T01:00:00Z\t0\t0')
         elif fault == 'alert_succeeded': print('2026-09-18T01:00:00Z\t1\t0')
         else: print('2026-09-18T01:00:00Z\t\t1')
-    elif args[:3] in (['scheduler', 'jobs', 'resume'], ['scheduler', 'jobs', 'pause']): pass
+    elif args[:3] in (['scheduler', 'jobs', 'resume'], ['scheduler', 'jobs', 'pause'], ['scheduler', 'jobs', 'update']): pass
     elif args[:4] == ['artifacts', 'docker', 'images', 'describe']: print('sha256:current')
     elif args[:2] == ['projects', 'describe']:
         print('1' if 'projectNumber' in text else 'pmax')
@@ -1380,6 +331,15 @@ if command == 'gcloud':
     elif args[:3] == ['run', 'jobs', 'describe']:
         if os.environ.get('UPGRADE') == '0': sys.exit(1)
         print(os.environ['IMAGE_REF'] if 'containers[0].image' in text else 'pmax-pack-daily')
+    elif args[:2] == ['services', 'list']:
+        # Phase 00 reads the enabled services before it lists jobs.
+        if fault == 'services_list_fail':
+            print('ERROR: (gcloud.services.list) PERMISSION_DENIED', file=sys.stderr); sys.exit(1)
+        if fault != 'run_api_disabled': print('run.googleapis.com')
+    elif args[:3] == ['run', 'jobs', 'list']:
+        if fault == 'run_api_disabled':
+            print('ERROR: (gcloud.run.jobs.list) Cloud Run Admin API has not been used', file=sys.stderr); sys.exit(1)
+        if os.environ.get('UPGRADE') != '0' or fault.startswith('resume_'): print('pmax-pack-daily')
     elif args[:2] == ['storage', 'cp']:
         remote = Path(os.environ['U11_REMOTE_CONFIG'])
         if args[2].startswith('gs://'):
@@ -1392,6 +352,10 @@ if command == 'gcloud':
             if fault in ('lease', 'expired_lease', 'lease_malformed', 'lease_execution'): print('{"generation":"7"}')
             elif fault == 'lease_unreadable': print('permission denied', file=sys.stderr); sys.exit(1)
             else: print('ERROR: 404 NotFoundException', file=sys.stderr); sys.exit(1)
+        elif fault == 'resume_config_absent':
+            print('ERROR: 404 NotFoundException: config object not found', file=sys.stderr); sys.exit(1)
+        elif fault == 'resume_config_unreadable':
+            print('ERROR: 403 permission denied', file=sys.stderr); sys.exit(1)
         else:
             if fault == 'config_generation_drift':
                 calls = [json.loads(line) for line in Path(os.environ['U11_LOG']).read_text().splitlines()]
@@ -1426,6 +390,13 @@ if command == 'gcloud':
     sys.exit(0)
 if command == 'bq':
     if 'query' not in args: sys.exit(2)
+    import re
+    cleared = re.findall(r'ALTER TABLE IF EXISTS `([^`]+)` SET OPTIONS \(partition_expiration_days = NULL\)', text)
+    if cleared:
+        state_path = Path(os.environ['U11_STATE'])
+        options = json.loads(state_path.read_text())
+        options.update({table: None for table in cleared if table in options})
+        state_path.write_text(json.dumps(options))
     if 'SELECT run_id, status' in text:
         print(json.dumps([{'run_id': 'ldo-fixture', 'status': 'SUCCESS'}, {'run_id': 'ldc-fixture', 'status': 'SUCCESS' if fault == 'skipped_status' else 'SKIPPED'}]))
     elif 'raw_observations' in text:
@@ -1440,9 +411,15 @@ sys.exit(2)
             path.write_text(f'#!{sys.executable}\n' + shim)
             path.chmod(0o755)
 
+    RETENTION_IMAGE = 'europe-west1-docker.pkg.dev/test-pmax-project/pmax-pack/pmax-pack@sha256:' + 'c' * 64
+    RETENTION_KEY = 'sha256-' + 'c' * 64
+
     def run_phase(self, phase, extra='', **values):
         # Only standalone post-phase-25 alert/resume cases supply a generation.
         defaults = {'LADDER_GENERATION': 'f'*32} if phase in ('90-alert.sh', '95-resume.sh') else {}
+        # A live retention apply refuses an image without a full sha256 digest.
+        if phase in ('68-migration.sh', '89-retention.sh'):
+            defaults['IMAGE_REF'] = self.RETENTION_IMAGE
         env = {**self.env, **defaults, **values}
         # Each isolated invocation models a driver run with its own scratch directory.
         Path(env['WORK_DIR']).mkdir(exist_ok=True)
@@ -1494,12 +471,39 @@ sys.exit(2)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn('window', Path(self.env['PHASE_STATE']).read_text())
 
+    def test_phase68_adds_exactly_the_columns_the_rollback_declares(self):
+        # deploy/lib/rollback_release.py declares what this release adds, and
+        # the rehearsal and the rollback drop exactly that, so phase 68 adds
+        # exactly those columns, in that order. cohort_counting came with
+        # v2.1.0, which writes it, so a rollback to v2.1.0 keeps it.
+        result = self.run_phase('68-migration.sh', PLAN='1', PMAX_MIGRATION_REVIEWED='0')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        roles = {'pmax_marts': 'marts', 'pmax_raw': 'raw'}
+        added = [(roles[dataset], table, column, kind) for dataset, table, column, kind in re.findall(
+            r'ALTER TABLE `test-pmax-project\.(\w+)\.(\w+)` ADD COLUMN IF NOT EXISTS (\w+) (\w+);',
+            result.stdout.replace('\\', ''))]
+        self.assertEqual(tuple(row for row in added if row[2] != 'cohort_counting'),
+                         rollback_release.ADDED_COLUMNS)
+        self.assertEqual(sum(row[2] == 'cohort_counting' for row in added), 6)
+
     def test_phase68_plan_prints_migration_before_live_marts_dry_run(self):
         result = self.run_phase('68-migration.sh', PLAN='1', PMAX_MIGRATION_REVIEWED='0')
         self.assertEqual(result.returncode, 0, result.stdout)
         text = result.stdout.replace('\\', '')
         self.assertEqual(text.count('DROP VIEW IF EXISTS'), 8)
         self.assertEqual(text.count('ADD COLUMN IF NOT EXISTS cohort_counting'), 6)
+        for statement in ('`test-pmax-project.pmax_marts.int_entities_conversion_action` ADD COLUMN IF NOT EXISTS primary_for_goal BOOL',
+                          '`test-pmax-project.pmax_marts.int_lookback_windows` ADD COLUMN IF NOT EXISTS window_source STRING',
+                          '`test-pmax-project.pmax_raw.entities_conversion_action` ADD COLUMN IF NOT EXISTS primary_for_goal BOOL'):
+            self.assertEqual(text.count(statement), 1, statement)
+            self.assertLess(text.index(statement), text.index('--target-dataset pmax_marts --dry-run'))
+            self.assertLess(text.index(statement), text.index('PLAN  VALIDATE'))
+        self.assertEqual(len(re.findall(r'ALTER TABLE IF EXISTS `test-pmax-project\.pmax_marts\.stg_(?:volume|conv|lag)_\w+` '
+                                        r'SET OPTIONS \(partition_expiration_days = NULL\)', text)), 8)
+        for retired_mart in ('mart_asset_performance', 'mart_campaign_truth'):
+            self.assertEqual(text.count(f'ALTER TABLE IF EXISTS `test-pmax-project.pmax_marts.{retired_mart}` '
+                                        'SET OPTIONS (partition_expiration_days = NULL)'), 1)
+        self.assertNotIn('stg_entities', text)
         self.assertIn('--target-dataset pmax_marts --dry-run', text)
         self.assertGreater(text.index('--dry-run'), text.rindex('CREATE TABLE'))
         self.assertFalse(any(c['command'] in ('gcloud', 'bq') or
@@ -1514,12 +518,18 @@ sys.exit(2)
         self.env['PMAX_RETENTION_CONFIRMED'] = 'never' if mode == 'incremental' else '91'
 
     def rehearsal(self, **updates):
-        path = self.work / 'deployments' / self.env['PROJECT'] / 'rehearsal-evidence-sha256-current.json'
+        """Phase 88's passed rehearsal and phase 85's validated review."""
+        directory = self.work / 'deployments' / self.env['PROJECT']
+        path = directory / f'rehearsal-evidence-{self.RETENTION_KEY}.json'
         path.parent.mkdir(parents=True, exist_ok=True)
+        (directory / f'signed-review-validation-{self.RETENTION_KEY}.json').write_text(json.dumps({
+            'validated': True, 'decision': 'GO', 'image_digest': self.RETENTION_IMAGE,
+            'run_id': 'first-run-fixture'}))
         path.write_text(json.dumps({
-            'image_digest': self.env['IMAGE_REF'], 'rehearsal_passed': True,
+            'image_digest': self.RETENTION_IMAGE, 'rehearsal_passed': True,
             'option_map_asserted': True, 'never_expire_asserted': True,
-            'cohort_counting_restored': True, 'anchor_scripts_passed': True,
+            'anchor_rebuild_passed': True, 'twin_restored': True, 'anchor_hard_failures': 0,
+            'anchor_report_uri': 'gs://test-report-bucket/reports/test-pmax-project/rebuild.md',
             'anchor_rehearsal_applicable': True, 'anchor_source_commit': 'a' * 40,
             'anchor_digest': 'test-image@sha256:anchor', 'anchor_source_kind': 'private',
             'looker_probes_passed': True, 'confirmed_value': self.env['PMAX_RETENTION_CONFIRMED'],
@@ -1587,18 +597,59 @@ sys.exit(2)
         self.run_phase('68-migration.sh', U11_FAULT='scheduler', PMAX_MIGRATION_REVIEWED='0')
         self.assertFalse(any(c['args'][:3] == ['storage', 'objects', 'describe'] for c in self.calls()))
 
+    def test_phase68_follows_a_non_eu_bigquery_location(self):
+        # Finding 4: the script job, the reporting DDL and the dry-run client
+        # all use deployment.bigquery_location, never a fixed EU.
+        import yaml
+        config = self.work / 'us-config.yaml'
+        document = yaml.safe_load(self.config.read_text())
+        document['deployment']['bigquery_location'] = 'us-east4'
+        config.write_text(yaml.safe_dump(document, sort_keys=False))
+        result = self.run_phase('68-migration.sh', U11_FAULT='expired_lease', U11_CONFIG=str(config),
+                                CONFIG_LOCAL=str(config), BIGQUERY_LOCATION='us-east4')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        queries = [c['args'] for c in self.calls() if c['command'] == 'bq']
+        self.assertEqual(len(queries), 9)
+        for args in queries:
+            self.assertIn('--location=us-east4', args)
+            self.assertIn('--headless=true', args)
+            self.assertNotIn('--location=EU', args)
+        self.assertEqual([c['args'] for c in self.calls() if c['command'] == 'bq_client'],
+                         [['test-pmax-project', 'us-east4']])
+
     def test_post68_dry_run_covers_every_cohort_and_publish_insert(self):
         result = self.run_phase('68-migration.sh', U11_FAULT='expired_lease')
         self.assertEqual(result.returncode, 0, result.stdout)
         queries = [c['args'] for c in self.calls() if c['command'] == 'bq']
-        live = [args[-1] for args in queries if not any(a.startswith('--dry_run') for a in args)]
-        dry = [args[-1] for args in queries if any(a.startswith('--dry_run') for a in args)]
-        self.assertEqual(sum('DROP VIEW IF EXISTS' in sql for sql in live), 8)
-        self.assertEqual(sum('ADD COLUMN IF NOT EXISTS cohort_counting' in sql for sql in live), 6)
-        self.assertEqual(sum('CREATE TABLE' in sql for sql in live), 8)
-        first_dry = next(i for i, args in enumerate(queries) if any(a.startswith('--dry_run') for a in args))
-        self.assertEqual(first_dry, 22)
+        live = [args[-1] for args in queries]
+        self.assertFalse(any(a.startswith('--dry_run') for args in queries for a in args))
+        # The fixed inventory is one script job, then the eight reporting DDL.
+        self.assertEqual(len(live), 9)
+        script = live[0]
+        self.assertEqual(script.count('DROP VIEW IF EXISTS'), 8)
+        self.assertEqual(script.count('ADD COLUMN IF NOT EXISTS cohort_counting'), 6)
+        self.assertEqual(script.count('ADD COLUMN IF NOT EXISTS primary_for_goal BOOL'), 2)
+        self.assertEqual(script.count('ADD COLUMN IF NOT EXISTS window_source STRING'), 1)
+        self.assertEqual(script.count('SET OPTIONS (partition_expiration_days = NULL)'), 10)
+        self.assertEqual(len([s for s in script.split(';') if s.strip()]), 27)
+        self.assertEqual(sum('CREATE TABLE' in sql for sql in live[1:]), 8)
         self.assertTrue(all(any(a.startswith('--maximum_bytes_billed=') for a in args) for args in queries))
+        # Every per-statement dry run goes through one client in one process,
+        # after the live DDL and with its cap, labels and parameters.
+        calls = self.calls()
+        self.assertEqual([c['args'] for c in calls if c['command'] == 'bq_client'], [['test-pmax-project', 'EU']])
+        dry_calls = [c for c in calls if c['command'] == 'bq_dry']
+        dry = [c['args'][0] for c in dry_calls]
+        self.assertGreater(len(dry), 14)
+        last_live = max(i for i, c in enumerate(calls) if c['command'] == 'bq')
+        self.assertTrue(all(i > last_live for i, c in enumerate(calls) if c['command'] == 'bq_dry'))
+        for call in dry_calls:
+            self.assertIs(call['dry_run'], True)
+            self.assertIsInstance(call['cap'], int)
+            self.assertEqual({k: call['labels'][k] for k in ('app', 'env', 'stage')},
+                             {'app': 'pmax', 'env': 'prod', 'stage': 'ladder-68'})
+            self.assertRegex(call['labels']['run_id'], r'^[a-z0-9_-]+$')
+            self.assertEqual(call['params'], sorted(p for p in ('as_of', 'run_id') if '@' + p in call['args'][0]))
         self.assertFalse(any('CREATE TEMP TABLE' in sql for sql in dry))
         cohorts = set()
         reporting = set()
@@ -1614,6 +665,10 @@ sys.exit(2)
         from pmax_pack.runner import load_manifest
         for step in load_manifest(cli._MANIFEST_PATH).steps:
             self.assertIn(f'VALIDATE  {step.name} statement ', result.stdout)
+        # One dry run per announced statement: none is announced and skipped.
+        validated = re.findall(r'^VALIDATE  (\S+) statement (\d+)$', result.stdout, re.M)
+        self.assertEqual(len(validated), len(dry))
+        self.assertEqual(len(set(validated)), len(validated))
         cli_calls = [c for c in self.calls() if c['command'] == 'uv' and 'pmax-pack' in c['args']]
         self.assertTrue(any('rebuild' in c['args'] and '--dry-run' in c['args'] for c in cli_calls))
 
@@ -1639,7 +694,7 @@ sys.exit(2)
         for table in targets:
             self.assertTrue(any(table in sql and '= NULL' in sql for sql in alters))
             self.assertIn(f'`{table}` SET OPTIONS (partition_expiration_days = NULL)', result.stdout)
-        path = self.work / 'deployments' / self.env['PROJECT'] / 'migration-sha256-current.json'
+        path = self.work / 'deployments' / self.env['PROJECT'] / f'migration-{self.RETENTION_KEY}.json'
         record = json.loads(path.read_text())
         self.assertEqual({r['table'] for r in record['original_inventory']}, set(targets))
         # The exact metadata snapshots drive the same expiration query in
@@ -1665,7 +720,19 @@ sys.exit(2)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse(any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
                              for c in self.calls()))
-        self.assertNotIn('SET OPTIONS (partition_expiration_days = NULL)', result.stdout)
+        for table in targets:
+            self.assertNotIn(f'`{table}` SET OPTIONS', result.stdout)
+
+    def test_phase68_dry_run_error_stops_before_record(self):
+        # A statement that does not validate stops the phase: no rebuild dry
+        # run and no migration record follow it.
+        result = self.run_phase('68-migration.sh', U11_FAULT='dry_invalid')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('injected dry-run validation error', result.stdout)
+        self.assertEqual(sum(c['command'] == 'bq_dry' for c in self.calls()), 1)
+        self.assertFalse(any(c['command'] == 'uv' and 'rebuild' in c['args'] for c in self.calls()))
+        path = self.work / 'deployments' / self.env['PROJECT'] / f'migration-{self.RETENTION_KEY}.json'
+        self.assertFalse(path.exists())
 
     def test_phase89_refuses_missing_record_mismatch_lease_execution_and_protected(self):
         result = self.run_phase('89-retention.sh')
@@ -1687,12 +754,74 @@ sys.exit(2)
         self.assertFalse(any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
                              for c in self.calls()))
 
+    def test_live_apply_takes_its_own_look_at_the_scheduler_and_executions(self):
+        # The ladder's idle check passed a moment earlier; the apply reads
+        # again with the operator's credential and refuses what changed since.
+        self.rehearsal()
+        self.seed_options()
+        result = self.run_phase('89-retention.sh')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        reads = [c['args'] for c in self.calls() if c['command'] == 'idle_read']
+        self.assertEqual(len(reads), 3, 'the apply made no idle reads of its own')
+        self.assertEqual(reads[0][0], 'https://cloudscheduler.googleapis.com/v1/projects/test-pmax-project'
+                         '/locations/europe-west1/jobs/pmax-pack-daily')
+        self.assertEqual([json.loads(r[1]).get('pageToken') for r in reads[1:]], [None, 'page-1'])
+        record = json.loads((self.work / 'deployments' / self.env['PROJECT'] /
+                             f'retention-{self.RETENTION_KEY}.json').read_text())
+        attempt = record['attempts'][-1]
+        self.assertEqual((attempt.get('operator_principal'), attempt.get('scheduler_state'),
+                          attempt.get('executions_complete')), ('operator@example.test', 'PAUSED', 2))
+        self.assertEqual(attempt['retention_operator_account'], 'operator@example.test')
+        self.assertNotIn('TEST_ADC_TOKEN_NEVER_PRINT', result.stdout)
+        # Phase 89 in window mode, then phase 68's incremental clearing.
+        for storage, phase, fault, needle in (
+                ('window', '89-retention.sh', 'python_scheduler', 'requires a PAUSED Scheduler'),
+                ('window', '89-retention.sh', 'python_execution', 'running execution'),
+                ('incremental', '68-migration.sh', 'python_scheduler', 'requires a PAUSED Scheduler'),
+                ('incremental', '68-migration.sh', 'python_execution', 'running execution')):
+            with self.subTest(phase=phase, fault=fault):
+                self.set_storage(storage)
+                self.rehearsal()
+                self.seed_options()
+                self.log.write_text('')
+                result = self.run_phase(phase, U11_FAULT=fault)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(needle, result.stdout)
+                self.assertTrue(any(c['command'] == 'idle_read' for c in self.calls()))
+                self.assertFalse(any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
+                                     for c in self.calls()))
+
+    def test_phase68_clears_retired_staging_expiry_so_phase89_passes(self):
+        # A v2.1.0 click-day staging table keeps its 91-day option after it
+        # leaves the manifest; retention refuses to touch it until phase 68
+        # clears it. The nine stg_entities history tables are never altered.
+        options = json.loads(self.state.read_text())
+        retired = 'test-pmax-project.pmax_marts.stg_conv_asset'
+        retired_mart = 'test-pmax-project.pmax_marts.mart_campaign_truth'
+        history = 'test-pmax-project.pmax_marts.stg_entities_asset'
+        options.update({retired: 91, retired_mart: 91, history: None})
+        self.state.write_text(json.dumps(options))
+        self.rehearsal()
+        result = self.run_phase('89-retention.sh')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('never-expire guard', result.stdout)
+        self.assertIn(retired, result.stdout)
+        result = self.run_phase('68-migration.sh')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        options = json.loads(self.state.read_text())
+        self.assertIsNone(options[retired])
+        self.assertIsNone(options[retired_mart])
+        self.assertIn(history, options)
+        self.assertFalse(any('stg_entities' in arg for c in self.calls() if c['command'] == 'bq' for arg in c['args']))
+        result = self.run_phase('89-retention.sh')
+        self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_phase89_retry_appends_without_replacing_original_inventory_and_rollback(self):
         targets = self.seed_options()
         rehearsal = self.rehearsal()
         result = self.run_phase('89-retention.sh')
         self.assertEqual(result.returncode, 0, result.stdout)
-        path = self.work / 'deployments' / self.env['PROJECT'] / 'retention-sha256-current.json'
+        path = self.work / 'deployments' / self.env['PROJECT'] / f'retention-{self.RETENTION_KEY}.json'
         first = json.loads(path.read_text())
         self.assertEqual([r['table'] for r in first['original_inventory']], targets)
         self.assertEqual(first['confirmed_value'], '91')
@@ -1724,10 +853,10 @@ sys.exit(2)
         self.seed_options(differing=False)
         self.rehearsal(anchor_rehearsal_applicable=False,
                        anchor_rehearsal_status='not applicable: no previous image',
-                       anchor_scripts_passed=None, cohort_counting_restored=None)
+                       anchor_rebuild_passed=None, twin_restored=None)
         result = self.run_phase('89-retention.sh', UPGRADE='0')
         self.assertEqual(result.returncode, 0, result.stdout)
-        path = self.work / 'deployments' / self.env['PROJECT'] / 'retention-sha256-current.json'
+        path = self.work / 'deployments' / self.env['PROJECT'] / f'retention-{self.RETENTION_KEY}.json'
         self.assertEqual(json.loads(path.read_text())['original_inventory'], [])
         self.assertFalse(any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
                              for c in self.calls()))
@@ -1744,7 +873,7 @@ sys.exit(2)
                      'gcloud run jobs executions list --job=pmax-pack-daily',
                      '--format=json', '--format=value(state)', '--location=europe-west1',
                      '--region=europe-west1', 'pmax-pack retention', '--confirmed never',
-                     '--record', '--digest', '--phase-88-record'):
+                     '--record', '--digest', '--clearing-migration-record'):
             self.assertIn(leaf, text)
         self.assertFalse(any(c['command'] in ('gcloud', 'bq', 'retention_sql') or
                              (c['command'] == 'uv' and 'pmax-pack' in c['args']) for c in self.calls()))
@@ -1753,13 +882,17 @@ sys.exit(2)
     def test_phase89_plan_and_invalid_rehearsal_records_never_apply(self):
         result = self.run_phase('89-retention.sh', PLAN='1')
         self.assertEqual(result.returncode, 0, result.stdout)
-        for flag in ('--apply', '--confirmed 91', '--record', '--digest', '--phase-88-record', '--rollback'):
+        for flag in ('--apply', '--confirmed 91', '--record', '--digest', '--phase-88-record',
+                     '--review-record', '--anchor-rehearsal-required', '--rollback'):
             self.assertIn(flag, result.stdout)
         self.assertFalse(any(c['command'] in ('gcloud', 'bq', 'retention_sql') for c in self.calls()))
         for field, value in [('image_digest', 'test-image@sha256:other'), ('target_dataset', 'pmax_marts'),
                              ('confirmed_value', '90'), ('rehearsal_passed', False),
                              ('option_map_asserted', False), ('never_expire_asserted', False),
-                             ('cohort_counting_restored', False), ('anchor_scripts_passed', False),
+                             ('anchor_rebuild_passed', False), ('twin_restored', False),
+                             ('anchor_hard_failures', 1), ('anchor_hard_failures', False),
+                             ('anchor_hard_failures', 0.0), ('anchor_hard_failures', '0'),
+                             ('anchor_report_uri', ''),
                              ('looker_probes_passed', False)]:
             with self.subTest(field=field):
                 self.rehearsal(**{field: value})
@@ -1783,6 +916,22 @@ sys.exit(2)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertNotIn('--dry-run', result.stdout)
         self.assertIn('phase 68', result.stdout)
+
+    def test_phase25_observation_baseline_reads_the_raw_dataset(self):
+        # raw_observations lives in the configured raw dataset, never in ops;
+        # the baseline is read from there in the plan and in the run.
+        plan = self.run_phase('25-dry-run.sh', PLAN='1')
+        self.assertEqual(plan.returncode, 0, plan.stdout)
+        text = plan.stdout.replace('\\', '')
+        self.assertIn('FROM `test-pmax-project.pmax_raw.raw_observations`', text)
+        self.assertNotIn('pmax_ops.raw_observations', text)
+        result = self.run_phase('25-dry-run.sh')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        reads = [c['args'][-1] for c in self.calls()
+                 if c['command'] == 'bq' and 'raw_observations' in c['args'][-1]]
+        self.assertEqual(reads, ['SELECT COUNT(*) AS row_count, COUNT(DISTINCT observed_date) AS observed_days, '
+                                 'MAX(observed_date) AS latest_observed_day '
+                                 'FROM `test-pmax-project.pmax_raw.raw_observations`'])
 
 
     def test_config_generation_missing_or_invalid_refuses_record(self):
@@ -1817,6 +966,8 @@ sys.exit(2)
         source = checkout / 'src' / 'pmax_pack'
         source.mkdir(parents=True)
         (source / 'manifest.yaml').write_text('steps: []\n')
+        # The anchor's own parser reads the anchor config.
+        shutil.copyfile(root / 'src/pmax_pack/config.py', source / 'config.py')
         saved = self.work / 'anchor.yaml'
         saved.write_text(self.config.read_text())
         valid = {'CONFIG_FILE': '', 'CONFIG_LOCAL': str(self.work / 'validated.yaml'),
@@ -1868,6 +1019,8 @@ sys.exit(2)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('anchor_source_commit=' + 'a' * 40 + '\nanchor_public_commit=' + 'b' * 40 +
                         '\nanchor_digest=test-image@sha256:anchor\n')
+        # Phase 25 recorded the image the Job ran before the candidate.
+        (path.parent / 'previous-image.txt').write_text('test-image@sha256:anchor\n')
         return path
 
     def signed_inputs(self):
@@ -1934,6 +1087,27 @@ sys.exit(2)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('anchor source commit', result.stdout)
         self.assertFalse(any(c['command'] == 'uv' and 'probe' in c['args'] for c in self.calls()))
+
+    def test_signed_upgrade_anchor_digest_is_the_pre_upgrade_image(self):
+        # The Job runs the candidate: the pre-upgrade image is previous-image.txt.
+        inputs = self.signed_inputs()
+        pointer = self.work / 'deployments' / self.env['PROJECT'] / 'previous-image.txt'
+        pointer.write_text('test-image@sha256:older\n')
+        result = self.run_phase('00-preflight.sh', **inputs)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('rollback-anchor.txt anchor_digest is not the image the Job ran before the upgrade', result.stdout)
+        self.assertFalse(any(c['command'] == 'uv' and 'probe' in c['args'] for c in self.calls()))
+        pointer.unlink()
+        result = self.run_phase('00-preflight.sh', **inputs)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('previous-image.txt is missing', result.stdout)
+        # Before phase 50 the Job itself still runs the anchor.
+        anchor = self.anchor_record()
+        anchor.write_text(anchor.read_text().replace('test-image@sha256:anchor', self.env['IMAGE_REF']))
+        pointer.unlink()
+        result = self.run_phase('00-preflight.sh', **inputs, PMAX_IMAGE_REF=self.env['IMAGE_REF'] + '-candidate')
+        self.assertNotIn('anchor_digest is not the image', result.stdout)
+        self.assertNotIn('previous-image.txt is missing', result.stdout)
 
     def test_idle_gate_accepts_large_complete_execution_history(self):
         result = self.run_idle(U11_FAULT='large_execution_list')
@@ -2033,16 +1207,17 @@ sys.exit(2)
         self.seed_options()
         result = self.run_phase('68-migration.sh', CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=self.env['RUNTIME_SA'])
         self.assertEqual(result.returncode, 0, result.stdout)
-        migration = self.work / 'deployments' / self.env['PROJECT'] / 'migration-sha256-current.json'
+        migration = self.work / 'deployments' / self.env['PROJECT'] / f'migration-{self.RETENTION_KEY}.json'
         record = json.loads(migration.read_text())
         self.assertEqual(record.get('retention_operator_account'), 'operator@example.test')
         self.assertEqual(record.get('retention_operator_impersonation'), '')
         self.assertIs(record.get('retention_operator_adc_verified'), True)
-        self.assertEqual(record.get('phase_88_record'), str(migration) + ' (pre-88 clearing)')
+        self.assertEqual(record.get('clearing_migration_record'), str(migration))
+        self.assertIs(record.get('migration_reviewed'), True)
         self.rehearsal()
         result = self.run_phase('89-retention.sh', CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=self.env['RUNTIME_SA'])
         self.assertEqual(result.returncode, 0, result.stdout)
-        record = json.loads((migration.parent / 'retention-sha256-current.json').read_text())
+        record = json.loads((migration.parent / f'retention-{self.RETENTION_KEY}.json').read_text())
         self.assertEqual(record.get('retention_operator_account'), 'operator@example.test')
         self.assertEqual(record.get('retention_operator_impersonation'), '')
         self.assertIs(record.get('retention_operator_adc_verified'), True)
@@ -2080,7 +1255,7 @@ sys.exit(2)
         saved.write_text(yaml.safe_dump(data))
         result = self.run_phase('00-preflight.sh', **self.signed_inputs(), PMAX_ANCHOR_CONFIG=str(saved))
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('anchor config datasets.ops mismatch', result.stdout)
+        self.assertIn('anchor config datasets.ops must match the current deployment', result.stdout)
         self.assertFalse(any(c['command'] == 'uv' and 'probe' in c['args'] for c in self.calls()))
 
 
@@ -2307,6 +1482,27 @@ sys.exit(2)
         self.assertIn('95-resume requires PMAX_ALERT_CONFIRMED=1 after alert-proof', result.stdout)
         self.assertFalse(any(c['args'][:3] == ['scheduler', 'jobs', 'resume'] for c in self.calls()))
 
+    def test_phase90_fresh_drill_requires_an_idle_ladder(self):
+        # A new drill execution starts only on an idle ladder.
+        proof = self.alert_proof()
+        proof.unlink()
+        proof.with_name('alert-submission-sha256-current.json').unlink()
+        self.lease_proof()
+        for fault, needle in (('execution', '90-alert refuses a running execution'), ('lease', 'live lease')):
+            with self.subTest(fault=fault):
+                self.log.write_text('')
+                result = self.run_phase('90-alert.sh', PMAX_NOTIFICATION_CHANNEL='test-channel', U11_FAULT=fault)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(needle, result.stdout)
+                self.assertFalse(any(c['args'][:3] == ['run', 'jobs', 'execute'] for c in self.calls()))
+        # The plan shows the idle check before the drill execution.
+        self.log.write_text('')
+        plan = self.run_phase('90-alert.sh', PLAN='1', PMAX_NOTIFICATION_CHANNEL='test-channel')
+        self.assertEqual(plan.returncode, 0, plan.stdout)
+        idle = plan.stdout.index('PLAN  90-alert refuses unless PAUSED, no live lease')
+        self.assertLess(idle, plan.stdout.index('PLAN  gcloud run jobs execute pmax-pack-daily'))
+        self.assertFalse(any(c['args'][:3] == ['run', 'jobs', 'execute'] for c in self.calls()))
+
     def test_followup_flags_without_prior_alert_proof_refuse(self):
         inputs = self.signed_inputs()
         self.alert_proof().unlink()
@@ -2329,6 +1525,44 @@ sys.exit(2)
         self.assertEqual(proof.read_bytes(), before)
         self.assertFalse(any(c['args'][:3] == ['run', 'jobs', 'execute'] for c in self.calls()))
         self.assertTrue(any(c['args'][:3] == ['scheduler', 'jobs', 'resume'] for c in self.calls()))
+
+    def test_resume_sets_scheduler_retries_after_the_missed_night_policy_and_before_resume(self):
+        self.alert_proof()
+        flags = {'UPGRADE': '0', 'ALERT_PROVEN': '1', 'PMAX_ALERT_CONFIRMED': '1', 'PMAX_SKIPPED_ALERT_SILENT': '1'}
+        # Without phase 90's missed-night policy the job keeps no retries and stays paused.
+        result = self.run_phase('95-resume.sh', U11_FAULT='success_metric_missing', **flags)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('requires the missed-night alert policy of phase 90', result.stdout)
+        self.assertFalse(any(c['args'][:3] in (['scheduler', 'jobs', 'update'], ['scheduler', 'jobs', 'resume'])
+                             for c in self.calls()))
+        self.log.write_text('')
+        result = self.run_phase('95-resume.sh', **flags)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        steps = [c['args'] for c in self.calls()
+                 if c['args'][:3] in (['monitoring', 'policies', 'list'], ['scheduler', 'jobs', 'update'],
+                                      ['scheduler', 'jobs', 'resume'])]
+        self.assertEqual([s[:3] for s in steps], [['monitoring', 'policies', 'list'], ['scheduler', 'jobs', 'update'],
+                                                  ['scheduler', 'jobs', 'resume']])
+        self.assertIn("--filter=displayName='pMax pack missed daily run'", steps[0])
+        self.assertEqual(steps[1][3:5], ['http', 'pmax-pack-daily'])
+        for retry_flag in ('--attempt-deadline=60s', '--max-retry-attempts=3', '--min-backoff=15s',
+                           '--max-backoff=60s', '--max-retry-duration=0s'):
+            self.assertIn(retry_flag, steps[1])
+
+    def test_resume_refuses_a_disabled_or_unset_missed_night_policy_without_retries_or_resume(self):
+        self.alert_proof()
+        flags = {'UPGRADE': '0', 'ALERT_PROVEN': '1', 'PMAX_ALERT_CONFIRMED': '1', 'PMAX_SKIPPED_ALERT_SILENT': '1'}
+        for fault, reading in (('missed_policy_disabled', 'enabled=False'), ('missed_policy_unset', 'enabled=unset')):
+            with self.subTest(fault=fault):
+                self.log.write_text('')
+                result = self.run_phase('95-resume.sh', U11_FAULT=fault, **flags)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("missed-night alert policy 'pMax pack missed daily run' (test-policy) of phase 90"
+                              " to be enabled", result.stdout)
+                self.assertIn(reading, result.stdout)
+                self.assertIn('gcloud monitoring policies update test-policy --project=', result.stdout)
+                self.assertFalse(any(c['args'][:3] in (['scheduler', 'jobs', 'update'], ['scheduler', 'jobs', 'resume'])
+                                     for c in self.calls()))
 
     def test_followup_alert_proof_refuses_wrong_digest_or_bad_time(self):
         for changes in ({'image_digest':'test-image@sha256:other'}, {'submitted_at':'invalid'},
@@ -2372,7 +1606,7 @@ sys.exit(2)
     def test_followup_matching_adc_is_recorded_on_migration(self):
         result = self.run_phase('68-migration.sh')
         self.assertEqual(result.returncode, 0, result.stdout)
-        record = json.loads((self.work / 'deployments' / self.env['PROJECT'] / 'migration-sha256-current.json').read_text())
+        record = json.loads((self.work / 'deployments' / self.env['PROJECT'] / f'migration-{self.RETENTION_KEY}.json').read_text())
         self.assertIs(record.get('retention_operator_adc_verified'), True)
         self.assertTrue(any(c['command'] == 'adc_tokeninfo' for c in self.calls()))
         self.assertNotIn('operator@example.test', result.stdout)
@@ -2415,6 +1649,39 @@ sys.exit(2)
             {'row_count':'12', 'observed_days':'3', 'latest_observed_day':'2026-09-18'})
         self.assertTrue(record['alert_confirmed_at'])
 
+    def test_resume_records_the_next_anchor_candidate_and_never_writes_the_anchor(self):
+        directory = self.work / 'deployments' / self.env['PROJECT']
+        for existing in (True, False):
+            with self.subTest(existing=existing):
+                self.alert_proof()
+                directory.mkdir(parents=True, exist_ok=True)
+                anchor = directory / 'rollback-anchor.txt'
+                anchor.unlink(missing_ok=True)
+                if existing:
+                    anchor.write_text('anchor_digest=test-image@sha256:anchor\nanchor_source_commit=' + 'b' * 40 + '\n')
+                    before = (anchor.read_bytes(), anchor.stat().st_mtime_ns)
+                for name in ('resume-evidence-sha256-current.json',
+                             f"resume-evidence-sha256-current-{'f' * 32}.json"):
+                    (directory / name).unlink(missing_ok=True)
+                before_triple = [{'row_count':'10', 'observed_days':'2', 'latest_observed_day':'2026-09-17'}]
+                (directory / f"observation-before-sha256-current-{'f' * 32}-pass1.json").write_text(json.dumps(before_triple))
+                (directory / 'observation-before.json').write_text(json.dumps(before_triple))
+                self.seed_continuation()
+                result = self.run_phase('95-resume.sh', extra='record_resume_completion',
+                    ALERT_PROVEN='1', PMAX_ALERT_CONFIRMED='1', PMAX_SKIPPED_ALERT_SILENT='1',
+                    OBSERVATION_SQL='SELECT row_count FROM raw_observations',
+                    OBSERVATION_PASS1_RECORD=str(directory / f"observation-before-sha256-current-{'f' * 32}-pass1.json"))
+                self.assertEqual(result.returncode, 0, result.stdout)
+                record = json.loads((directory / 'resume-evidence-sha256-current.json').read_text())
+                self.assertEqual(record['next_anchor_candidate'],
+                                 {'anchor_digest': self.env['IMAGE_REF'], 'anchor_source_commit': 'a' * 40})
+                self.assertIn('anchor_digest=' + self.env['IMAGE_REF'] + '\n', result.stdout)
+                self.assertIn('anchor_source_commit=' + 'a' * 40 + '\n', result.stdout)
+                if existing:
+                    self.assertEqual((anchor.read_bytes(), anchor.stat().st_mtime_ns), before)
+                else:
+                    self.assertFalse(anchor.exists())
+
     def test_followup_pass1_skip_record_binds_execution_and_is_preserved(self):
         command = ['bash', '-c', 'set -euo pipefail; source "$1"; record_pass1_skipped_execution',
                    'bash', str(self.functions)]
@@ -2442,6 +1709,96 @@ sys.exit(2)
             PMAX_SKIPPED_ALERT_SILENT='1')
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('alert confirmation flags require an existing alert-proof', result.stdout)
+
+    def preflight(self, **values):
+        env = {'PMAX_SIGNED_REVIEW': '', 'CONFIG_LOCAL': str(self.work / 'validated.yaml'),
+               'PMAX_ALERT_CONFIRMED': '', 'PMAX_SKIPPED_ALERT_SILENT': '', **values}
+        return self.run_phase('00-preflight.sh', **env)
+
+    def gcloud_leaves(self):
+        return [' '.join(c['args'][:3]) for c in self.calls() if c['command'] == 'gcloud']
+
+    def test_disabled_run_api_is_no_job_and_first_deploy_proceeds(self):
+        result = self.preflight(UPGRADE='0', U11_FAULT='run_api_disabled')
+        self.assertIn('Cloud Run API is not enabled: no job can exist yet.', result.stdout)
+        self.assertIn('Config source: local first-deploy file', result.stdout)
+        self.assertNotIn('run jobs list', self.gcloud_leaves())
+        self.assertIn('services list --enabled', self.gcloud_leaves())
+
+    def test_disabled_run_api_refuses_upgrade(self):
+        result = self.preflight(UPGRADE='1', CONFIG_FILE='', U11_FAULT='run_api_disabled')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('--upgrade was supplied but pmax-pack-daily does not exist', result.stdout)
+        self.assertNotIn('run jobs list', self.gcloud_leaves())
+
+    def test_failed_services_read_stops_before_branch(self):
+        result = self.preflight(UPGRADE='0', U11_FAULT='services_list_fail')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('could not list the enabled services', result.stdout)
+        self.assertNotIn('Config source', result.stdout)
+        self.assertNotIn('run jobs list', self.gcloud_leaves())
+
+    def test_first_deploy_stopped_before_phase65_resumes_with_config_file(self):
+        self.seed_continuation(upgrade=False, pass_number=1)
+        document = yaml.safe_load(self.config.read_text())
+        document.pop('storage', None)
+        self.config.write_text(yaml.safe_dump(document, sort_keys=False))
+        result = self.preflight(UPGRADE='0', U11_FAULT='resume_config_absent')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('Existing job detected. Selecting the upgrade branch.', result.stdout)
+        self.assertIn('(resume before phase 65)', result.stdout)
+        # The default storage key is written into the copy phase 65 uploads.
+        validated = yaml.safe_load((self.work / 'validated.yaml').read_text())
+        self.assertEqual(validated.get('storage'), 'window')
+        self.assertNotIn('storage cp gs://', ' '.join(' '.join(c['args']) for c in self.calls()))
+        self.assertNotIn('upgrade requires an explicit storage key', result.stdout)
+        upload = self.run_phase('65-config.sh', UPGRADE='1', FIRST_DEPLOY_CONFIG_PENDING='1')
+        self.assertEqual(upload.returncode, 0, upload.stdout)
+        uploads = [c['args'] for c in self.calls() if c['args'][:2] == ['storage', 'cp']
+                   and c['args'][3] == self.env['CONFIG_URI']]
+        self.assertEqual(len(uploads), 1, uploads)
+        self.assertIn('--if-generation-match=0', uploads[0])
+
+    def test_pending_resume_without_a_bound_image_keeps_the_default_storage(self):
+        # A first deploy that stopped after phase 50 created
+        # the job but before it bound the image has no first-deploy
+        # continuation, so only the pending marker tells phase 00 this is
+        # still a first deploy, and an omitted storage key takes the default.
+        self.seed_continuation(upgrade=False, pass_number=1)
+        record = self.work / 'deployments' / self.env['PROJECT'] / 'ladder-continuation.json'
+        record.write_text(json.dumps(dict(json.loads(record.read_text()), image_ref=None)))
+        document = yaml.safe_load(self.config.read_text())
+        document.pop('storage', None)
+        self.config.write_text(yaml.safe_dump(document, sort_keys=False))
+        result = self.preflight(UPGRADE='0', U11_FAULT='resume_config_absent')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('(resume before phase 65)', result.stdout)
+        self.assertNotIn('upgrade requires an explicit storage key', result.stdout)
+        validated = yaml.safe_load((self.work / 'validated.yaml').read_text())
+        self.assertEqual(validated.get('storage'), 'window')
+
+    def test_resume_refusals_keep_the_upgrade_guard(self):
+        cases = [
+            ('object present', True, False, '', 'exists; resume this first deploy without --config-file'),
+            ('object unreadable', True, False, 'resume_config_unreadable', 'cannot prove the config object'),
+            ('no ladder record', False, False, 'resume_config_absent', '--config-file is only valid for a first deploy'),
+            ('upgrade ladder record', True, True, 'resume_config_absent', '--config-file is only valid for a first deploy'),
+        ]
+        cases.append(('explicit --upgrade', True, False, 'resume_config_absent',
+                      '--config-file is only valid for a first deploy'))
+        for name, seed, upgrade, fault, message in cases:
+            with self.subTest(name):
+                records = self.work / 'deployments' / self.env['PROJECT']
+                shutil.rmtree(records, ignore_errors=True)
+                if seed:
+                    self.seed_continuation(upgrade=upgrade, pass_number=1)
+                for number in (1, 2) if upgrade else ():
+                    (records / f"observation-before-sha256-current-{'f' * 32}-pass{number}.json").write_text('[]')
+                result = self.preflight(UPGRADE='1' if name == 'explicit --upgrade' else '0',
+                                        U11_FAULT=fault or 'resume_present')
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(message, result.stdout)
+                self.assertNotIn('Config source', result.stdout)
 
     def test_followup_completed_without_failed_tasks_cannot_prove_alert(self):
         self.lease_proof()
@@ -2530,7 +1887,7 @@ sys.exit(2)
             source, flags=re.M|re.S)
         self.functions.write_text(source)
         result=self.run_phase('68-migration.sh')
-        path=self.work/'deployments'/self.env['PROJECT']/'migration-sha256-current.json'
+        path=self.work/'deployments'/self.env['PROJECT']/f'migration-{self.RETENTION_KEY}.json'
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertFalse(path.exists(), 'phase68 must not claim unverified ADC as true')
 
@@ -2613,6 +1970,7 @@ confirm_human_phase 95-resume
         source=(root/'deploy/deploy.sh').read_text()
         driver=ladder/'deploy/deploy.sh'; driver.write_text(source)
         (ladder/'deploy/alert-policy.json').symlink_to(root/'deploy/alert-policy.json')
+        (ladder/'deploy/lib').symlink_to(root/'deploy/lib', target_is_directory=True)
         specs=re.findall(r'^  "([0-9]+-[^|]+)\|[^\"]+"$',source,re.M)
         for phase in specs: (phases/(phase+'.sh')).write_text(':\n')
         (phases/'00-preflight.sh').write_text('UPGRADE=1; export UPGRADE\nsource "$U11_SOURCE_ROOT/deploy/phases/00-preflight.sh"\n')
@@ -2702,6 +2060,8 @@ export PMAX_ALERT_CONFIRMED PMAX_SKIPPED_ALERT_SILENT PMAX_CONFIRMED_PHASES
             self.anchor_record()
             shutil.copy2(self.work/'deployments'/self.env['PROJECT']/'rollback-anchor.txt',
                          records/'rollback-anchor.txt')
+            shutil.copy2(self.work/'deployments'/self.env['PROJECT']/'previous-image.txt',
+                         records/'previous-image.txt')
         elif state_kind == 'foreign':
             proof = records/'alert-proof-sha256-current.json'
             value = json.loads(proof.read_text())
@@ -2929,7 +2289,7 @@ export PMAX_ALERT_CONFIRMED PMAX_SKIPPED_ALERT_SILENT PMAX_CONFIRMED_PHASES
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('pass-1 SKIPPED', result.stdout)
         self.assertFalse(any(c['args'][:3]==['run','jobs','execute'] for c in self.calls()))
-        self.assertFalse(any(c['args'][:3]==['alpha','monitoring','policies'] for c in self.calls()))
+        self.assertFalse(any(c['args'][:2]==['monitoring','policies'] for c in self.calls()))
 
     def test_r3_completed_first_deploy_same_image_upgrade_refreshes_alert_drill(self):
         command,env,records = self.make_followup_driver(real25=True,proof=True,signed=True)
@@ -2944,6 +2304,7 @@ export PMAX_ALERT_CONFIRMED PMAX_SKIPPED_ALERT_SILENT PMAX_CONFIRMED_PHASES
         self.assertEqual(json.loads((records/'resume-evidence-sha256-current.json').read_text())['generation'], old_generation)
         self.anchor_record()
         shutil.copy2(self.work/'deployments'/self.env['PROJECT']/'rollback-anchor.txt', records/'rollback-anchor.txt')
+        shutil.copy2(self.work/'deployments'/self.env['PROJECT']/'previous-image.txt', records/'previous-image.txt')
         env.update(PMAX_SIGNED_REVIEW='', PMAX_ALERT_CONFIRMED='', PMAX_SKIPPED_ALERT_SILENT='')
         env['PMAX_CONFIRMED_PHASES'] = env['PMAX_CONFIRMED_PHASES'].replace(',95-resume','')
         self.log.write_text('')
@@ -2964,7 +2325,8 @@ export PMAX_ALERT_CONFIRMED PMAX_SKIPPED_ALERT_SILENT PMAX_CONFIRMED_PHASES
             self.assertIn(str(archive), json.loads((records/'ladder-continuation.json').read_text())
                           ['archived_alert_records'])
         self.assertEqual(sum(c['args'][:3]==['run','jobs','execute'] for c in self.calls()), 1)
-        self.assertEqual(sum(c['args'][:4]==['alpha','monitoring','policies','update'] for c in self.calls()), 1)
+        # One update each for the failed-job and the missed-run policy.
+        self.assertEqual(sum(c['args'][:3]==['monitoring','policies','update'] for c in self.calls()), 2)
         self.assertTrue(any('SELECT run_id, status' in ' '.join(c['args']) for c in self.calls()))
         self.assertFalse(any(c['args'][:3]==['scheduler','jobs','resume'] for c in self.calls()))
         fresh = {name: (records/name).read_bytes() for name in names}
@@ -3040,6 +2402,61 @@ export PMAX_ALERT_CONFIRMED PMAX_SKIPPED_ALERT_SILENT PMAX_CONFIRMED_PHASES
                     CONFIG_LOCAL=str(self.work/'validated.yaml'))
                 self.assertEqual(result.returncode,0,result.stdout)
 
+    def run_alert_phase_keeping_policies(self, **values):
+        # Phase 90 removes its scratch directory on exit; keep the rendered policies.
+        kept = self.work / 'kept-policies'
+        shutil.rmtree(kept, ignore_errors=True)
+        kept.mkdir()
+        records = self.work / 'deployments' / self.env['PROJECT']
+        for name in ('alert-proof-sha256-current.json', 'alert-submission-sha256-current.json'):
+            (records / name).unlink(missing_ok=True)
+        self.lease_proof()
+        self.log.write_text('')
+        result = self.run_phase('90-alert.sh', PMAX_NOTIFICATION_CHANNEL='test-channel',
+            extra=f'cp "$RENDERED_ALERT" "$MISSED_RUN_ALERT" {shlex.quote(str(kept))}/', **values)
+        return result, kept
+
+    def test_missed_run_metric_and_absence_policy(self):
+        # A counter on the success line and one 25-hour PromQL absence alert.
+        expected_filter = ('resource.type="cloud_run_job" AND resource.labels.job_name="pmax-pack-daily" AND '
+                           'resource.labels.location="europe-west1" AND '
+                           'jsonPayload.event="pmax_daily_run_success" AND jsonPayload.mode="run"')
+        for fault, leaf in (('', 'update'), ('success_metric_missing', 'create')):
+            with self.subTest(leaf=leaf):
+                result, kept = self.run_alert_phase_keeping_policies(U11_FAULT=fault)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                metric = [c['args'] for c in self.calls() if c['args'][:2] == ['logging', 'metrics']
+                          and c['args'][2] in ('create', 'update')]
+                self.assertEqual([m[2:4] for m in metric], [[leaf, 'pmax_daily_run_success']])
+                self.assertIn('--log-filter=' + expected_filter, metric[0])
+                policy = json.loads((kept / 'missed-run-alert.json').read_text())
+                self.assertEqual(policy['displayName'], 'pMax pack missed daily run')
+                self.assertEqual(policy['notificationChannels'], ['test-channel'])
+                # PromQL alerts ignore autoClose, so the policy carries none.
+                self.assertNotIn('alertStrategy', policy)
+                self.assertEqual(len(policy['conditions']), 1)
+                condition = policy['conditions'][0]['conditionPrometheusQueryLanguage']
+                self.assertEqual(condition['query'],
+                    'absent_over_time({"__name__"="logging.googleapis.com/user/pmax_daily_run_success",'
+                    '"monitored_resource"="cloud_run_job","job_name"="pmax-pack-daily",'
+                    '"location"="europe-west1"}[25h])')
+                self.assertTrue(condition['disableMetricValidation'])
+                self.assertEqual(condition['duration'], '0s')
+                self.assertEqual(condition['evaluationInterval'], '300s')
+                failed_job = json.loads((kept / 'alert-policy.json').read_text())
+                self.assertEqual(failed_job['alertStrategy'], {'autoClose': '1800s'})
+                self.assertEqual(failed_job['conditions'][0]['conditionThreshold']['duration'], '0s')
+                self.assertNotIn('evaluationMissingData', failed_job['conditions'][0]['conditionThreshold'])
+                writes = [c['args'] for c in self.calls() if c['args'][:2] == ['monitoring', 'policies']
+                          and c['args'][2] in ('create', 'update')]
+                # The failed-job policy exists in both cases; the missed-run policy
+                # is updated when listed and created on a first deploy.
+                self.assertEqual([w[2] for w in writes], ['update', leaf])
+                self.assertTrue(any(a.endswith('/missed-run-alert.json') for a in writes[1]), writes)
+                if leaf == 'update':
+                    self.assertEqual(writes[1][3], 'test-policy')
+                self.assertFalse(any(c['args'][:1] == ['alpha'] for c in self.calls()))
+
 unittest.main(argv=['u11', *(shlex.split(os.environ['U11_CASE']) if os.environ.get('U11_CASE') else [])], verbosity=2)
 PY_U11
 fi
@@ -3060,6 +2477,8 @@ cat >"$TMP/bin/git" <<'SH_LADDER_GIT'
 #!/usr/bin/env bash
 if [[ "$#" == 4 && "$1" == -C && "$3" == rev-parse && "$4" == HEAD ]]; then
   printf '%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+elif [[ "$#" == 4 && "$1" == -C && "$3" == rev-parse && "$4" == HEAD:./ ]]; then
+  printf '%s\n' dddddddddddddddddddddddddddddddddddddddd
 else
   echo "unsupported git fixture leaf" >&2
   exit 2
@@ -3119,16 +2538,17 @@ looker_service_agents: ["serviceAccount:agent-a@example.test", "serviceAccount:a
             'PMAX_NOTIFICATION_CHANNEL': 'test-channel', 'PMAX_ENV': 'verify',
             'PMAX_LOOKER_PROBE_EXPIRES_AT': '2099-01-01T00:00:00Z',
             'DATASET_REPORTING': 'pmax_reporting', 'DATASET_REPORTING_VERIFY': 'pmax_reporting_verify',
-            'DATASETS_CSV': ','.join(dict.fromkeys(vars(load_config(str(self.config)).datasets).values())),
+            'DATASETS_CSV': ','.join(dict.fromkeys(
+                name for field, name in vars(load_config(str(self.config)).datasets).items()
+                if field not in {'ci_scratch', 'ci_scratch_bq'})),
             'REPORT_BUCKET': 'test-report-bucket', 'CONFIG_BUCKET': 'test-config-bucket',
             'IMAGE_REF': 'test-image@sha256:test', 'RUN_DAY': '2026-09-18',
             'RUNTIME_SA': 'pmax-runtime@test-pmax-project.iam.gserviceaccount.com',
-            'PMAX_LOOKER_RETRY_SECONDS': '0',
+            'PMAX_LOOKER_RETRY_SECONDS': '0', 'PROJECT_NUMBER': '123456789012',
         }
         for suffix, value in [('RAW', 'pmax_raw'), ('MARTS', 'pmax_marts'), ('OPS', 'pmax_ops'),
                               ('SNAPSHOTS', 'pmax_snapshots'), ('PARITY', 'pmax_parity_scratch'),
-                              ('PARITY_BQ', 'pmax_parity_scratch_bq'), ('CI', 'pmax_ci_scratch'),
-                              ('CI_BQ', 'pmax_ci_scratch_bq'), ('VERIFY', 'pmax_marts_verify')]:
+                              ('PARITY_BQ', 'pmax_parity_scratch_bq'), ('VERIFY', 'pmax_marts_verify')]:
             self.env[f'DATASET_{suffix}'] = value
         Path(self.env['WORK_DIR']).mkdir()
         shim = r'''
@@ -3163,7 +2583,7 @@ if command == 'bq':
     }
     if leaf not in flags:
         print('unsupported bq leaf: ' + leaf, file=sys.stderr); sys.exit(2)
-    validate_flags(flags[leaf] + [r'--project_id=[a-z0-9-]+', r'--location=EU',
+    validate_flags(flags[leaf] + [r'--project_id=[a-z0-9-]+', r'--location=(EU|us-east4)', r'--headless=true',
                    r'--format=(json|none)', r'--quiet', r'--request_reason=pmax-looker-(precheck|full)-[a-f0-9]+',
                    r'--use_gcloud_config=true', r'--use_gcloud_config_cache=false'])
 if command == 'gcloud':
@@ -3177,10 +2597,13 @@ if command == 'gcloud':
             [r'--impersonate-service-account=.+', r'--lifetime=300'],
         'resource-manager org-policies describe': [r'--effective'],
         'run jobs describe': [r'--region=[a-z0-9-]+'],
+        'run jobs list': [r'--region=[a-z0-9-]+', r'--filter=metadata\.name=pmax-pack-daily'],
+        'services list': [r'--enabled', r'--filter=config\.name=run\.googleapis\.com'],
         'run jobs execute': [r'--region=[a-z0-9-]+', r'--args=.+', r'--task-timeout=6h', r'--wait'],
         'storage buckets describe': [], 'storage objects describe': [],
         'storage buckets update': [r'--update-labels=app=pmax,env=(prod|verify|parity|ci)', r'--lifecycle-file=.+', r'--public-access-prevention'],
-        'iam service-accounts describe': [], 'iam service-accounts create': [r'--display-name=.+'],
+        'iam service-accounts list': [r'--filter=email=[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com'],
+        'iam service-accounts create': [r'--display-name=.+'],
         'iam service-accounts get-iam-policy': [],
         'iam service-accounts add-iam-policy-binding': binding,
         'projects add-iam-policy-binding': binding, 'secrets add-iam-policy-binding': binding,
@@ -3190,9 +2613,13 @@ if command == 'gcloud':
         'logging metrics describe': [],
         'logging metrics create': [r'--description=.+', r'--log-filter=.+'],
         'logging metrics update': [r'--description=.+', r'--log-filter=.+'],
-        'alpha monitoring policies list': [r'--filter=.+', r'--limit=1'],
-        'alpha monitoring policies create': [r'--policy-from-file=.+'],
-        'alpha monitoring policies update': [r'--policy-from-file=.+'],
+        'monitoring policies list': [r'--filter=.+', r'--limit=1'],
+        'alpha services quota list': [r'--consumer=projects/\d+', r'--service=bigquery\.googleapis\.com'],
+        'alpha services quota update': [r'--consumer=projects/\d+', r'--service=bigquery\.googleapis\.com',
+                                        r'--metric=bigquery\.googleapis\.com/quota/query/usage',
+                                        r'--unit=1/d/\{project\}/\{user\}', r'--value=\d+', r'--force'],
+        'monitoring policies create': [r'--policy-from-file=.+'],
+        'monitoring policies update': [r'--policy-from-file=.+'],
     }
     leaf = next((key for key in leaves if args[:len(key.split())] == key.split()), None)
     if leaf is None:
@@ -3203,6 +2630,8 @@ if command == 'gcloud':
 if command == 'uv':
     if any('grant_dataset_access.py' in a for a in args):
         print('user:editor@example.test serviceAccount:agent-a@example.test'); sys.exit(0)
+    if fault == 'member_list_fail' and any('["agents"]' in a for a in args):
+        print('Traceback: injected member list failure', file=sys.stderr); sys.exit(1)
     os.execv(os.environ['U18_REAL_UV'], ['uv', *args])
 if command == 'docker':
     print('docker presence shim must never execute', file=sys.stderr); sys.exit(97)
@@ -3229,13 +2658,28 @@ if command == 'gcloud':
     elif args[:3] == ['run', 'jobs', 'describe']:
         if 'metadata.labels' in text: print('{"metadata":{"labels":{"app":"pmax","env":"verify","keep":"yes"}}}')
         else: sys.exit(1)
+    elif args[:3] == ['run', 'jobs', 'list']:
+        pass
+    elif args[:2] == ['services', 'list']:
+        print('run.googleapis.com')
     elif args[:3] == ['storage', 'buckets', 'describe']:
         print('{"labels":{"app":"pmax","env":"verify","keep":"yes"}}')
     elif args[:2] == ['projects', 'get-iam-policy']:
-        print('{"version":3,"etag":"test","bindings":[{"role":"roles/viewer","members":["user:editor@example.test"]}]}')
+        reads = sum(1 for line in Path(os.environ['U18_LOG']).read_text().splitlines()
+                    if json.loads(line)['args'][:2] == ['projects', 'get-iam-policy'])
+        if fault == 'policy_read_fail_once' and reads == 1: sys.exit(1)
+        if fault == 'audit_read_fail' and reads == 2: sys.exit(1)
+        print(os.environ.get('U18_PROJECT_POLICY') or '{"version":3,"etag":"test","bindings":[{"role":"roles/viewer","members":["user:editor@example.test"]}]}')
     elif args[:3] == ['storage', 'objects', 'describe']:
         print('test-generation')
-    elif 'policies list' in text: print('')
+    elif 'policies list' in text:
+        # The quota policy may still carry its old CI display name.
+        print('projects/test-pmax-project/alertPolicies/old-quota'
+              if fault == 'quota_policy_old_name' and 'CI BigQuery quota exhausted' in text else '')
+    elif args[:4] == ['alpha', 'services', 'quota', 'list']: print('[]')
+    elif args[:3] == ['iam', 'service-accounts', 'list']:
+        # The four pack accounts exist: the filtered list names the one asked for.
+        print(next(a for a in args if a.startswith('--filter=email=')).split('=', 2)[2])
     elif '--format=none' not in args:
         print('user:editor@example.test serviceAccount:agent-a@example.test')
     sys.exit(0)
@@ -3263,7 +2707,18 @@ if command == 'bq':
         else: print('[{"value":"ROW_DATA_MUST_NOT_BE_RECORDED"}]')
     elif leaf == 'ls':
         values = [os.environ['DATASET_REPORTING']] + (['pmax_raw'] if fault == 'list' else [])
-        print(json.dumps([{'datasetReference': {'datasetId': x}} for x in values]))
+        if fault in ('hidden', 'hidden_leak', 'hidden_foreign'):
+            # BigQuery's hidden anonymous datasets (cached query results) sort first.
+            values = ['_72a1a07edf2a45fa992a3a1ceadfa6ae5b7b9a30', '_b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9'] + values
+        if fault == 'hidden_full':
+            values = ['_%040x' % i for i in range(25)] + values
+        if fault == 'hidden_leak':
+            values.append('pmax_raw')
+        limit = next((int(a.split('=')[1]) for a in args if a.startswith('--max_results=')), len(values))
+        print(json.dumps([{'datasetReference': {'datasetId': x}} for x in values[:limit]]))
+    elif leaf == 'show' and args[-1].split(':')[-1].startswith('_'):
+        owner = 'intruder@example.test' if fault == 'hidden_foreign' else impersonated
+        print(json.dumps({'access': [{'role': 'OWNER', 'userByEmail': owner}], 'type': 'DEFAULT'}))
     elif leaf == 'query' and os.environ.get('U18_NO_JOB'):
         print('Access Denied: Permission bigquery.jobs.create denied', file=sys.stderr); sys.exit(1)
     elif (leaf == 'head' and fault == 'read') or (leaf == 'show' and fault == 'describe') or (leaf == 'query' and fault == ('create' if 'CREATE TABLE' in text else 'select')):
@@ -3314,6 +2769,14 @@ if command == 'bq':
         self.assertIn('DATASETS_CSV=', state)
         self.assertIn('PMAX_ENV=verify', state)
         self.assertNotIn('editor@example.test', state)
+        # The config still names the ci_scratch pair of a retired CI workflow;
+        # phase 00 hands neither dataset to the phases that create and label.
+        self.assertIn('pmax_ci_scratch', self.config.read_text())
+        exported = dict(line.split('=', 1) for line in state.splitlines())
+        self.assertEqual(exported['DATASETS_CSV'].split(','), [
+            'pmax_raw', 'pmax_marts', 'pmax_ops', 'pmax_snapshots', 'pmax_parity_scratch',
+            'pmax_parity_scratch_bq', 'pmax_marts_verify', 'pmax_reporting', 'pmax_reporting_verify'])
+        self.assertNotIn('ci_scratch', state)
 
     def test_all_resource_label_flags(self):
         config = yaml.safe_load(self.config.read_text())
@@ -3339,6 +2802,40 @@ if command == 'bq':
         # Report, config and the Cloud Build staging bucket carry the pack labels.
         self.assertEqual(result.stdout.count('--update-labels=app=pmax\\,env=verify'), 3)
         self.assertIn('gs://' + self.env['PROJECT'] + '_cloudbuild', result.stdout)
+
+    def test_dataset_location_follows_config_bigquery_location(self):
+        # Phase 00 exports deployment.bigquery_location and phase 20 uses
+        # it for every dataset call; the buckets stay in the EU multi-region.
+        example = yaml.safe_load((root / 'config/example.yaml').read_text())
+        self.assertEqual(example['deployment']['bigquery_location'], 'EU')
+        config = yaml.safe_load(self.config.read_text())
+        config['deployment']['bigquery_location'] = 'europe-west4'
+        self.config.write_text(yaml.safe_dump(config, sort_keys=False))
+        preflight = self.run_phase('00-preflight.sh', PLAN='1', CONFIG_LOCAL=str(self.work / 'validated.yaml'))
+        self.assertEqual(preflight.returncode, 0, preflight.stdout)
+        state = dict(line.split('=', 1) for line in Path(self.env['PHASE_STATE']).read_text().splitlines())
+        self.assertEqual(state['BIGQUERY_LOCATION'], 'europe-west4')
+        result = self.run_phase('20-datasets-buckets.sh', PLAN='1', **state)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        bq_lines = [line for line in result.stdout.splitlines() if line.startswith('PLAN  bq ')]
+        self.assertTrue(bq_lines)
+        for line in bq_lines:
+            if ' show ' not in line:
+                self.assertIn('--location=europe-west4', line)
+            self.assertNotIn('--location=EU', line)
+            self.assertIn('--headless=true', line)
+        self.assertTrue(all('--location=EU' in line for line in result.stdout.splitlines()
+                            if 'storage buckets create' in line))
+        saved = self.env.pop('BIGQUERY_LOCATION', None)
+        try:
+            refused = self.run_phase('20-datasets-buckets.sh', PLAN='1', **{
+                key: value for key, value in state.items() if key != 'BIGQUERY_LOCATION'})
+        finally:
+            if saved is not None:
+                self.env['BIGQUERY_LOCATION'] = saved
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn('phase 00 exports BIGQUERY_LOCATION', refused.stdout)
+        self.assertNotIn('PLAN  bq ', refused.stdout)
 
     def test_cloud_build_smokes_built_image_between_build_and_push(self):
         steps = yaml.safe_load((root / 'deploy/cloudbuild.yaml').read_text())['steps']
@@ -3409,6 +2906,33 @@ if command == 'bq':
         self.assertIn('Existing conditional operator bindings: 2', result.stdout)
         self.assertEqual(json.loads(record.read_text())['editors_count'], 2)
 
+    def test_resumed_first_deploy_records_pending_config_generation(self):
+        cases = (('pending first deploy', '1', 'pending-phase-65-first-upload', 0),
+                 ('upgrade', '0', 'test-generation', 1))
+        for name, pending, generation, reads in cases:
+            with self.subTest(name):
+                self.log.write_text('')
+                result = self.run_phase('40-iam.sh', ROOT=str(self.work), UPGRADE='1',
+                                        FIRST_DEPLOY_CONFIG_PENDING=pending)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                describes = [c for c in self.calls() if c['args'][:3] == ['storage', 'objects', 'describe']]
+                self.assertEqual(len(describes), reads)
+                digest = hashlib.sha256(self.config.read_bytes()).hexdigest()[:12]
+                record = self.work / 'deployments' / self.env['PROJECT'] / f'looker-iam-{digest}.json'
+                self.assertEqual(json.loads(record.read_text())['config_generation'], generation)
+
+    def test_live_dataset_grants_run_the_access_helper_with_dataset_member_and_role(self):
+        result = self.run_phase('40-iam.sh', ROOT=str(self.work))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        calls = self.calls()
+        grants = [c['args'] for c in calls if c['command'] == 'uv'
+                  and any(a.endswith('/deploy/lib/grant_dataset_access.py') for a in c['args'])]
+        self.assertTrue(grants, calls)
+        for args in grants:
+            for prefix in ('--dataset=', '--member=', '--role='):
+                self.assertTrue(any(a.startswith(prefix) and len(a) > len(prefix) for a in args), (prefix, args))
+        self.assertFalse(any(c['command'] == 'bq' and 'add-iam-policy-binding' in c['args'] for c in calls))
+
     def test_live_iam_requires_future_expiry(self):
         for expiry in ('', '2020-01-01T00:00:00Z', 'not-a-timestamp'):
             with self.subTest(expiry=expiry):
@@ -3477,7 +3001,7 @@ if command == 'bq':
                                  {f'SELECT 1 FROM `{project}.{d}.{table}` LIMIT 1' for d in denied})
                 targets = {re.search(r'FROM `([^`]+)`', a[-1])[1].rsplit('.', 1)[0].replace('.', ':', 1) for a in selected}
                 self.assertTrue(all(f'.{table}` LIMIT 1' in a[-1] for a in selected))
-                self.assertTrue(all('--maximum_bytes_billed=1048576' in a for a in selected))
+                self.assertTrue(all('--maximum_bytes_billed=10485760' in a for a in selected))
             self.assertEqual(targets, {f'{project}:{d}' for d in denied})
             self.assertEqual(len(selected), len(denied))
         record = self.probe_record(directory)
@@ -3500,7 +3024,9 @@ if command == 'bq':
         return record
 
     def test_full_probe_permission_shapes(self):
-        result = self.run_phase('looker-probes.sh', '\nlooker_probes full\n', ROOT=str(self.work))
+        # A non-EU location proves the probes follow deployment.bigquery_location.
+        result = self.run_phase('looker-probes.sh', '\nlooker_probes full\n', ROOT=str(self.work),
+                                BIGQUERY_LOCATION='us-east4')
         self.assertEqual(result.returncode, 0, result.stdout)
         record = self.assert_probe_targets('existing', 'probe_table')
         self.assertEqual(record['probes'][0]['row_count'], 1)
@@ -3510,18 +3036,27 @@ if command == 'bq':
             destination.mkdir(parents=True, exist_ok=True)
             (destination / 'probe-record.json').write_text(json.dumps(record, indent=2))
             (destination / 'probe-stdout.txt').write_text(result.stdout)
-        base_args = ['--project_id=test-pmax-project', '--location=EU', '--format=json',
+        base_args = ['--headless=true', '--project_id=test-pmax-project', '--location=us-east4', '--format=json',
                      '--use_gcloud_config=true', '--use_gcloud_config_cache=false', '--quiet',
                      '--request_reason=' + record['request_reason']]
         calls = [x['args'] for x in self.calls() if x['command'] == 'bq' and x['impersonated']]
         for leaf in [
             ['head', '--max_rows=1', 'test-pmax-project:pmax_reporting.probe_table'],
-            ['ls', '--datasets', '--all', '--max_results=2', 'test-pmax-project:'],
+            ['ls', '--datasets', '--all', '--max_results=20', 'test-pmax-project:'],
             ['head', '--max_rows=1', 'test-pmax-project:pmax_raw.probe_table'],
             ['show', '--dataset', 'test-pmax-project:pmax_raw'],
-            ['query', '--use_legacy_sql=false', '--maximum_bytes_billed=1048576', 'SELECT 1 FROM `test-pmax-project.pmax_raw.probe_table` LIMIT 1'],
+            ['query', '--use_legacy_sql=false', '--maximum_bytes_billed=10485760', 'SELECT 1 FROM `test-pmax-project.pmax_raw.probe_table` LIMIT 1'],
         ]:
             self.assertIn(base_args + leaf, calls)
+
+    def test_hidden_anonymous_datasets_are_ignored_by_the_listing_probe(self):
+        # Live 2026-10-12: the reader's cached query results created a hidden
+        # anonymous dataset (name starting with an underscore) that datasets.list
+        # --all returns beside the reporting dataset. It is not a grant.
+        result = self.run_phase('looker-probes.sh', '\nlooker_probes full\n', U18_FAULT='hidden', ROOT=str(self.work))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('datasets.list pmax_reporting ALLOWED_ONLY_REPORTING', result.stdout)
+        self.assertIn('hidden_anonymous_datasets=2', result.stdout)
 
     def test_empty_denied_dataset_uses_synthetic_name(self):
         result = self.run_phase('looker-probes.sh', '\nlooker_probes full\n', U18_FAULT='no_table', ROOT=str(self.work))
@@ -3566,6 +3101,9 @@ if command == 'bq':
             'positive_view': 'no table in reporting dataset pmax_reporting',
             'malformed_resolution': 'operator table resolution returned invalid data',
             'list': 'must return exactly the reporting dataset',
+            'hidden_leak': 'must return exactly the reporting dataset',
+            'hidden_foreign': 'is not the reader\'s anonymous dataset',
+            'hidden_full': 'datasets.list page is full',
             'read': 'tables.getData pmax_raw: expected denial, received success',
             'describe': 'datasets.get pmax_raw: expected denial, received success',
             'create': 'tables.create pmax_reporting: expected denial, received success',
@@ -3726,6 +3264,191 @@ if command == 'bq':
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('runtime impersonation returned no token', result.stdout)
 
+    def project_writes(self):
+        calls = self.calls()
+        adds = [(i, c['args']) for i, c in enumerate(calls) if c['args'][:2] == ['projects', 'add-iam-policy-binding']]
+        reads = [i for i, c in enumerate(calls) if c['args'][:2] == ['projects', 'get-iam-policy']]
+        sets = [i for i, c in enumerate(calls) if c['args'][:2] == ['projects', 'set-iam-policy']]
+        return adds, reads, sets
+
+    def test_project_iam_writes_only_what_the_live_policy_lacks(self):
+        # An unconditional binding already present is not written again;
+        # a conditional one with the same role and member does not count.
+        runtime = 'serviceAccount:pmax-runtime@test-pmax-project.iam.gserviceaccount.com'
+        audit = [{'service': s, 'auditLogConfigs': [{'logType': t} for t in ('ADMIN_READ', 'DATA_READ', 'DATA_WRITE')]}
+                 for s in ('bigquery.googleapis.com', 'secretmanager.googleapis.com')]
+        policy = {'version': 3, 'etag': 'test', 'bindings': [
+            {'role': 'roles/bigquery.jobUser', 'members': [runtime]},
+            {'role': 'roles/bigquery.readSessionUser', 'members': [runtime],
+             'condition': {'title': 'window', 'expression': 'request.time < timestamp("2099-01-01T00:00:00Z")'}}],
+            'auditConfigs': audit}
+        result = self.run_phase('40-iam.sh', ROOT=str(self.work), U18_PROJECT_POLICY=json.dumps(policy))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        adds, reads, sets = self.project_writes()
+        written = [(next(a for a in args if a.startswith('--member=')), next(a for a in args if a.startswith('--role=')))
+                   for _, args in adds]
+        self.assertNotIn(('--member=' + runtime, '--role=roles/bigquery.jobUser'), written)
+        self.assertIn(('--member=' + runtime, '--role=roles/bigquery.readSessionUser'), written)
+        self.assertEqual(len(written), 5)
+        self.assertIn('project binding present, not written: roles/bigquery.jobUser', result.stdout)
+        # Audit logging already complete: the policy is re-read after the
+        # binding writes and not written back.
+        self.assertEqual(sets, [])
+        self.assertIn('audit logging already configured; project policy not written', result.stdout)
+        self.assertEqual(len(reads), 2)
+        self.assertGreater(reads[1], max(i for i, _ in adds))
+
+    def test_project_iam_missing_audit_setting_is_written_after_a_fresh_read(self):
+        result = self.run_phase('40-iam.sh', ROOT=str(self.work))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        adds, reads, sets = self.project_writes()
+        self.assertEqual(len(adds), 6)
+        self.assertEqual(len(sets), 1)
+        self.assertTrue(any(max(i for i, _ in adds) < read < sets[0] for read in reads))
+
+    def test_project_iam_failed_or_malformed_read_writes_every_binding(self):
+        # A failed or malformed read never counts as "already present".
+        malformed = {
+            'bindings not a list': '{"etag":"test","bindings": {"role": "roles/bigquery.jobUser"}}',
+            'empty object': '{}',
+            'no etag': '{"version":3,"bindings":[{"role":"roles/viewer","members":["user:editor@example.test"]}]}',
+            'empty etag': '{"etag":"","bindings":[]}',
+            'auditConfigs not a list': '{"etag":"test","bindings":[],"auditConfigs":{"service":"bigquery.googleapis.com"}}',
+            'members not a list': '{"etag":"test","bindings":[{"role":"roles/bigquery.jobUser","members":"user:x@example.test"}]}',
+        }
+        for case, values in (('failed', {'U18_FAULT': 'policy_read_fail_once'}),
+                             *((name, {'U18_PROJECT_POLICY': body}) for name, body in malformed.items())):
+            with self.subTest(case=case):
+                self.log.write_text('')
+                result = self.run_phase('40-iam.sh', ROOT=str(self.work), **values)
+                adds, reads, sets = self.project_writes()
+                self.assertEqual(len(adds), 6, result.stdout)
+                if case == 'failed':
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('project IAM policy read failed; every project binding is written', result.stdout)
+                    self.assertEqual(len(sets), 1)
+                else:
+                    # The audit block's own read refuses the malformed policy.
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('audit logging policy update failed', result.stdout)
+                    self.assertEqual(sets, [])
+
+    def test_project_iam_failed_audit_read_stops_before_the_write(self):
+        # The audit block runs under "|| die", where set -e is off: a failed
+        # read must still stop it before set-iam-policy.
+        result = self.run_phase('40-iam.sh', ROOT=str(self.work), U18_FAULT='audit_read_fail')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('audit logging policy update failed', result.stdout)
+        self.assertEqual(self.project_writes()[2], [])
+
+    def test_failed_member_list_read_stops_before_skipping_grants(self):
+        # A failed list read stops the phase instead of granting nothing.
+        result = self.run_phase('40-iam.sh', ROOT=str(self.work), U18_FAULT='member_list_fail')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('could not read looker_service_agents from the validated config', result.stdout)
+        self.assertFalse(any(c['args'][:3] == ['iam', 'service-accounts', 'add-iam-policy-binding']
+                             for c in self.calls()), self.calls())
+
+    def test_secret_alert_excludes_the_operator_member(self):
+        # The excluded address is the member that holds the operator grant.
+        result = self.run_phase('40-iam.sh', ROOT=str(self.work), PMAX_OPERATOR_MEMBER='user:other-operator@example.test')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        metric = [c['args'] for c in self.calls()
+                  if c['args'][:3] in (['logging', 'metrics', 'create'], ['logging', 'metrics', 'update'])]
+        filters = [a for a in metric[0] if a.startswith('--log-filter=')]
+        self.assertTrue(filters[0].endswith('NOT protoPayload.authenticationInfo.principalEmail="other-operator@example.test"'))
+        self.log.write_text('')
+        result = self.run_phase('40-iam.sh', ROOT=str(self.work), PMAX_OPERATOR_MEMBER='group:operators@example.test')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('PMAX_OPERATOR_MEMBER must be a user: or serviceAccount: principal', result.stdout)
+        self.assertFalse(any(c['command'] == 'gcloud' for c in self.calls()), self.calls())
+
+    def test_secret_alert_scoped_by_project_number_on_audited_resource(self):
+        # The metric matches only the pack secret's versions,
+        # named by project number; the policy watches the audited_resource series.
+        result = self.run_phase('40-iam.sh', ROOT=str(self.work))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        metric = [c['args'] for c in self.calls()
+                  if c['args'][:3] in (['logging', 'metrics', 'create'], ['logging', 'metrics', 'update'])]
+        self.assertEqual(len(metric), 1, metric)
+        filters = [a[len('--log-filter='):] for a in metric[0] if a.startswith('--log-filter=')]
+        self.assertEqual(filters, [
+            'protoPayload.serviceName="secretmanager.googleapis.com" AND '
+            'protoPayload.methodName="google.cloud.secretmanager.v1.SecretManagerService.AccessSecretVersion" AND '
+            'protoPayload.resourceName=~"^projects/123456789012/secrets/pmax-google-ads/versions/[^/]+$" AND '
+            'NOT protoPayload.authenticationInfo.principalEmail="pmax-runtime@test-pmax-project.iam.gserviceaccount.com" AND '
+            'NOT protoPayload.authenticationInfo.principalEmail="operator@example.test"'])
+        groups = [c['args'][:3] for c in self.calls() if 'policies' in c['args'][:3]]
+        self.assertEqual(groups, [['monitoring', 'policies', 'list'], ['monitoring', 'policies', 'create']])
+        self.assertFalse(any(c['args'][:1] == ['alpha'] for c in self.calls()))
+        policy = json.loads((Path(self.env['WORK_DIR']) / 'secret-access-alert.json').read_text())
+        # Two conditions under OR until the drill shows which resource type carries
+        # the series: same metric and trigger, audited_resource first.
+        self.assertEqual(policy['combiner'], 'OR')
+        conditions = [c['conditionThreshold'] for c in policy['conditions']]
+        metric_type = 'metric.type="logging.googleapis.com/user/pmax_unexpected_secret_access"'
+        self.assertEqual([c['filter'] for c in conditions], [
+            'resource.type="audited_resource" AND ' + metric_type,
+            'resource.type="global" AND ' + metric_type])
+        for condition in conditions:
+            self.assertEqual(condition['comparison'], 'COMPARISON_GT')
+            self.assertEqual(condition['thresholdValue'], 0)
+            self.assertEqual(condition['duration'], '0s')
+            self.assertEqual(condition['aggregations'], [{'alignmentPeriod': '300s', 'perSeriesAligner': 'ALIGN_DELTA'}])
+            self.assertNotIn('evaluationMissingData', condition)
+        self.assertEqual(policy['alertStrategy'], {'autoClose': '1800s'})
+
+    def test_secret_alert_refuses_unusable_project_number_or_secret_name(self):
+        for values in ({'PROJECT_NUMBER': ''}, {'PROJECT_NUMBER': '12a'},
+                       {'SECRET_NAME': 'pmax.google'}, {'SECRET_NAME': 'a$b'},
+                       {'SECRET_NAME': 'pmax-gé'},
+                       {'OPERATOR_IDENTITY': 'operator@example.test" OR "x'},
+                       {'OPERATOR_IDENTITY': "operator@example.test'"},
+                       {'OPERATOR_IDENTITY': 'operator@example.test x'},
+                       {'OPERATOR_IDENTITY': 'operator@example.test\\'},
+                       {'OPERATOR_IDENTITY': 'operator@example.test\x01'},
+                       {'PMAX_OPERATOR_MEMBER': 'user:operator@example.test" OR "x'},
+                       {'PMAX_OPERATOR_MEMBER': 'serviceAccount:'}):
+            with self.subTest(values=values):
+                self.log.write_text('')
+                result = self.run_phase('40-iam.sh', PLAN='1', **values)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertTrue(any(reason in result.stdout for reason in (
+                    'numeric project id', 'secret name must contain',
+                    'operator member is empty or contains')), result.stdout)
+                self.assertNotIn('logging metrics create', result.stdout)
+
+    def test_quota_alert_auto_closes_through_ga_group(self):
+        result = self.run_phase('45-wif.sh', PLAN='1')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('PLAN  gcloud monitoring policies create', result.stdout)
+        self.assertNotIn('alpha monitoring', result.stdout)
+        policy = json.loads((Path(self.env['WORK_DIR']) / 'ci-quota-alert.json').read_text())
+        condition = policy['conditions'][0]['conditionThreshold']
+        self.assertEqual(policy['alertStrategy'], {'autoClose': '1800s'})
+        self.assertEqual(condition['duration'], '0s')
+        self.assertNotIn('evaluationMissingData', condition)
+
+    def test_quota_policy_is_renamed_in_place_never_duplicated(self):
+        # The policy watches the project-wide quota, so it carries the quota's
+        # name; a policy still named for CI is updated in place, not recreated.
+        values = {'PLAN': '0', 'PMAX_CI_DAILY_QUERY_QUOTA_MIB': '51200'}
+        renamed = self.run_phase('45-wif.sh', U18_FAULT='quota_policy_old_name', **values)
+        self.assertEqual(renamed.returncode, 0, renamed.stdout)
+        calls = [c['args'] for c in self.calls()]
+        self.assertFalse(any(c[:3] == ['monitoring', 'policies', 'create'] for c in calls), calls)
+        updates = [c for c in calls if c[:3] == ['monitoring', 'policies', 'update']]
+        self.assertEqual([c[3] for c in updates], ['projects/test-pmax-project/alertPolicies/old-quota'])
+        policy = json.loads((Path(self.env['WORK_DIR']) / 'ci-quota-alert.json').read_text())
+        self.assertEqual(policy['displayName'], 'pMax pack BigQuery daily query quota exhausted')
+        self.assertFalse(any('workload-identity' in ' '.join(c) or 'add-iam-policy-binding' in c
+                             for c in calls), calls)
+        self.log.write_text('')
+        fresh = self.run_phase('45-wif.sh', **values)
+        self.assertEqual(fresh.returncode, 0, fresh.stdout)
+        creates = [c['args'] for c in self.calls() if c['args'][:3] == ['monitoring', 'policies', 'create']]
+        self.assertEqual(len(creates), 1)
+
     def test_cli_shims_reject_bad_flags(self):
         for command, args, flag in (
             ('bq', ['head', '--max_rowz=1', 'test-pmax-project:pmax_raw.probe_table'], '--max_rowz=1'),
@@ -3741,18 +3464,25 @@ unittest.main(argv=['u18', *([os.environ['U18_CASE']] if os.environ.get('U18_CAS
 PY_U18
 [[ "${U18_TESTS_ONLY:-0}" != 1 ]] || exit 0
 
+: >"$TMP/prompt-env.log"
 PATH="$TMP/bin:$PATH" \
 FAKE_GCLOUD_LOG="$TMP/gcloud.log" \
 FAKE_BQ_LOG="$TMP/bq.log" \
 FAKE_DOCKER_LOG="$TMP/docker.log" \
 FAKE_CONFIG="$TMP/config.yaml" \
-  "$DEPLOY" \
+FAKE_PROMPT_LOG="$TMP/prompt-env.log" \
+  env -u CLOUDSDK_CORE_DISABLE_PROMPTS "$DEPLOY" \
     --project test-pmax-project \
     --region europe-west1 \
     --config-uri gs://test-config-bucket/test.yaml \
     --config-file "$TMP/config.yaml" \
     --credential-file "$TMP/credential.yaml" \
     --plan >"$TMP/plan.out"
+# Every cloud call of the ladder runs with prompts disabled.
+[[ -s "$TMP/prompt-env.log" ]] || fail "plan made no cloud call to check for prompts"
+if grep -vxq 1 "$TMP/prompt-env.log"; then
+  fail "a ladder cloud call ran without CLOUDSDK_CORE_DISABLE_PROMPTS=1"
+fi
 
 # These commands must be emitted by both phases, with their invocation reason.
 assert_contains "$TMP/plan.out" 'PLAN  env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=pmax-looker@'
@@ -3808,7 +3538,7 @@ fi
 
 while IFS= read -r call; do
   case "$call" in
-    projects\ describe\ *|projects\ get-ancestors\ *|billing\ projects\ describe\ *|auth\ list\ *|resource-manager\ org-policies\ describe\ *|run\ jobs\ describe\ *)
+    projects\ describe\ *|projects\ get-ancestors\ *|billing\ projects\ describe\ *|auth\ list\ *|resource-manager\ org-policies\ describe\ *|run\ jobs\ describe\ *|run\ jobs\ list\ *|services\ list\ --enabled\ *)
       ;;
     *) fail "--plan executed a mutating or unexpected gcloud leaf: $call" ;;
   esac
@@ -3816,19 +3546,191 @@ done <"$TMP/gcloud.log"
 [[ ! -s "$TMP/bq.log" ]] || fail "--plan executed bq instead of printing it"
 [[ ! -s "$TMP/docker.log" ]] || fail "--plan executed docker instead of printing it"
 
-: >"$TMP/fresh-missing.log"
-if PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/fresh-missing.log" \
-  FAKE_CONFIG="$TMP/config.yaml" FAKE_CONFIG_OBJECT_EXISTS=1 \
-  "$DEPLOY" --project test-pmax-project --region europe-west1 \
-    --config-uri gs://test-config-bucket/test.yaml \
-    --credential-file "$TMP/credential.yaml" --plan \
-    >"$TMP/fresh-missing.out" 2>&1; then
-  fail "fresh deploy without --config-file was accepted"
+# Scheduler retry flags, bucket rules and alert renotify as the plan prints them.
+# Phase 60 creates the job with zero retry attempts; phase 95 sets the retries
+# after phase 90's missed-night policy and before the resume.
+retry_flags='--attempt-deadline=60s --max-retry-attempts=3 --min-backoff=15s --max-backoff=60s --max-retry-duration=0s --quiet'
+grep -F 'PLAN  gcloud scheduler jobs create http pmax-pack-daily ' "$TMP/plan.out" | \
+  grep -Fq -- '--max-retry-attempts=0 --quiet' || fail "plan Scheduler create does not state zero retry attempts"
+if grep -F 'PLAN  gcloud scheduler jobs create http pmax-pack-daily ' "$TMP/plan.out" | grep -Fq -- '--max-retry-attempts=3'; then
+  fail "plan Scheduler create carries the retries before the missed-night policy exists"
 fi
-assert_contains "$TMP/fresh-missing.out" "first deploy requires --config-file PATH"
-if grep -Fq 'storage cp' "$TMP/fresh-missing.log"; then
-  fail "fresh deploy tried to use a GCS object instead of requiring --config-file"
+missed_policy_line="$(grep -n "^PLAN  gcloud monitoring policies create .*missed-run-alert\.json" "$TMP/plan.out" | cut -d: -f1)"
+retry_line="$(grep -nF 'PLAN  gcloud scheduler jobs update http pmax-pack-daily --project=test-pmax-project --location=europe-west1 '"$retry_flags" \
+  "$TMP/plan.out" | cut -d: -f1)"
+resume_line="$(grep -n '^PLAN  gcloud scheduler jobs resume pmax-pack-daily ' "$TMP/plan.out" | cut -d: -f1)"
+[[ -n "$missed_policy_line" && -n "$retry_line" && -n "$resume_line" && \
+   "$missed_policy_line" -lt "$retry_line" && "$retry_line" -lt "$resume_line" ]] || \
+  fail "plan must set the Scheduler retries after the missed-night policy and before the resume ($missed_policy_line, $retry_line, $resume_line)"
+[[ "$(grep -c -- '--max-retry-attempts=3' "$TMP/plan.out")" -eq 1 ]] || \
+  fail "plan sets the Scheduler retries more than once"
+if grep -Fq -- '--attempt-deadline=30m' "$TMP/plan.out"; then
+  fail "plan still carries the 30-minute attempt deadline"
 fi
+grep -E '^PLAN  gcloud storage buckets update gs://test-pmax-project_cloudbuild --project=test-pmax-project --public-access-prevention --quiet' \
+  "$TMP/plan.out" >/dev/null || fail "plan lacks public access prevention on the build bucket"
+# The build-bucket delete rule: the plan prints its command and, on the next
+# line, that it runs only under the operator's 20-build-lifecycle entry.
+build_rule_line="$(grep -nE '^PLAN  gcloud storage buckets update gs://test-pmax-project_cloudbuild .*--lifecycle-file=.*/deploy/lifecycle-cloudbuild\.json --quiet' \
+  "$TMP/plan.out" | cut -d: -f1)"
+[[ -n "$build_rule_line" ]] || fail "plan lacks the build-bucket lifecycle command"
+[[ "$(sed -n "$((build_rule_line + 1))p" "$TMP/plan.out")" == \
+  'PLAN  the build-bucket delete rule above runs only when PMAX_CONFIRMED_PHASES lists 20-build-lifecycle' ]] || \
+  fail "plan does not say that the build-bucket rule needs the 20-build-lifecycle entry"
+grep -E '^PLAN  gcloud storage buckets update gs://test-report-bucket .*--lifecycle-file=.*/deploy/lifecycle\.json --public-access-prevention' \
+  "$TMP/plan.out" >/dev/null || fail "plan changed the report bucket lifecycle"
+grep -E '^PLAN  gcloud run jobs deploy pmax-pack-daily .* --clear-volume-mounts --clear-volumes --set-secrets=' "$TMP/plan.out" >/dev/null || \
+  fail "plan deploy lacks --clear-volume-mounts --clear-volumes"
+grep -E '^PLAN  gcloud run jobs describe pmax-pack-daily .*--format=json --quiet' "$TMP/plan.out" >/dev/null || \
+  fail "plan lacks the post-deploy job read-back"
+assert_contains "$TMP/plan.out" 'PLAN  gcloud logging metrics create pmax_daily_run_success'
+assert_contains "$TMP/plan.out" \
+  'PLAN  missed-run policy condition: absent_over_time({"__name__"="logging.googleapis.com/user/pmax_daily_run_success","monitored_resource"="cloud_run_job","job_name"="pmax-pack-daily","location"="europe-west1"}[25h])'
+[[ "$(grep -c '^PLAN  gcloud monitoring policies create ' "$TMP/plan.out")" -eq 4 ]] || \
+  fail "plan must create the secret, quota, failed-job and missed-run policies through the GA group"
+if grep -Fq 'alpha monitoring' "$TMP/plan.out"; then
+  fail "plan still uses gcloud alpha monitoring"
+fi
+
+# Zero retry attempts on the live update and create paths of phase 60.
+for scheduler_case in update create; do
+  : >"$TMP/scheduler-$scheduler_case.log"
+  missing=0
+  [[ "$scheduler_case" == update ]] || missing=1
+  PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/scheduler-$scheduler_case.log" \
+  FAKE_SCHEDULER_MISSING="$missing" PLAN=0 PROJECT=test-pmax-project REGION=europe-west1 \
+  ACCOUNT_TIMEZONE=Europe/Berlin INVOKER_SA=pmax-invoker@test-pmax-project.iam.gserviceaccount.com \
+    run_phase "$PHASES/60-scheduler.sh" plain execute none none
+  grep -F "scheduler jobs $scheduler_case http pmax-pack-daily " "$TMP/scheduler-$scheduler_case.log" | \
+    grep -Fq -- '--max-retry-attempts=0 --quiet' || fail "Scheduler $scheduler_case does not state zero retry attempts"
+  if grep -Fq -- '--max-retry-attempts=3' "$TMP/scheduler-$scheduler_case.log"; then
+    fail "Scheduler $scheduler_case set the retries before the missed-night policy exists"
+  fi
+  other=create
+  [[ "$scheduler_case" == update ]] || other=update
+  if grep -Fq "scheduler jobs $other http" "$TMP/scheduler-$scheduler_case.log"; then
+    fail "Scheduler $scheduler_case path also ran $other"
+  fi
+  assert_contains "$TMP/scheduler-$scheduler_case.log" "scheduler jobs pause pmax-pack-daily"
+done
+
+# The source/ expiry rule on a live first deploy: the build bucket does not exist yet, so phase 20
+# creates it and applies public access prevention. The delete rule deletes archives, so it runs
+# only when the operator's PMAX_CONFIRMED_PHASES lists 20-build-lifecycle; without that entry (the
+# phase name 20-datasets-buckets is not it) the phase prints what it left out and goes on.
+for lifecycle_case in unconfirmed phase-name confirmed; do
+  case "$lifecycle_case" in
+    unconfirmed) lifecycle_entries="10-apis,40-iam" ;;
+    phase-name) lifecycle_entries="20-datasets-buckets" ;;
+    confirmed) lifecycle_entries="10-apis,20-build-lifecycle" ;;
+  esac
+  : >"$TMP/first-buckets-$lifecycle_case.log"
+  : >"$TMP/first-buckets-bq.log"
+  PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/first-buckets-$lifecycle_case.log" FAKE_BQ_LOG="$TMP/first-buckets-bq.log" \
+  FAKE_MISSING_BUCKETS="gs://test-pmax-project_cloudbuild gs://test-report-bucket gs://test-config-bucket" \
+  PLAN=0 PROJECT=test-pmax-project REPORT_BUCKET=test-report-bucket CONFIG_BUCKET=test-config-bucket \
+  DATASET_VERIFY=pmax_marts_verify PMAX_CONFIRMED_PHASES="$lifecycle_entries" \
+    run_phase "$PHASES/20-datasets-buckets.sh" plain execute none none >"$TMP/first-buckets-$lifecycle_case.out" || \
+    fail "phase 20 stopped without the build-bucket confirmation ($lifecycle_case)"
+  log="$TMP/first-buckets-$lifecycle_case.log"
+  build_create="$(grep -n '^storage buckets create gs://test-pmax-project_cloudbuild ' "$log" | cut -d: -f1)"
+  build_guard="$(grep -n '^storage buckets update gs://test-pmax-project_cloudbuild --project=test-pmax-project --public-access-prevention --quiet$' "$log" | cut -d: -f1)"
+  [[ -n "$build_create" && -n "$build_guard" && "$build_guard" -gt "$build_create" ]] || \
+    fail "first deploy must create the build bucket, then apply public access prevention ($lifecycle_case)"
+  grep -Eq '^storage buckets update gs://test-report-bucket .*--lifecycle-file=.*/deploy/lifecycle\.json --public-access-prevention' \
+    "$log" || fail "first deploy changed the report bucket lifecycle ($lifecycle_case)"
+  build_rule="$(grep -n '^storage buckets update gs://test-pmax-project_cloudbuild .*--lifecycle-file=.*/deploy/lifecycle-cloudbuild\.json --quiet$' "$log" | cut -d: -f1 || true)"
+  if [[ "$lifecycle_case" == confirmed ]]; then
+    [[ -n "$build_rule" && "$build_rule" -gt "$build_create" ]] || \
+      fail "the 20-build-lifecycle entry did not switch on the build-bucket rule after the create"
+    [[ "$(grep -c 'lifecycle-cloudbuild\.json' "$log")" -eq 1 ]] || \
+      fail "the build-bucket rule must reach the build bucket only"
+    if grep -Fq 'left out the 30-day delete rule' "$TMP/first-buckets-$lifecycle_case.out"; then
+      fail "a confirmed build-bucket rule was reported as left out"
+    fi
+  else
+    if grep -Fq 'lifecycle-cloudbuild.json' "$log"; then
+      fail "the build-bucket rule ran without the 20-build-lifecycle entry ($lifecycle_case)"
+    fi
+    assert_contains "$TMP/first-buckets-$lifecycle_case.out" \
+      'phase 20: left out the 30-day delete rule for source/ in gs://test-pmax-project_cloudbuild: gcloud storage buckets update gs://test-pmax-project_cloudbuild --project=test-pmax-project --lifecycle-file='
+    assert_contains "$TMP/first-buckets-$lifecycle_case.out" \
+      'phase 20: to switch it on, the operator lists 20-build-lifecycle in PMAX_CONFIRMED_PHASES'
+  fi
+done
+
+# Bucket rule and alert renotify file contracts: one 30-day delete rule on source/ only for the build
+# bucket, the report bucket rules untouched, and autoClose on the failed-job policy.
+uv run python - "$ROOT/deploy" <<'PY_AUDIT_FILES'
+import json
+import sys
+from pathlib import Path
+
+deploy = Path(sys.argv[1])
+build = json.loads((deploy / "lifecycle-cloudbuild.json").read_text())
+assert build == {"rule": [{"action": {"type": "Delete"},
+                           "condition": {"age": 30, "matchesPrefix": ["source/"]}}]}, build
+report = json.loads((deploy / "lifecycle.json").read_text())
+assert [(r["action"]["type"], r["condition"]["age"], r["condition"]["matchesPrefix"]) for r in report["rule"]] == [
+    ("Delete", 180, ["reports/"]), ("Delete", 180, ["run-logs/"]), ("Delete", 7, ["tmp/"])], report
+assert "observations/" not in json.dumps(report)
+policy = json.loads((deploy / "alert-policy.json").read_text())
+assert policy["alertStrategy"] == {"autoClose": "1800s"}, policy
+condition = policy["conditions"][0]["conditionThreshold"]
+assert condition["duration"] == "0s" and "evaluationMissingData" not in condition, condition
+PY_AUDIT_FILES
+
+# Refusals of deploy.sh, one row each. Columns, separated by "|":
+# name | fake settings (KEY=VALUE, space-separated; @CFG is the fixture config,
+# @MISMATCH the project-mismatch copy) | deploy.sh options after the common
+# ones (@CFG as above) | messages the output must hold (";" separated) |
+# text the gcloud log must not hold ("*" means no gcloud call at all).
+sed 's/project: test-pmax-project/project: another-project/' \
+  "$TMP/config.yaml" >"$TMP/config-mismatch.yaml"
+DEPLOY_REFUSALS=(
+  "yes-flag||--config-file @CFG --yes|--yes is not supported|*"
+  "job-read-fail|FAKE_CONFIG=@CFG FAKE_CONFIG_OBJECT_EXISTS=1 FAKE_JOB_LIST_FAIL=1|--config-file @CFG --plan|could not list Cloud Run jobs in europe-west1|run jobs describe"
+  "fresh-missing|FAKE_CONFIG=@CFG FAKE_CONFIG_OBJECT_EXISTS=1|--plan|first deploy requires --config-file PATH|storage cp"
+  "upgrade-missing|FAKE_CONFIG=@CFG FAKE_JOB_EXISTS=1 FAKE_CONFIG_OBJECT_EXISTS=0|--upgrade --plan|upgrade requires the existing GCS config object;404 config object not found|"
+  "upgrade-local|FAKE_CONFIG=@CFG FAKE_JOB_EXISTS=1 FAKE_CONFIG_OBJECT_EXISTS=1|--config-file @CFG --upgrade --plan|--config-file is only valid for a first deploy|storage cp"
+  "bad-label|FAKE_CONFIG=@CFG FAKE_PROJECT_LABEL=wrong|--config-file @CFG --plan|app=pmax|"
+  "bad-config|FAKE_CONFIG=@MISMATCH|--config-file @MISMATCH --plan|deployment.project|"
+  "bad-policy|FAKE_CONFIG=@CFG FAKE_KEY_CREATION_POLICY={\"spec\":{\"rules\":[{\"enforce\":false}]}}|--config-file @CFG --plan|disable service-account key creation|"
+  "deny-all|FAKE_CONFIG=@CFG FAKE_ALLOWED_DOMAINS_POLICY={\"spec\":{\"rules\":[{\"denyAll\":true}]}}|--config-file @CFG --plan|denies every IAM member|"
+)
+for refusal in "${DEPLOY_REFUSALS[@]}"; do
+  IFS='|' read -r case_name case_env case_args case_messages case_forbidden <<<"$refusal"
+  case_env="${case_env//@CFG/$TMP/config.yaml}"
+  case_env="${case_env//@MISMATCH/$TMP/config-mismatch.yaml}"
+  case_args="${case_args//@CFG/$TMP/config.yaml}"
+  case_args="${case_args//@MISMATCH/$TMP/config-mismatch.yaml}"
+  read -r -a case_env_list <<<"$case_env"
+  read -r -a case_arg_list <<<"$case_args"
+  : >"$TMP/$case_name.log"
+  if env PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/$case_name.log" ${case_env_list[@]+"${case_env_list[@]}"} \
+    "$DEPLOY" --project test-pmax-project --region europe-west1 \
+      --config-uri gs://test-config-bucket/test.yaml \
+      --credential-file "$TMP/credential.yaml" "${case_arg_list[@]}" \
+      >"$TMP/$case_name.out" 2>&1; then
+    fail "deploy.sh accepted refusal case $case_name"
+  fi
+  IFS=';' read -r -a case_message_list <<<"$case_messages"
+  for message in "${case_message_list[@]}"; do
+    assert_contains "$TMP/$case_name.out" "$message"
+  done
+  if [[ "$case_forbidden" == "*" ]]; then
+    [[ ! -s "$TMP/$case_name.log" ]] || fail "refusal case $case_name made a cloud call"
+  elif [[ -n "$case_forbidden" ]] && grep -Fq -- "$case_forbidden" "$TMP/$case_name.log"; then
+    fail "refusal case $case_name ran '$case_forbidden' before refusing"
+  fi
+done
+# A failed job read stops phase 00 before it chooses a config source.
+if grep -Fq 'Config source' "$TMP/job-read-fail.out"; then
+  fail "phase 00 chose a config source after a failed job read"
+fi
+grep -Eq '^run jobs list --project=test-pmax-project --region=europe-west1 --filter=metadata\.name=pmax-pack-daily ' \
+  "$TMP/job-read-fail.log" || fail "phase 00 did not read the job through the list leaf"
+
 
 : >"$TMP/upgrade.log"
 PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/upgrade.log" \
@@ -3842,6 +3744,46 @@ assert_contains "$TMP/upgrade-plan.out" "Config source: GCS upgrade object"
 # a wrong path returns an empty string and the branch refuses a digest-pinned job.
 assert_contains "$TMP/upgrade-plan.out" '--format=value\(spec.template.spec.template.spec.containers\[0\].image\)'
 assert_contains "$TMP/upgrade.log" "storage cp gs://test-config-bucket/test.yaml"
+# Every gcloud and bq command both routes print matches the installed CLI
+# tree, and every printed query parses as BigQuery SQL.
+[[ -z "${PMAX_TEST_PLAN_DUMP:-}" ]] || cp "$TMP/plan.out" "$TMP/upgrade-plan.out" "$PMAX_TEST_PLAN_DUMP/"
+# Phase 80's label reads reach stdout with every other phase's plan lines, so
+# the lint below checks them too.
+for plan_file in "$TMP/plan.out" "$TMP/upgrade-plan.out"; do
+  assert_contains "$plan_file" "PLAN  gcloud run jobs describe pmax-pack-daily --project=test-pmax-project --region=europe-west1 '--format=json(metadata.labels)' --quiet"
+done
+(cd "$ROOT" && uv run python scripts/lint_plan_commands.py "$TMP/plan.out" "$TMP/upgrade-plan.out") || \
+  fail "the plan prints a command the installed gcloud or bq does not accept"
+
+# bq query prints at most --max_rows rows (100 by default) and drops the rest
+# without an error, so the lint refuses a JSON read that can return more rows
+# and states no bound. Lines 1 and 2 are unbounded; 3 to 5 are bounded.
+cat >"$TMP/row-bound-plan.out" <<'PLANROWS'
+PLAN  bq --headless=true --project_id=test-pmax-project --location=EU --format=json query --use_legacy_sql=false --maximum_bytes_billed=10737418240 'SELECT run_id FROM `test-pmax-project.pmax_ops.runs` ORDER BY run_id'
+PLAN  bq --headless=true --project_id=test-pmax-project --location=EU --format=json query --use_legacy_sql=false --maximum_bytes_billed=10737418240 'SELECT DISTINCT snapshot_date FROM `test-pmax-project.pmax_ops.runs`'
+PLAN  bq --headless=true --project_id=test-pmax-project --location=EU --format=json query --use_legacy_sql=false --max_rows=5000 --maximum_bytes_billed=10737418240 'SELECT run_id FROM `test-pmax-project.pmax_ops.runs`'
+PLAN  bq --headless=true --project_id=test-pmax-project --location=EU --format=json query --use_legacy_sql=false --maximum_bytes_billed=10737418240 'SELECT MAX(snapshot_date) AS latest FROM `test-pmax-project.pmax_ops.runs`'
+PLAN  bq --headless=true --project_id=test-pmax-project --location=EU --format=json query --use_legacy_sql=false --maximum_bytes_billed=10737418240 'SELECT run_id FROM `test-pmax-project.pmax_ops.runs` LIMIT 100'
+PLANROWS
+if (cd "$ROOT" && uv run python scripts/lint_plan_commands.py "$TMP/row-bound-plan.out") \
+  >"$TMP/row-bound-lint.out" 2>&1; then
+  fail "the plan lint accepted a JSON read with no row bound"
+fi
+row_bound_lines="$(grep -o 'row-bound-plan.out:[0-9]*: bq query: a --format=json read without --max_rows' \
+  "$TMP/row-bound-lint.out" | cut -d: -f2 | tr '\n' ' ')"
+[[ "$row_bound_lines" == "1 2 " ]] || \
+  fail "row-bound lint flagged lines '$row_bound_lines', expected 1 and 2: $(cat "$TMP/row-bound-lint.out")"
+
+# The config still names the ci_scratch pair of a retired CI workflow; the
+# ladder neither creates, labels nor checks those datasets.
+for plan_file in "$TMP/plan.out" "$TMP/upgrade-plan.out"; do
+  assert_contains "$plan_file" "mk --dataset test-pmax-project:pmax_parity_scratch_bq"
+  if grep -Fq 'ci_scratch' "$plan_file"; then
+    fail "the ladder still touches a ci_scratch dataset: $(grep -F 'ci_scratch' "$plan_file" | head -3)"
+  fi
+done
+grep -Fq 'ci_scratch: pmax_ci_scratch' "$TMP/config.yaml" || \
+  fail "the plan fixture config no longer names the ci_scratch pair, so the check above proves nothing"
 
 same_digest_root="$TMP/same-digest-root"
 same_digest_record="$same_digest_root/deployments/test-pmax-project/previous-image.txt"
@@ -3924,32 +3866,6 @@ assert_contains "$TMP/malformed-ref.out" \
 cmp "$TMP/malformed-ref.before" "$malformed_record" || \
   fail "malformed PMAX_IMAGE_REF changed the rollback pointer"
 
-: >"$TMP/upgrade-missing.log"
-if PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/upgrade-missing.log" \
-  FAKE_CONFIG="$TMP/config.yaml" FAKE_JOB_EXISTS=1 FAKE_CONFIG_OBJECT_EXISTS=0 \
-  "$DEPLOY" --project test-pmax-project --region europe-west1 \
-    --config-uri gs://test-config-bucket/test.yaml \
-    --credential-file "$TMP/credential.yaml" --upgrade --plan \
-    >"$TMP/upgrade-missing.out" 2>&1; then
-  fail "upgrade without its recorded GCS config object was accepted"
-fi
-assert_contains "$TMP/upgrade-missing.out" "upgrade requires the existing GCS config object"
-assert_contains "$TMP/upgrade-missing.out" "404 config object not found"
-
-: >"$TMP/upgrade-local.log"
-if PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/upgrade-local.log" \
-  FAKE_CONFIG="$TMP/config.yaml" FAKE_JOB_EXISTS=1 FAKE_CONFIG_OBJECT_EXISTS=1 \
-  "$DEPLOY" --project test-pmax-project --region europe-west1 \
-    --config-uri gs://test-config-bucket/test.yaml \
-    --config-file "$TMP/config.yaml" \
-    --credential-file "$TMP/credential.yaml" --upgrade --plan \
-    >"$TMP/upgrade-local.out" 2>&1; then
-  fail "upgrade accepted --config-file instead of the recorded object"
-fi
-assert_contains "$TMP/upgrade-local.out" "--config-file is only valid for a first deploy"
-if grep -Fq 'storage cp' "$TMP/upgrade-local.log"; then
-  fail "upgrade touched config storage after refusing --config-file"
-fi
 
 mkdir -p "$TMP/config-record-root"
 : >"$TMP/config-phase.log"
@@ -3964,7 +3880,29 @@ OPERATOR_IDENTITY=operator@example.test \
 run_phase "$PHASES/65-config.sh" plain execute capture none
 cmp "$TMP/config.yaml" "$TMP/uploaded-config.yaml" || \
   fail "phase 65 did not upload the validated first-deploy config"
-assert_contains "$TMP/config-phase.log" "storage cp $TMP/config.yaml gs://test-config-bucket/test.yaml"
+# Phase 30 reuses the secret version this record names.
+assert_contains "$TMP/config-record-root/deployments/test-pmax-project/deployment.yaml" "sm_resource: pmax-google-ads"
+assert_contains "$TMP/config-record-root/deployments/test-pmax-project/deployment.yaml" "sm_version: 7"
+assert_contains "$TMP/config-phase.log" "storage cp $TMP/config.yaml gs://test-config-bucket/test.yaml --if-generation-match=0"
+
+# A first deploy that finds an existing config object refuses to replace it.
+mkdir -p "$TMP/config-exists-root"
+: >"$TMP/config-exists.log"
+rm -f "$TMP/uploaded-config-exists.yaml"
+if PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/config-exists.log" FAKE_CONFIG="$TMP/config.yaml" \
+  FAKE_CONFIG_OBJECT_EXISTS=1 FAKE_UPLOADED_CONFIG="$TMP/uploaded-config-exists.yaml" \
+  PLAN=0 UPGRADE=0 ROOT="$TMP/config-exists-root" WORK_DIR="$TMP" \
+  PROJECT=test-pmax-project REGION=europe-west1 \
+  CONFIG_LOCAL="$TMP/config.yaml" CONFIG_URI=gs://test-config-bucket/test.yaml \
+  IMAGE_REF=europe-west1-docker.pkg.dev/test/repo/image@sha256:abc \
+  SECRET_NAME=pmax-google-ads SECRET_VERSION=7 OAUTH_STATUS=production \
+  OPERATOR_IDENTITY=operator@example.test \
+  run_phase "$PHASES/65-config.sh" plain execute capture none >"$TMP/config-exists.out" 2>&1; then
+  fail "first-deploy phase 65 replaced an existing config object"
+fi
+assert_contains "$TMP/config-exists.out" "first deploy refused to replace gs://test-config-bucket/test.yaml"
+[[ ! -e "$TMP/uploaded-config-exists.yaml" && ! -e "$TMP/config-exists-root/deployments/test-pmax-project/deployment.yaml" ]] || \
+  fail "phase 65 wrote config or deployment state after a refused first-deploy upload"
 
 : >"$TMP/config-upgrade-phase.log"
 PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/config-upgrade-phase.log" FAKE_CONFIG="$TMP/config.yaml" \
@@ -3979,47 +3917,6 @@ if grep -Fq 'storage cp' "$TMP/config-upgrade-phase.log"; then
   fail "upgrade phase 65 overwrote its recorded config truth"
 fi
 
-if PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/gcloud.log" \
-  FAKE_CONFIG="$TMP/config.yaml" FAKE_PROJECT_LABEL=wrong \
-  "$DEPLOY" --project test-pmax-project --region europe-west1 \
-    --config-uri gs://test-config-bucket/test.yaml \
-    --config-file "$TMP/config.yaml" \
-    --credential-file "$TMP/credential.yaml" --plan >"$TMP/bad-label.out" 2>&1; then
-  fail "project without app=pmax was accepted"
-fi
-assert_contains "$TMP/bad-label.out" "app=pmax"
-
-sed 's/project: test-pmax-project/project: another-project/' \
-  "$TMP/config.yaml" >"$TMP/config-mismatch.yaml"
-if PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/gcloud.log" \
-  FAKE_CONFIG="$TMP/config-mismatch.yaml" \
-  "$DEPLOY" --project test-pmax-project --region europe-west1 \
-    --config-uri gs://test-config-bucket/test.yaml \
-    --config-file "$TMP/config-mismatch.yaml" \
-    --credential-file "$TMP/credential.yaml" --plan >"$TMP/bad-config.out" 2>&1; then
-  fail "config deployment.project mismatch was accepted"
-fi
-assert_contains "$TMP/bad-config.out" "deployment.project"
-
-if PATH="$TMP/bin:$PATH" FAKE_CONFIG="$TMP/config.yaml" \
-  FAKE_KEY_CREATION_POLICY='{"spec":{"rules":[{"enforce":false}]}}' \
-  "$DEPLOY" --project test-pmax-project --region europe-west1 \
-    --config-uri gs://test-config-bucket/test.yaml \
-    --config-file "$TMP/config.yaml" \
-    --credential-file "$TMP/credential.yaml" --plan >"$TMP/bad-policy.out" 2>&1; then
-  fail "preflight accepted an effective policy that allows service-account keys"
-fi
-assert_contains "$TMP/bad-policy.out" "disable service-account key creation"
-
-if PATH="$TMP/bin:$PATH" FAKE_CONFIG="$TMP/config.yaml" \
-  FAKE_ALLOWED_DOMAINS_POLICY='{"spec":{"rules":[{"denyAll":true}]}}' \
-  "$DEPLOY" --project test-pmax-project --region europe-west1 \
-    --config-uri gs://test-config-bucket/test.yaml \
-    --config-file "$TMP/config.yaml" \
-    --credential-file "$TMP/credential.yaml" --plan >"$TMP/deny-all.out" 2>&1; then
-  fail "preflight accepted an effective policy that denies every IAM member"
-fi
-assert_contains "$TMP/deny-all.out" "denies every IAM member"
 
 sed 's/mcc: "2345678901"/mcc: "9999999999"/' \
   "$TMP/config.yaml" >"$TMP/top-mcc.yaml"
@@ -4152,6 +4049,19 @@ for publishing_status in testing Testing TESTING ''; do
   fi
 done
 
+# A first deploy resumed before phase 65 runs with UPGRADE=1 (the job
+# exists) but has no deployment record yet; it takes the first-deploy path.
+# Without the pending marker the same state still refuses.
+[[ ! -e "$TMP/product/deployments/test-pmax-project/deployment.yaml" ]] || \
+  fail "fixture: deployment record exists before the failed-read case"
+FIRST_DEPLOY_CONFIG_PENDING=1 run_secret_case 1 1 1 >"$TMP/secret-resume.out" 2>&1 || \
+  fail "phase 30 refused a first deploy resumed before phase 65: $(cat "$TMP/secret-resume.out")"
+assert_contains "$TMP/secret.log" "secrets versions add pmax-google-ads"
+if run_secret_case 1 1 1 >"$TMP/secret-resume-upgrade.out" 2>&1; then
+  fail "phase 30 ran an upgrade without the private deployment record"
+fi
+assert_contains "$TMP/secret-resume-upgrade.out" "upgrade requires the private deployment record"
+
 mkdir -p "$TMP/product/deployments/test-pmax-project"
 cat >"$TMP/product/deployments/test-pmax-project/deployment.yaml" <<'YAML'
 sm_resource: pmax-google-ads
@@ -4166,163 +4076,55 @@ assert_contains "$TMP/secret.log" "secrets versions access 6"
 run_secret_case 1 1 1 "$TMP/config.yaml"
 assert_contains "$TMP/secret.log" "secrets versions add pmax-google-ads"
 
-for guarded in \
-  "$PHASES/20-datasets-buckets.sh" \
-  "$PHASES/30-secret.sh" \
-  "$PHASES/40-iam.sh" \
-  "$PHASES/45-wif.sh" \
-  "$PHASES/60-scheduler.sh"; do
-  assert_contains "$guarded" "describe"
-done
-
-uv run python - "$PHASES/40-iam.sh" "$PHASES/45-wif.sh" <<'PY'
-from __future__ import annotations
-
-import sys
-from pathlib import Path
-
-for path_text in sys.argv[1:]:
-    path = Path(path_text)
-    logical_lines: list[str] = []
-    current = ""
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        current += raw.strip() + " "
-        if not raw.rstrip().endswith("\\"):
-            logical_lines.append(current)
-            current = ""
-    assert not [line for line in logical_lines if "bq add-iam-policy-binding" in line], path
-    grants = [line for line in logical_lines if "grant_dataset_access.py" in line]
-    assert grants, path
-    assert all("--dataset=" in line and "--member=" in line and "--role=" in line for line in grants), grants
-PY
-
-assert_contains "$PHASES/55-invoker.sh" "--role=roles/run.invoker"
-if grep -Fq -- '--condition=None' "$PHASES/55-invoker.sh"; then
-  fail "job IAM leaf still carries unsupported --condition=None"
-fi
-assert_contains "$PHASES/45-wif.sh" "--member=\"\$WIF_MEMBER\" --role=roles/bigquery.jobUser"
-if grep -Eq "serviceAccount:\\\$CI_SA|workloadIdentityUser" "$PHASES/45-wif.sh"; then
-  fail "WIF phase still bridges through a service account"
-fi
-assert_contains "$PHASES/50-build-deploy.sh" "imagetools inspect"
-assert_contains "$PHASES/50-build-deploy.sh" "published image manifest lacks linux/amd64"
-assert_contains "$PHASES/70-first-run.sh" "PMAX_FIRST_RUN_MAX_EXECUTIONS"
-assert_contains "$PHASES/70-first-run.sh" "pending_after"
-assert_contains "$PHASES/70-first-run.sh" "credential_fingerprint does not match the pinned secret"
-assert_contains "$PHASES/80-parity.sh" "PMAX_PARITY_LOCAL_CONFIRMED"
-if grep -Fq 'gcloud run jobs execute' "$PHASES/80-parity.sh"; then
-  fail "phase 80 still executes parity as the Cloud Run runtime identity"
-fi
-assert_contains "$PHASES/65-config.sh" "sm_resource: \$SECRET_NAME"
-assert_contains "$PHASES/65-config.sh" "sm_version: \$SECRET_VERSION"
-assert_private_doc "$ROOT/RUNBOOK.md" 'previous-image.txt'
-assert_private_doc "$ROOT/RUNBOOK.md" "No \`docker build\`, \`gcloud builds submit\`"
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  "| pMax Performance Pack | Secret Manager pinned version"
-assert_private_doc "$ROOT/RUNBOOK.md" "The pack rotates with the shared MCC token"
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  "including the pack's Secret Manager"
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  "then verifies its SUCCESS ledger row and its image digest externally"
-# shellcheck disable=SC2016
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  'For phase 80, run the `LOCAL` command printed by the live phase'
-# shellcheck disable=SC2016
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  '`sha256:PLAN_DIGEST` placeholder'
-# shellcheck disable=SC2016
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  '`image_digest mismatch` refusal'
-assert_contains "$ROOT/deploy/review-template.yaml" 'run_id: "<phase-70-run-id>"'
-assert_contains "$ROOT/deploy/review-template.yaml" 'decision: GO'
-assert_private_doc "$ROOT/RUNBOOK.md" 'signed-review-validation-<digest>.json'
-assert_private_doc "$ROOT/RUNBOOK.md" 'reviewed_at predates phase 70'
-assert_private_doc "$ROOT/RUNBOOK.md" 'single-invocation pause'
-assert_private_doc "$ROOT/RUNBOOK.md" 'written operator authorization'
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  'agents and automation may never create or supply it'
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  "operator's sign-off for the exact evidence"
-assert_private_doc "$ROOT/RUNBOOK.md" 'PMAX_IMAGE_REF=<printed-recorded-image-digest>'
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  'First invocation: leave PMAX_PARITY_LOCAL_CONFIRMED and PMAX_SIGNED_REVIEW unset'
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  'Re-run with both PMAX_PARITY_LOCAL_CONFIRMED and PMAX_SIGNED_REVIEW set'
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  'exactly one SUCCESS and one SKIPPED across the two current drill executions, regardless of which won'
-assert_private_doc "$ROOT/RUNBOOK.md" "PMAX_MIGRATION_REVIEWED=1 \\"
-assert_private_doc "$ROOT/RUNBOOK.md" "PMAX_PARITY_LOCAL_CONFIRMED=1 \\"
-assert_private_doc "$ROOT/RUNBOOK.md" "PMAX_SIGNED_REVIEW=\"\$SIGNED_REVIEW\" \\"
-assert_private_doc "$ROOT/RUNBOOK.md" "PMAX_ALERT_CONFIRMED=1 \\"
-assert_private_doc "$ROOT/RUNBOOK.md" "PMAX_SKIPPED_ALERT_SILENT=1 \\"
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  'same no-build ladder as a phase-85 retry'
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  'phase may never appear in the confirmation list'
-assert_contains "$ROOT/docs/operations.md" "shared manager-account (MCC) token"
-assert_contains "$ROOT/docs/operations.md" "sets \`PMAX_IMAGE_REF\` to the prior digest"
-assert_contains "$ROOT/deploy/iam.md" "shared manager-account (MCC) token"
-assert_contains "$PHASES/75-lease-drill.sh" \
-  'Exactly one SUCCESS and one SKIPPED across the two drill executions, regardless of which won.'
-if [[ ! -f "$ROOT/INDEX.md" ]]; then
-  if private_tree; then
-    fail "INDEX.md is missing from the private tree"
-  fi
-  echo "SKIP: $ROOT/INDEX.md absent (private file not part of this export)"
-elif ! grep -Eq '^\| RUNBOOK\.md \|.*\| 2026-09-27 \|$' "$ROOT/INDEX.md"; then
-  fail "INDEX.md does not date the RUNBOOK row to 2026-09-27"
-fi
-
-# Private-tree rollback pinning: the generic anchor phrases above hold in
-# every tree; where the deployment evidence exists, the documents must also
-# carry the exact recorded values (a wrong digest must fail, not pass).
-if private_tree; then
-  # Locate the anchor by glob so no deployment identifier ships in this file.
-  ANCHOR_CANDIDATES=("$ROOT"/deployments/*/rollback-anchor.txt)
-  [[ ${#ANCHOR_CANDIDATES[@]} -eq 1 && -f "${ANCHOR_CANDIDATES[0]}" ]] || \
-    fail "expected exactly one deployments/*/rollback-anchor.txt in the private tree"
-  ANCHOR_FILE="${ANCHOR_CANDIDATES[0]}"
-  assert_contains "$ANCHOR_FILE" "anchor_digest="
-  ANCHOR_DIGEST="$(sed -n 's/^anchor_digest=//p' "$ANCHOR_FILE")"
-  FPFIX_COMMIT="$(sed -n 's/^fingerprint_fix_commit=//p' "$ANCHOR_FILE")"
-  [[ -n "$ANCHOR_DIGEST" && -n "$FPFIX_COMMIT" ]] || \
-    fail "rollback-anchor.txt is missing anchor_digest or fingerprint_fix_commit"
-  assert_contains "$ROOT/STATUS.md" "$ANCHOR_DIGEST"
-  assert_contains "$ROOT/RUNBOOK.md" "$ANCHOR_DIGEST"
-  assert_contains "$ROOT/RUNBOOK.md" "$FPFIX_COMMIT"
-fi
-
-# Self-test of the private-doc guard's three states (mutants in a scratch
-# ROOT so the discriminator itself is exercised, not assumed).
-guard_selftest() {
-  local scratch missing_out
-  scratch="$(mktemp -d "${TMPDIR:-/tmp}/pmax-guard-selftest.XXXXXX")"
-  printf 'needle here\n' >"$scratch/present.md"
-  ( ROOT="$scratch" assert_private_doc "$scratch/present.md" "needle here" ) \
-    || fail "guard self-test: present file with needle must pass"
-  ( ROOT="$scratch" assert_private_doc "$scratch/present.md" "absent needle" ) \
-    && fail "guard self-test: present file without needle must fail"
-  missing_out="$( ROOT="$scratch" assert_private_doc "$scratch/missing.md" "x" )" \
-    || fail "guard self-test: missing file in export mode must SKIP"
-  [[ "$missing_out" == SKIP:* ]] || fail "guard self-test: export mode must print SKIP"
-  mkdir -p "$scratch/deployments"
-  ( ROOT="$scratch" assert_private_doc "$scratch/missing.md" "x" ) \
-    && fail "guard self-test: missing file in private tree must fail"
-  rm -rf "$scratch"
-  echo "PASS: private-doc guard self-test (present, export-missing, private-missing)"
+# Every decrypted copy is deleted right after its use, after a passing
+# probe and after a failing one.
+assert_no_secret_copies() {
+  [[ -s "$TMP/secret-copies.log" ]] || fail "secret phase made no decrypted copy to check ($1)"
+  while IFS= read -r copy; do
+    [[ ! -e "$copy" ]] || fail "secret phase left a decrypted copy after $1: ${copy##*/}"
+  done <"$TMP/secret-copies.log"
 }
-guard_selftest
-assert_private_doc "$ROOT/STATUS.md" "pointer is self-referential"
-assert_private_doc "$ROOT/STATUS.md" "avoid the RUNBOOK rollback recipe"
-assert_private_doc "$ROOT/STATUS.md" \
-  'is the standing rollback anchor'
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  'is the standing rollback anchor'
-# shellcheck disable=SC2016
-assert_private_doc "$ROOT/RUNBOOK.md" \
-  'images built before fingerprint fix commit'
-assert_private_doc "$ROOT/plans/reviews/2026-08-29-fix-round-r2-status.md" \
-  '## Operator rulings (2026-08-30)'
+: >"$TMP/secret-copies.log"
+FAKE_SECRET_COPIES_LOG="$TMP/secret-copies.log" run_secret_case 1 1 1 "$TMP/credential.yaml"
+assert_no_secret_copies "a passing probe"
+: >"$TMP/secret-copies.log"
+if FAKE_SECRET_COPIES_LOG="$TMP/secret-copies.log" FAKE_PROBE_FAIL_ACCOUNT=1234567890 \
+  run_secret_case 1 1 1 "$TMP/credential.yaml" >"$TMP/secret-probe-fail.out" 2>&1; then
+  fail "secret phase accepted a secret version that failed its probe"
+fi
+assert_contains "$TMP/secret-probe-fail.out" "secret version 6 failed the credential probe"
+assert_no_secret_copies "a failing probe"
+
+# A candidate already stored as the latest enabled version (an aborted
+# rotation or first deploy) is reused instead of added again.
+printf 'rotated: candidate\n' >"$TMP/rotated-credential.yaml"
+: >"$TMP/secret-copies.log"
+FAKE_SECRET_COPIES_LOG="$TMP/secret-copies.log" FAKE_ENABLED_SECRET_VERSIONS="6 9 8" \
+FAKE_LATEST_SECRET_VERSION=9 FAKE_LATEST_SECRET_FILE="$TMP/rotated-credential.yaml" \
+  run_secret_case 1 1 1 "$TMP/credential.yaml" "$TMP/rotated-credential.yaml" >"$TMP/secret-latest.out"
+if grep -Fq 'secrets versions add' "$TMP/secret.log"; then
+  fail "a candidate equal to the latest enabled version added a redundant secret version"
+fi
+assert_contains "$TMP/secret-latest.out" "candidate credential matches the latest enabled secret version"
+assert_contains "$TMP/secret.log" "secrets versions access 9"
+assert_no_secret_copies "the latest-version comparison"
+FAKE_ENABLED_SECRET_VERSIONS="1" FAKE_LATEST_SECRET_VERSION=1 FAKE_LATEST_SECRET_FILE="$TMP/credential.yaml" \
+  run_secret_case 1 1 0 >"$TMP/secret-first-latest.out"
+if grep -Fq 'secrets versions add' "$TMP/secret.log"; then
+  fail "a repeated first deploy added a second copy of the same credential"
+fi
+FAKE_ENABLED_SECRET_VERSIONS="6 9" FAKE_LATEST_SECRET_VERSION=9 FAKE_LATEST_SECRET_FILE="$TMP/config.yaml" \
+  run_secret_case 1 1 1 "$TMP/credential.yaml" "$TMP/rotated-credential.yaml" >/dev/null
+assert_contains "$TMP/secret.log" "secrets versions add pmax-google-ads"
+if FAKE_SECRET_LIST_FAIL=1 run_secret_case 1 1 1 "$TMP/config.yaml" >"$TMP/secret-list-fail.out" 2>&1; then
+  fail "secret phase added a version after a failed version list"
+fi
+assert_contains "$TMP/secret-list-fail.out" "could not list the enabled secret versions"
+if grep -Fq 'secrets versions add' "$TMP/secret.log"; then
+  fail "secret phase added a version after a failed version list"
+fi
+
+# Document pins live in tests/unit/test_deploy_documents.py.
 
 run_build_case() {
   local phase_path="$1"
@@ -4348,8 +4150,11 @@ amd64_manifest='{"manifest":{"platform":{"os":"linux","architecture":"amd64"}}}'
 arm64_manifest='{"manifest":{"platform":{"os":"linux","architecture":"arm64"}}}'
 run_build_case "$PHASES/50-build-deploy.sh" "$amd64_manifest"
 assert_contains "$TMP/build-docker.log" "buildx imagetools inspect"
-# The six-hour Job timeout is paired with the normal and rebuild lease's seven-hour budget.
-assert_contains "$TMP/build-gcloud.log" "--task-timeout=6h"
+# The job's own timeout is 1h; only executions with their own override run longer.
+assert_contains "$TMP/build-gcloud.log" "--task-timeout=1h"
+if grep -Eq -- '--task-timeout=(6h|24h)' "$TMP/build-gcloud.log"; then
+  fail "phase 50 deployed the job with a multi-hour task timeout"
+fi
 assert_contains "$TMP/build-gcloud.log" \
   "PMAX_REPORT_BUCKET=test-report-bucket"
 if run_build_case "$PHASES/50-build-deploy.sh" "$arm64_manifest" \
@@ -4374,6 +4179,78 @@ if run_build_case "$TMP/50-no-inspect.sh" "$amd64_manifest" \
   fail "deleted-inspect mutant survived"
 fi
 
+# The deploy clears old volumes before it sets the secret,
+# then reads the job back and refuses anything but one pinned secret volume at /secrets.
+run_build_case "$PHASES/50-build-deploy.sh" "$amd64_manifest" "$reused_image"
+deploy_line="$(grep -n '^run jobs deploy ' "$TMP/build-gcloud.log" | cut -d: -f1)"
+readback_line="$(grep -n '^run jobs describe pmax-pack-daily .*--format=json --quiet$' "$TMP/build-gcloud.log" | cut -d: -f1)"
+[[ -n "$deploy_line" && -n "$readback_line" && "$readback_line" -gt "$deploy_line" ]] || \
+  fail "phase 50 must read the job back after the deploy"
+grep -E '^run jobs deploy .* --clear-volume-mounts --clear-volumes --set-secrets=/secrets/google-ads\.yaml=pmax-google-ads:7 ' \
+  "$TMP/build-gcloud.log" >/dev/null || fail "phase 50 deploy must pass --clear-volume-mounts --clear-volumes next to --set-secrets"
+# On a job that already mounts /secrets, gcloud refuses --clear-volumes without
+# --clear-volume-mounts (the fake models that refusal).
+FAKE_JOB_EXISTS=1 run_build_case "$PHASES/50-build-deploy.sh" "$amd64_manifest" "$reused_image" || \
+  fail "phase 50 cannot redeploy an existing job"
+sed 's/--clear-volume-mounts //' "$PHASES/50-build-deploy.sh" >"$TMP/50-no-mount-clear.sh"
+if FAKE_JOB_EXISTS=1 run_build_case "$TMP/50-no-mount-clear.sh" "$amd64_manifest" "$reused_image" \
+  >"$TMP/no-mount-clear.out" 2>&1; then
+  fail "dropping --clear-volume-mounts survived a redeploy of an existing job"
+fi
+assert_contains "$TMP/no-mount-clear.out" "Cannot update mount [/secrets]"
+volume_job() {
+  printf '{"spec":{"template":{"spec":{"template":{"spec":{"volumes":[%s],"containers":[{"volumeMounts":[%s]}]}}}}}}' "$1" "$2"
+}
+# Volume NAME SECRET_NAME VERSION PATH; the source key is an argument so the scrub
+# gate sees no key/value pair.
+secret_volume() {
+  printf '{"name":"%s","%s":{"secretName":"%s","items":[{"key":"%s","path":"%s"}]}}' "$1" "secret" "$2" "$3" "$4"
+}
+good_volume="$(secret_volume vol-a pmax-google-ads 7 google-ads.yaml)"
+good_mount='{"name":"vol-a","mountPath":"/secrets"}'
+FAKE_JOB_JSON="$(volume_job "$good_volume" "$good_mount")" \
+  run_build_case "$PHASES/50-build-deploy.sh" "$amd64_manifest" "$reused_image" || \
+  fail "phase 50 refused one pinned secret volume at /secrets"
+second_volume="$(secret_volume vol-b pmax-google-ads 7 google-ads.yaml)"
+empty_volume='{"name":"empty","emptyDir":{}}'
+empty_mount='{"name":"empty","mountPath":"/secrets"}'
+latest_volume="$(secret_volume vol-a pmax-google-ads latest google-ads.yaml)"
+foreign_volume="$(secret_volume vol-a other-name 7 google-ads.yaml)"
+renamed_volume="$(secret_volume vol-a pmax-google-ads 7 other.yaml)"
+bad_job() {
+  case "$1" in
+    zero) volume_job '' '' ;;
+    two) volume_job "$good_volume,$second_volume" "$good_mount" ;;
+    unmounted) volume_job "$good_volume" '' ;;
+    elsewhere) volume_job "$good_volume" '{"name":"vol-a","mountPath":"/other"}' ;;
+    shadowed) volume_job "$good_volume,$empty_volume" "$good_mount,$empty_mount" ;;
+    version) volume_job "$latest_volume" "$good_mount" ;;
+    secret) volume_job "$foreign_volume" "$good_mount" ;;
+    path) volume_job "$renamed_volume" "$good_mount" ;;
+    shape) printf '{}' ;;
+    unnamed) volume_job "$(secret_volume '' pmax-google-ads 7 google-ads.yaml)" '{"mountPath":"/secrets"}' ;;
+    cross-project) volume_job "$(secret_volume vol-a projects/999/secrets/pmax-google-ads 7 google-ads.yaml)" "$good_mount" ;;
+    suffix) volume_job "$(secret_volume vol-a other-pmax-google-ads 7 google-ads.yaml)" "$good_mount" ;;
+    malformed-items) printf '{"spec":{"template":{"spec":{"template":{"spec":{"volumes":[{"name":"vol-a","%s":{"secretName":"pmax-google-ads","items":["7"]}}],"containers":[{"volumeMounts":[%s]}]}}}}}}' "secret" "$good_mount" ;;
+    malformed-mounts) volume_job "$good_volume" '"/secrets"' ;;
+  esac
+}
+# This project's full secret path, by id or by number, is the same secret.
+for full_name in projects/test-pmax-project/secrets/pmax-google-ads projects/123456789012/secrets/pmax-google-ads; do
+  PROJECT_NUMBER=123456789012 FAKE_JOB_JSON="$(volume_job "$(secret_volume vol-a "$full_name" 7 google-ads.yaml)" "$good_mount")" \
+    run_build_case "$PHASES/50-build-deploy.sh" "$amd64_manifest" "$reused_image" || \
+    fail "phase 50 refused this project's secret by full name ($full_name)"
+done
+for label in zero two unmounted elsewhere shadowed version secret path shape unnamed cross-project suffix \
+  malformed-items malformed-mounts; do
+  [[ -n "$(bad_job "$label")" ]] || fail "secret-volume read-back case $label is empty"
+  if FAKE_JOB_JSON="$(bad_job "$label")" run_build_case "$PHASES/50-build-deploy.sh" "$amd64_manifest" "$reused_image" \
+    >"$TMP/volume-$label.out" 2>&1; then
+    fail "phase 50 accepted a deployed job with a bad secret volume ($label)"
+  fi
+  assert_contains "$TMP/volume-$label.out" "job read-back"
+done
+
 run_parity_case() {
   local response="$1"
   local label="$2"
@@ -4381,17 +4258,18 @@ run_parity_case() {
   local run_record_preserved="${4:-0}"
   mkdir -p "$record_root"
   : >"$TMP/$label-bq.log"
+  : >"$TMP/$label-gcloud.log"
   PATH="$TMP/bin:$PATH" \
-  FAKE_BQ_LOG="$TMP/$label-bq.log" \
+  FAKE_BQ_LOG="$TMP/$label-bq.log" FAKE_GCLOUD_LOG="$TMP/$label-gcloud.log" \
   FAKE_BQ_RESPONSE="$response" \
   PLAN=0 ROOT="$record_root" PROJECT=test-pmax-project DATASET_OPS=pmax_ops \
   ACCOUNTS_CSV=1234567890 RUN_DAY=2026-08-27 \
-  CONFIG_LOCAL="$TMP/config.yaml" \
+  CONFIG_LOCAL="${PARITY_CONFIG_LOCAL:-$TMP/config.yaml}" \
   CONFIG_URI=gs://test-config-bucket/deployment.yaml \
   CREDENTIAL_FILE="$TMP/credential.yaml" \
   IMAGE_REF=europe-west1-docker.pkg.dev/test/repo/image@sha256:current \
   RUN_RECORD_PRESERVED="$run_record_preserved" \
-  OPERATOR_IDENTITY=operator@example.test PMAX_PARITY_LOCAL_CONFIRMED=1 \
+  OPERATOR_IDENTITY=operator@example.test PMAX_PARITY_LOCAL_CONFIRMED="${PARITY_LOCAL_CONFIRMED-1}" \
   run_phase "$PHASES/80-parity.sh" deploy none none none
 }
 
@@ -4401,18 +4279,31 @@ test_parity_image_digest_gate() {
   local malformed_detail_response invalid_detail_response
   local wrong_query_hash_response wrong_reference_commit_response
   local wrong_api_version_response
-  matching_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\"}"}]'
-  failed_response='[{"run_id":"parity-1234567890-2026-08-27","status":"FAILED","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\"}"}]'
+  matching_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
+  failed_response='[{"run_id":"parity-1234567890-2026-08-27","status":"FAILED","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
   mismatch_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:previous\"}"}]'
   missing_detail_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS"}]'
   missing_digest_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"passed\":true}"}]'
   malformed_detail_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{not json"}]'
   invalid_detail_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"null"}]'
-  wrong_query_hash_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"wrong-query-hash\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\"}"}]'
-  wrong_reference_commit_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"wrong-reference-commit\",\"api_version\":\"v25\"}"}]'
-  wrong_api_version_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v24\"}"}]'
+  wrong_query_hash_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"wrong-query-hash\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
+  wrong_reference_commit_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"wrong-reference-commit\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
+  wrong_api_version_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v24\",\"result\":{\"matched_metrics\":3}}"}]'
 
   run_parity_case "$matching_response" parity-match >"$TMP/parity-match.out"
+  # Parity runs locally as the operator, never as the Cloud Run runtime.
+  if grep -Fq 'run jobs execute' "$TMP/parity-match-gcloud.log"; then
+    fail "phase 80 executed parity as the Cloud Run runtime identity"
+  fi
+  if PARITY_LOCAL_CONFIRMED= run_parity_case "$matching_response" parity-unconfirmed \
+    >"$TMP/parity-unconfirmed.out" 2>&1; then
+    fail "phase 80 accepted parity evidence before the operator confirmed the local run"
+  fi
+  assert_contains "$TMP/parity-unconfirmed.out" "then set PMAX_PARITY_LOCAL_CONFIRMED=1"
+  # Label reads come first; the parity evidence is the one query.
+  if grep -Fq ' query ' "$TMP/parity-unconfirmed-bq.log"; then
+    fail "phase 80 read parity evidence before the operator confirmed the local run"
+  fi
   assert_contains "$TMP/parity-match.out" \
     "PMAX_CONFIG=gs://test-config-bucket/deployment.yaml"
   if grep -Fq -- "$TMP/config.yaml" "$TMP/parity-match.out"; then
@@ -4531,9 +4422,96 @@ PY
   assert_contains "$TMP/parity-wrong-api-version.out" \
     "operator-run local parity api_version mismatch: expected v25, got v24"
   assert_contains "$TMP/parity-match-bq.log" "SELECT run_id, status, detail FROM"
+
+  # A SUCCESS row that compared no metric, or that lacks the count, is refused.
+  local zero_metrics_response no_result_response response label
+  zero_metrics_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":0}}"}]'
+  no_result_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\"}"}]'
+  [[ "$zero_metrics_response" != "$matching_response" && "$no_result_response" != "$matching_response" ]] || \
+    fail "parity metric fixtures did not change the matching response"
+  for label in parity-zero-metrics parity-no-result; do
+    response="$zero_metrics_response"
+    [[ "$label" != parity-no-result ]] || response="$no_result_response"
+    if run_parity_case "$response" "$label" >"$TMP/$label.out" 2>&1; then
+      fail "phase 80 accepted parity evidence that compared no metric ($label)"
+    fi
+    assert_contains "$TMP/$label.out" "compared no metrics"
+    [[ ! -f "$TMP/$label-root/deployments/test-pmax-project/parity-evidence-sha256-current.json" ]] || \
+      fail "phase 80 wrote parity evidence for a comparison of nothing ($label)"
+  done
+  # The parity account must be one of the configured accounts.
+  if PMAX_PARITY_ACCOUNT=9999999999 run_parity_case "$matching_response" parity-foreign-account \
+    >"$TMP/parity-foreign-account.out" 2>&1; then
+    fail "phase 80 accepted a parity account outside the configured accounts"
+  fi
+  assert_contains "$TMP/parity-foreign-account.out" \
+    "parity account 9999999999 is not in the configured accounts"
+  [[ ! -s "$TMP/parity-foreign-account-bq.log" ]] || \
+    fail "phase 80 read the ledger for a parity account outside the configuration"
+
+  # The parity run records config.api_version, so a config that pins
+  # another version is accepted with it and refused with the package default.
+  { cat "$TMP/config.yaml"; printf '\napi_version: v24\n'; } >"$TMP/config-v24.yaml"
+  PARITY_CONFIG_LOCAL="$TMP/config-v24.yaml" run_parity_case "$wrong_api_version_response" \
+    parity-config-api-version >"$TMP/parity-config-api-version.out" 2>&1 \
+    || fail "phase 80 refused parity detail matching the config api_version"
+  assert_contains "$TMP/parity-config-api-version-root/deployments/test-pmax-project/parity-evidence-sha256-current.json" \
+    '"api_version": "v24"'
+  if PARITY_CONFIG_LOCAL="$TMP/config-v24.yaml" run_parity_case "$matching_response" \
+    parity-config-api-default >"$TMP/parity-config-api-default.out" 2>&1; then
+    fail "phase 80 accepted the package default api_version against a config pin"
+  fi
+  assert_contains "$TMP/parity-config-api-default.out" \
+    "operator-run local parity api_version mismatch: expected v24, got v25"
 }
 
 test_parity_image_digest_gate
+
+test_parity_rebinds_identity_validated_by_an_earlier_review() {
+  # Same-digest upgrade: the digest-keyed parity record still carries the
+  # identity a previous generation's signed review validated. Phase 80 must
+  # bind the fresh parity instead of carrying that consumed identity forward
+  # (2026-10-12 live defect: phase 85 then expected the two-week-old parity).
+  local response records label
+  response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
+  seed_parity_root() {
+    local root="$1" validated_parity="$2"
+    records="$root/deployments/test-pmax-project"
+    mkdir -p "$records"
+    cat >"$records/parity-evidence-sha256-current.json" <<'JSON'
+{"parity_run_id": "parity-1234567890-2026-08-01", "date": "2026-08-01",
+ "image_digest": "europe-west1-docker.pkg.dev/test/repo/image@sha256:current",
+ "query_hash": "old", "reference_commit": "old", "api_version": "v24", "resource_labels": {}}
+JSON
+    printf '{"validated": true, "run_id": "old-generation-run", "parity_run_id": "%s"}\n' \
+      "$validated_parity" >"$records/signed-review-validation-sha256-current.json"
+  }
+
+  label=parity-rebind-validated
+  seed_parity_root "$TMP/$label-root" parity-1234567890-2026-08-01
+  run_parity_case "$response" "$label" "$TMP/$label-root" 1 >"$TMP/$label.out" 2>&1 \
+    || fail "phase 80 refused a same-digest upgrade whose old parity identity was already validated"
+  assert_contains "$TMP/$label.out" "already validated by an earlier signed review; binding fresh parity"
+  assert_contains "$records/parity-evidence-sha256-current.json" '"parity_run_id": "parity-1234567890-2026-08-27"'
+  assert_contains "$records/parity-evidence-sha256-current.json" '"date": "2026-08-27"'
+
+  label=parity-keep-unvalidated
+  seed_parity_root "$TMP/$label-root" parity-1234567890-2026-07-01
+  run_parity_case "$response" "$label" "$TMP/$label-root" 1 >"$TMP/$label.out" 2>&1 \
+    || fail "phase 80 refused an in-generation retry with an unvalidated parity identity"
+  assert_contains "$TMP/$label.out" "preserving unvalidated parity evidence identity"
+  assert_contains "$records/parity-evidence-sha256-current.json" '"parity_run_id": "parity-1234567890-2026-08-01"'
+
+  label=parity-keep-first-deploy
+  seed_parity_root "$TMP/$label-root" parity-1234567890-2026-08-01
+  FIRST_DEPLOY_CONTINUATION=1 run_parity_case "$response" "$label" "$TMP/$label-root" 1 \
+    >"$TMP/$label.out" 2>&1 \
+    || fail "phase 80 refused a first-deployment continuation retry"
+  assert_contains "$TMP/$label.out" "preserving unvalidated parity evidence identity"
+  assert_contains "$records/parity-evidence-sha256-current.json" '"parity_run_id": "parity-1234567890-2026-08-01"'
+}
+
+test_parity_rebinds_identity_validated_by_an_earlier_review
 
 uv run python - "$PR_WORKFLOW" <<'PY'
 from __future__ import annotations
@@ -4577,8 +4555,8 @@ assert "main" in triggers["push"]["branches"]
 assert "pull_request" in triggers
 PY
 
-(cd "$ROOT" && uv run pytest -q tests/unit/test_scrub_check.py \
-  -k 'oidc_permission or oidc_exception')
+(cd "$ROOT" && uv run pytest -q -p no:cacheprovider tests/unit/test_scrub_check.py \
+  -k 'retired_trusted_workflow')
 
 
 # Operator gate and loud failures: exercise the real function bodies in isolation.
@@ -4604,7 +4582,7 @@ fi
 assert_contains "$TMP/review-confirmed.out" \
   "PMAX_CONFIRMED_PHASES must not list 85-review"
 
-# F1 (round-3 confirmation): a pre-confirmed 85-review must be refused before ANY phase runs, not at 85's turn.
+# A pre-confirmed 85-review must be refused before ANY phase runs, not at 85's turn.
 : >"$TMP/early-review.log"
 if PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/early-review.log" \
   FAKE_CONFIG="$TMP/config.yaml" FAKE_JOB_EXISTS=1 FAKE_CONFIG_OBJECT_EXISTS=1 \
@@ -4622,38 +4600,180 @@ if PLAN=0 bash -c "source '$DEPLOY_FUNCS'; run_cmd false" >"$TMP/loud.out" 2>&1;
 fi
 assert_contains "$TMP/loud.out" "phase command failed"
 
-assert_contains "$ROOT/deploy/phases/25-dry-run.sh" "first deploy: cost dry-run skipped"
-# shellcheck disable=SC2016
-assert_contains "$ROOT/deploy/phases/68-migration.sh" '--target-dataset "$DATASET_MARTS" --dry-run'
-assert_contains "$ROOT/deploy/phases/88-rehearsal.sh" 'DATASET_MARTS,--dry-run'
-assert_contains "$ROOT/deploy/phases/88-rehearsal.sh" 'DATASET_VERIFY"'
-# shellcheck disable=SC2016
-if grep -Fq -- '--target-dataset "$DATASET_VERIFY" --dry-run' "$ROOT/deploy/phases/25-dry-run.sh"; then
-  fail "phase 25 still dry-runs into the empty verification dataset"
-fi
+# The lines a phase printed in a ladder plan, from its PHASE header to the next one.
+plan_section() {
+  awk -v header="PHASE $2 " 'index($0, "PHASE ") == 1 { inside = (index($0, header) == 1); next } inside' "$1"
+}
+# One phase alone, sourced after every function of deploy.sh, as the ladder runs it.
+DEPLOY_ALL_FUNCS="$TMP/deploy-all-funcs.sh"
+uv run python - "$DEPLOY" "$DEPLOY_ALL_FUNCS" <<'PY_DEPLOY_FUNCS'
+import re
+import sys
+from pathlib import Path
 
-if grep -Fq -- '--dimensions="user=' "$ROOT/deploy/phases/45-wif.sh"; then
+source = Path(sys.argv[1]).read_text()
+Path(sys.argv[2]).write_text('\n'.join(re.findall(r'^\w+\(\) \{\n.*?^\}', source, re.M | re.S)) + '\n')
+PY_DEPLOY_FUNCS
+run_ladder_phase() {
+  bash -c 'set -euo pipefail; source "$1"; source "$2"' run-ladder-phase "$DEPLOY_ALL_FUNCS" "$1"
+}
+
+# Phase 25 has no marts to estimate against on a first deploy and says so; on
+# an upgrade its cost dry run waits for phase 68, so it never dry-runs into the
+# empty verification dataset.
+plan_section "$TMP/plan.out" 25-dry-run >"$TMP/plan-25.out"
+assert_contains "$TMP/plan-25.out" "first deploy: cost dry-run skipped"
+plan_section "$TMP/upgrade-plan.out" 25-dry-run >"$TMP/upgrade-plan-25.out"
+assert_contains "$TMP/upgrade-plan-25.out" "upgrade: cost dry-run runs after phase 68 schema migration"
+for phase25_plan in "$TMP/plan-25.out" "$TMP/upgrade-plan-25.out"; do
+  if grep -F 'dry-run' "$phase25_plan" | grep -Fq 'pmax_marts_verify'; then
+    fail "phase 25 dry-runs into the empty verification dataset: $(cat "$phase25_plan")"
+  fi
+done
+
+# Phase 68 dry-runs the rebuild against the live marts it just migrated, on both
+# routes. Its order after the migration statements is asserted by
+# test_phase68_plan_prints_migration_before_live_marts_dry_run.
+for plan_file in "$TMP/plan.out" "$TMP/upgrade-plan.out"; do
+  plan_section "$plan_file" 68-migration >"$TMP/plan-68.out"
+  grep -Eq '^PLAN  env PMAX_CONFIG=[^ ]+ uv run pmax-pack rebuild --as-of [0-9-]+ --target-dataset pmax_marts --dry-run $' \
+    "$TMP/plan-68.out" || \
+    fail "phase 68 plan in $plan_file lacks the dry-run rebuild against pmax_marts"
+done
+
+# Phase 88 first dry-runs the rebuild on live marts through the deployed job,
+# then rebuilds the twin. The twin rebuild as executed is also asserted by
+# test_v210_anchor_rollback_runs_in_runbook_order_on_the_twin (rehearsal harness).
+plan_section "$TMP/plan.out" 88-rehearsal >"$TMP/plan-88.out"
+marts_dry_run="$(grep -nE '^PLAN  gcloud run jobs execute pmax-pack-daily .*--args=rebuild\\,--as-of\\,[0-9-]+\\,--target-dataset\\,pmax_marts\\,--dry-run ' \
+  "$TMP/plan-88.out" | cut -d: -f1 || true)"
+twin_rebuild="$(grep -nE '^PLAN  gcloud run jobs execute pmax-pack-daily .*--args=rebuild\\,--as-of\\,[0-9-]+\\,--target-dataset\\,pmax_marts_verify ' \
+  "$TMP/plan-88.out" | cut -d: -f1 || true)"
+[[ "$marts_dry_run" =~ ^[0-9]+$ ]] || fail "phase 88 plan lacks one dry-run rebuild against pmax_marts: $(cat "$TMP/plan-88.out")"
+[[ "$twin_rebuild" =~ ^[0-9]+$ ]] || fail "phase 88 plan lacks one rebuild of the twin pmax_marts_verify"
+(( marts_dry_run < twin_rebuild )) || fail "phase 88 rebuilds the twin before the live-marts dry run"
+
+# Phase 45 on its own, planned with a measured quota value: the override is
+# project-wide (no per-principal dimension, which Google refuses on this metric)
+# on the per-user daily unit, and carries the operator's MiB value.
+mkdir -p "$TMP/phase45-plan"
+: >"$TMP/phase45-plan.log"
+PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/phase45-plan.log" PLAN=1 PROJECT=test-pmax-project \
+PROJECT_NUMBER=123456789012 WORK_DIR="$TMP/phase45-plan" PMAX_CI_DAILY_QUERY_QUOTA_MIB=51200 \
+  run_ladder_phase "$PHASES/45-wif.sh" >"$TMP/phase45-plan.out" 2>&1 || \
+  fail "phase 45 plan failed: $(cat "$TMP/phase45-plan.out")"
+[[ ! -s "$TMP/phase45-plan.log" ]] || fail "phase 45 plan ran gcloud: $(cat "$TMP/phase45-plan.log")"
+# The retired trusted workflow's federation is no longer provisioned, and
+# phase 45 grants nothing.
+if grep -E '^PLAN  ' "$TMP/phase45-plan.out" | \
+  grep -Eq "workload-identity|principalSet|PMAX_GITHUB_|add-iam-policy-binding|grant_dataset_access"; then
+  fail "phase 45 still provisions the retired workflow federation or grants a role"
+fi
+grep '^PLAN  gcloud alpha services quota update ' "$TMP/phase45-plan.out" >"$TMP/phase45-quota-update.out" || \
+  fail "phase 45 plan prints no quota override"
+[[ "$(wc -l <"$TMP/phase45-quota-update.out")" -eq 1 ]] || fail "phase 45 plan prints more than one quota override"
+assert_contains "$TMP/phase45-quota-update.out" \
+  '--metric=bigquery.googleapis.com/quota/query/usage --unit=1/d/\{project\}/\{user\} --value=51200 '
+if grep -Fq -- '--dimensions' "$TMP/phase45-quota-update.out"; then
   fail "phase 45 still requests a per-principal quota dimension (unsupported live)"
 fi
-assert_contains "$ROOT/deploy/phases/45-wif.sh" '--unit="1/d/{project}/{user}"'
-
-assert_contains "$ROOT/deploy/phases/45-wif.sh" 'PMAX_CI_DAILY_QUERY_QUOTA_MIB'
-assert_contains "$ROOT/deploy/phases/45-wif.sh" 'resource.label."service"="bigquery.googleapis.com"'
-assert_contains "$ROOT/deploy/phases/45-wif.sh" 'metric.label."quota_metric"'
-if grep -Fq 'metric.label."service"' "$ROOT/deploy/phases/45-wif.sh"; then
-  fail "quota alert still filters on a metric label that does not exist on consumer_quota"
+# Without the measured value the plan names the input to set, and a real run refuses.
+plan_section "$TMP/plan.out" 45-wif >"$TMP/plan-45.out"
+grep '^PLAN  gcloud alpha services quota update ' "$TMP/plan-45.out" | \
+  grep -Fq -- '--value=\<set-PMAX_CI_DAILY_QUERY_QUOTA_MIB\> ' || \
+  fail "phase 45 plan does not name PMAX_CI_DAILY_QUERY_QUOTA_MIB for the quota value"
+: >"$TMP/phase45-unset.log"
+if PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/phase45-unset.log" PLAN=0 PROJECT=test-pmax-project \
+  PROJECT_NUMBER=123456789012 WORK_DIR="$TMP/phase45-plan" \
+  run_ladder_phase "$PHASES/45-wif.sh" >"$TMP/phase45-unset.out" 2>&1; then
+  fail "phase 45 ran without PMAX_CI_DAILY_QUERY_QUOTA_MIB"
 fi
+assert_contains "$TMP/phase45-unset.out" \
+  "PMAX_CI_DAILY_QUERY_QUOTA_MIB must be the measured MiB-per-day value"
+[[ ! -s "$TMP/phase45-unset.log" ]] || fail "phase 45 called gcloud before it refused a missing quota value"
 
-assert_contains "$ROOT/deploy/phases/45-wif.sh" 'ALIGN_COUNT_TRUE'
-if awk '/quota\/exceeded/,/ALIGN_/' "$ROOT/deploy/phases/45-wif.sh" | grep -q ALIGN_DELTA; then
-  fail "quota-exceeded alert still uses ALIGN_DELTA on a BOOL gauge"
+# Phase 45 writes the query quota override only when the live value
+# differs; a failed, empty or unreadable read writes it.
+awk '/^# Per-user daily cap applied project-wide/,/^NOTIFICATION_CHANNEL=/' "$ROOT/deploy/phases/45-wif.sh" \
+  | grep -v '^NOTIFICATION_CHANNEL=' >"$TMP/45-quota.sh"
+grep -q 'alpha services quota update' "$TMP/45-quota.sh" || fail "phase 45 quota block not found"
+quota_metric_json() {
+  printf '[{"metric":"bigquery.googleapis.com/quota/query/usage","consumerQuotaLimits":[{"unit":"1/d/{project}/{user}","quotaBuckets":[{"effectiveLimit":"%s","consumerOverride":{"overrideValue":"%s"}}]}]}]' "$1" "$1"
+}
+run_quota_case() {
+  : >"$TMP/quota.log"
+  PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/quota.log" PLAN=0 PROJECT=test-pmax-project \
+  PROJECT_NUMBER=123456789012 CI_DAILY_QUOTA=51200 \
+    run_phase "$TMP/45-quota.sh" plain execute none none >"$TMP/quota.out" 2>&1 \
+    || fail "phase 45 quota block failed: $(cat "$TMP/quota.out")"
+}
+FAKE_QUOTA_LIST="$(quota_metric_json 51200)" run_quota_case
+if grep -q 'alpha services quota update' "$TMP/quota.log"; then
+  fail "phase 45 rewrote an unchanged query quota override"
 fi
+assert_contains "$TMP/quota.out" "already 51200 MiB; not written"
+for quota_case in different failed empty malformed; do
+  case "$quota_case" in
+    different) FAKE_QUOTA_LIST="$(quota_metric_json 40960)" run_quota_case ;;
+    failed) FAKE_QUOTA_LIST_FAIL=1 run_quota_case ;;
+    empty) FAKE_QUOTA_LIST='[]' run_quota_case ;;
+    malformed) FAKE_QUOTA_LIST='{not json' run_quota_case ;;
+  esac
+  grep -q 'alpha services quota update --consumer=projects/123456789012 .*--value=51200' "$TMP/quota.log" || \
+    fail "phase 45 skipped the quota write after a $quota_case read"
+  grep -F 'alpha services quota update ' "$TMP/quota.log" | \
+    grep -Fq -- '--metric=bigquery.googleapis.com/quota/query/usage --unit=1/d/{project}/{user} --value=51200 ' || \
+    fail "phase 45 wrote the quota override without the per-user daily unit after a $quota_case read"
+  if grep -F 'alpha services quota update ' "$TMP/quota.log" | grep -Fq -- '--dimensions'; then
+    fail "phase 45 still requests a per-principal quota dimension (unsupported live)"
+  fi
+done
+# The quota alert the plan creates: the policy file it sends watches the
+# consumer_quota series of BigQuery (the service is a resource label there, not
+# a metric label) and counts the true samples of the BOOL quota/exceeded gauge.
+quota_policy="$TMP/phase45-plan/ci-quota-alert.json"
+grep -Eq "^PLAN  gcloud monitoring policies create --project=test-pmax-project --policy-from-file=$quota_policy --quiet" \
+  "$TMP/phase45-plan.out" || fail "phase 45 plan does not create the quota alert from $quota_policy"
+uv run python - "$quota_policy" <<'PY_QUOTA_ALERT' || fail "phase 45 quota alert policy is wrong"
+import json
+import sys
 
-if [[ "$(grep -n 'configure-docker' "$ROOT/deploy/phases/50-build-deploy.sh" | head -1 | cut -d: -f1)" -gt "$(grep -n 'docker buildx build' "$ROOT/deploy/phases/50-build-deploy.sh" | head -1 | cut -d: -f1)" ]]; then
-  fail "phase 50 must configure the Artifact Registry credential helper before the push"
-fi
-# shellcheck disable=SC2016
-assert_contains "$ROOT/deploy/phases/50-build-deploy.sh" 'configure-docker "$REGION-docker.pkg.dev"'
+policy = json.load(open(sys.argv[1], encoding="utf-8"))
+exceeded = [c["conditionThreshold"] for c in policy["conditions"]
+            if 'metric.type="serviceruntime.googleapis.com/quota/exceeded"' in c["conditionThreshold"]["filter"]]
+assert len(exceeded) == 1, policy
+condition = exceeded[0]
+terms = condition["filter"].split(" AND ")
+assert 'resource.type="consumer_quota"' in terms, condition["filter"]
+assert 'resource.label."service"="bigquery.googleapis.com"' in terms, condition["filter"]
+assert 'metric.label."quota_metric"="bigquery.googleapis.com/quota/query/usage"' in terms, condition["filter"]
+assert 'metric.label."service"' not in condition["filter"], condition["filter"]
+aligners = [a["perSeriesAligner"] for a in condition["aggregations"]]
+assert aligners == ["ALIGN_COUNT_TRUE"], aligners
+PY_QUOTA_ALERT
+
+# Phase 50 on its own, planned for a local build in a region other than the
+# ladder's: the credential helper is set up for that region's registry before
+# the build pushes to it.
+: >"$TMP/phase50-plan.log"
+: >"$TMP/phase50-plan-docker.log"
+mkdir -p "$TMP/phase50-plan"
+PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/phase50-plan.log" FAKE_DOCKER_LOG="$TMP/phase50-plan-docker.log" \
+PLAN=1 UPGRADE=0 PROJECT=test-pmax-project REGION=us-central1 WORK_DIR="$TMP/phase50-plan" \
+PHASE_STATE="$TMP/phase50-plan/phase-state.env" PMAX_BUILD_MODE=local PMAX_IMAGE_TAG=test-tag \
+BUILD_SA=pmax-build@test-pmax-project.iam.gserviceaccount.com \
+RUNTIME_SA=pmax-runtime@test-pmax-project.iam.gserviceaccount.com CONFIG_URI=gs://test-config-bucket/test.yaml \
+REPORT_BUCKET=test-report-bucket SECRET_NAME=pmax-google-ads SECRET_VERSION=7 \
+  run_ladder_phase "$PHASES/50-build-deploy.sh" >"$TMP/phase50-plan.out" 2>&1 || \
+  fail "phase 50 plan failed: $(cat "$TMP/phase50-plan.out")"
+[[ ! -s "$TMP/phase50-plan.log" && ! -s "$TMP/phase50-plan-docker.log" ]] || fail "phase 50 plan ran gcloud or docker"
+helper_line="$(grep -nxF 'PLAN  gcloud auth configure-docker us-central1-docker.pkg.dev --quiet ' "$TMP/phase50-plan.out" | cut -d: -f1 || true)"
+build_line="$(grep -nE '^PLAN  docker buildx build .*--push --tag us-central1-docker\.pkg\.dev/test-pmax-project/pmax-pack/pmax-pack:test-tag ' \
+  "$TMP/phase50-plan.out" | cut -d: -f1 || true)"
+[[ "$helper_line" =~ ^[0-9]+$ ]] || \
+  fail "phase 50 must configure the credential helper for the region's registry: $(cat "$TMP/phase50-plan.out")"
+[[ "$build_line" =~ ^[0-9]+$ ]] || fail "phase 50 local plan prints no build of the region's image"
+(( helper_line < build_line )) || fail "phase 50 must configure the Artifact Registry credential helper before the push"
 
 # Cloud Build uploads the source tree filtered by .gcloudignore, so every path
 # the Docker context keeps off the build (credentials included) stays off it too.
@@ -4667,9 +4787,23 @@ for split_suite in lib.sh test_deploy_review.sh test_deploy_first_run.sh; do
   [[ -f "$ROOT/deploy/tests/$split_suite" ]] || \
     fail "deploy harness split is missing $split_suite"
 done
-assert_contains "$ROOT/Makefile" "deploy-test:"
-assert_contains "$ROOT/Makefile" "bash deploy/tests/test_deploy_review.sh"
-assert_contains "$ROOT/Makefile" "bash deploy/tests/test_deploy_first_run.sh"
+# make deploy-test runs every deploy harness.
+env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL make -n --no-print-directory -C "$ROOT" deploy-test \
+  >"$TMP/make-deploy-test.out" 2>&1 || fail "make -n deploy-test failed: $(cat "$TMP/make-deploy-test.out")"
+for harness in test_deploy_plan.sh test_deploy_review.sh test_deploy_first_run.sh test_deploy_live_ladder.sh; do
+  grep -Eq "^bash deploy/tests/$harness( |$)" "$TMP/make-deploy-test.out" || \
+    fail "make deploy-test does not run $harness: $(cat "$TMP/make-deploy-test.out")"
+done
+
+# lib.sh drops inherited ladder inputs and gcloud properties and keeps the
+# harness's own PMAX_TEST_* knobs.
+env PMAX_CONFIG=leaked-config CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=leaked-identity \
+  PMAX_TEST_KEEP=kept bash -c 'source "$0"
+    [[ -z "${PMAX_CONFIG+x}" ]] || { echo "PMAX_CONFIG leaked"; exit 1; }
+    [[ -z "${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT+x}" ]] || { echo "CLOUDSDK_* leaked"; exit 1; }
+    [[ "${PMAX_TEST_KEEP:-}" == kept ]] || { echo "PMAX_TEST_* was dropped"; exit 1; }' \
+  "$ROOT/deploy/tests/lib.sh" >"$TMP/env-scrub.out" 2>&1 || \
+  fail "lib.sh environment scrub: $(cat "$TMP/env-scrub.out")"
 
 bash "$ROOT/deploy/tests/test_deploy_rehearsal.sh"
 

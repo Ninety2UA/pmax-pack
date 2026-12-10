@@ -2,20 +2,18 @@
 from __future__ import annotations
 
 import json
-import re
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from datetime import timedelta
 from threading import Event, Lock
 
-import duckdb
 import pytest
-from sqlglot import transpile
 from datetime import date, datetime, timezone
 
-from google.api_core.exceptions import NotFound
 from google.cloud.bigquery import SchemaField, Table, TimePartitioning, TimePartitioningType
 
-from pmax_pack.extract import RowSpool, close_staging, fetched_date_range, report_to_rows, stage_rows
+from pmax_pack.extract import RowSpool, close_staging
+from fakes import FakeReport, SwapRunningBQ
+from row_helpers import fetched_date_range, report_to_rows, stage_rows
 from pmax_pack.loader import (
     ensure_dataset,
     ensure_table,
@@ -30,153 +28,10 @@ QUERY_HASH = "qhash"
 
 
 class FakeJob:
+    """A finished future for the spy pool below."""
+
     def result(self, timeout=None):
         return []
-
-
-class RecordingBQ:
-    def __init__(self):
-        self.datasets: dict[str, object] = {}
-        self.tables: dict[str, object] = {}
-        self.loads: list[dict] = []
-        self.queries: list[dict] = []
-        self.created_tables: list = []
-        self.data: dict[str, list] = {}
-        self.deleted: list[str] = []
-        self.fail_before_commit = False
-        self.rollbacks = 0
-        self.executed_sql: list[str] = []
-        self.get_dataset_calls: list[str] = []
-        self.get_table_calls: list[str] = []
-
-    def get_dataset(self, dataset_id, **kwargs):
-        self.get_dataset_calls.append(str(dataset_id))
-        if str(dataset_id) not in self.datasets:
-            raise NotFound(str(dataset_id))
-        return self.datasets[str(dataset_id)]
-
-    def create_dataset(self, dataset, exists_ok=False):
-        project = getattr(dataset, "project", None)
-        ds = getattr(dataset, "dataset_id", None)
-        key = f"{project}.{ds}" if project and ds else str(dataset)
-        self.datasets[key] = dataset
-        self.datasets[str(dataset)] = dataset
-        return dataset
-
-    def get_table(self, table_id, **kwargs):
-        self.get_table_calls.append(str(table_id))
-        if str(table_id) not in self.tables:
-            raise NotFound(str(table_id))
-        return self.tables[str(table_id)]
-
-    def create_table(self, table, exists_ok=False):
-        tid = f"{table.project}.{table.dataset_id}.{table.table_id}"
-        self.tables[tid] = table
-        self.created_tables.append(table)
-        return table
-
-    def load_table_from_file(self, file_obj, destination, job_config=None, **kwargs):
-        raw = file_obj.read()
-        if isinstance(raw, str):
-            raw = raw.encode("utf-8")
-        rows = []
-        if raw.strip():
-            for line in raw.splitlines():
-                if line.strip():
-                    rows.append(json.loads(line))
-        write = None
-        if job_config is not None:
-            write = getattr(job_config, "write_disposition", None)
-        self.loads.append(
-            {
-                "destination": str(destination),
-                "rows": rows,
-                "write_disposition": write,
-                "job_config": job_config,
-                "schema": getattr(job_config, "schema", None) if job_config else None,
-            }
-        )
-        self.data[str(destination)] = rows
-        return FakeJob()
-
-    def query(self, sql, job_config, job_id_prefix=None):
-        self.queries.append({"sql": sql, "job_config": job_config})
-        client = self
-
-        class SwapJob(FakeJob):
-            def result(self, timeout=None):
-                params = {p.name: p.value for p in job_config.query_parameters}
-                target = re.search(r"DELETE FROM `([^`]+)`", sql)[1]
-                landing = re.search(r"DROP TABLE IF EXISTS `([^`]+)`", sql)[1]
-                # Same table localization and sqlglot dialect route as
-                # tests/sql/test_data_model_fixture.py::_duckdb_sql. Only ASSERT
-                # is unsupported locally; retain the transaction and all DML.
-                script = re.sub(r"^ASSERT\b.*?;\s*", "", sql, count=1, flags=re.DOTALL)
-                script = re.sub(r"`[^`]+\.([A-Za-z_][A-Za-z0-9_]*)`",
-                                lambda m: f"`{m[1]}`", script)
-                for name, value in params.items():
-                    script = script.replace(f"@{name}", f"DATE '{value}'")
-                statements = transpile(script, read="bigquery", write="duckdb")
-                types = {"INTEGER": "BIGINT", "INT64": "BIGINT", "FLOAT": "DOUBLE",
-                         "FLOAT64": "DOUBLE", "STRING": "VARCHAR",
-                         "DATE": "DATE", "TIMESTAMP": "TIMESTAMP", "BOOLEAN": "BOOLEAN", "BOOL": "BOOLEAN"}
-                with duckdb.connect(config={"threads": 1}) as connection:
-                    for reference in (target, landing):
-                        fields = client.tables[reference].schema
-                        definition = ", ".join(f'"{f.name}" {types[f.field_type]}' for f in fields)
-                        local = reference.rsplit(".", 1)[1]
-                        connection.execute(f'CREATE TABLE "{local}" ({definition})')
-                        rows = client.data.get(reference, [])
-                        if rows:
-                            placeholders = ", ".join("?" for _ in fields)
-                            connection.executemany(
-                                f'INSERT INTO "{local}" VALUES ({placeholders})',
-                                [[row.get(f.name) for f in fields] for row in rows],
-                            )
-                    failure = None
-                    transaction_active = False
-                    try:
-                        for statement in statements:
-                            connection.execute(statement)
-                            client.executed_sql.append(statement)
-                            if statement.startswith("BEGIN"):
-                                transaction_active = True
-                            elif statement.startswith("COMMIT"):
-                                transaction_active = False
-                            if client.fail_before_commit and statement.startswith("DELETE"):
-                                connection.execute("SELECT error('injected before COMMIT')")
-                    except duckdb.Error as exc:
-                        assert transaction_active, "BEGIN TRANSACTION must execute before rollback"
-                        connection.execute("ROLLBACK")
-                        client.rollbacks += 1
-                        failure = exc
-                    result = connection.execute(f'SELECT * FROM "{target.rsplit(".", 1)[1]}"')
-                    columns = [column[0] for column in result.description]
-                    client.data[target] = [
-                        {name: value.replace(tzinfo=timezone.utc).isoformat() if isinstance(value, datetime)
-                         else value.isoformat() if isinstance(value, date) else value
-                         for name, value in zip(columns, row) if value is not None}
-                        for row in result.fetchall()
-                    ]
-                    if failure:
-                        raise RuntimeError(str(failure)) from failure
-                    assert not connection.execute(
-                        "SELECT 1 FROM information_schema.tables WHERE table_name = ?",
-                        [landing.rsplit(".", 1)[1]],
-                    ).fetchall()
-                    client.delete_table(landing, not_found_ok=True)
-                return []
-
-        return SwapJob()
-
-    def list_tables(self, dataset):
-        return list(self.tables.values())
-
-    def delete_table(self, table, not_found_ok=False):
-        key = str(table)
-        self.deleted.append(key)
-        self.tables.pop(key, None)
-        self.data.pop(key, None)
 
 
 @pytest.fixture(params=("list", "spool"))
@@ -196,16 +51,6 @@ def fact_staging(request):
     yield build
     for staging in created:
         close_staging(staging)
-
-
-class FakeReport:
-    def __init__(self, rows):
-        self._rows = rows
-
-    def to_list(self, row_type="list", **kwargs):
-        if row_type == "dict":
-            return [dict(r) for r in self._rows]
-        return self._rows
 
 
 def _row(day: str, conversions: float, account_id: int = 1234567890):
@@ -301,7 +146,7 @@ def test_clustering_includes_grain_keys():
 
 
 def test_ae6_second_swap_replaces_fact_values_without_duplicates(fact_staging):
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     for conversions in (1.0, 9.0):
         rows = report_to_rows([_row("2026-08-20", conversions)], RUN_ID, NOW, QUERY_HASH)
         assert flush_staged(
@@ -317,7 +162,7 @@ def test_ae6_second_swap_replaces_fact_values_without_duplicates(fact_staging):
 
 
 def test_swap_clears_empty_interior_day(fact_staging):
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     target = "example-project.pmax_raw.volume_campaign"
     client.data[target] = [_row("2026-08-02", 99)]
     rows = [_row("2026-08-01", 1), _row("2026-08-03", 2)]
@@ -330,7 +175,7 @@ def test_swap_clears_empty_interior_day(fact_staging):
 
 
 def test_trailing_empty_day_beyond_fetched_max_is_not_replaced(fact_staging):
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     target = "example-project.pmax_raw.volume_campaign"
     untouched = _row("2026-08-20", 99)
     client.data[target] = [untouched]
@@ -347,7 +192,7 @@ def test_trailing_empty_day_beyond_fetched_max_is_not_replaced(fact_staging):
 
 
 def test_ensure_dataset_get_then_create_eu():
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     ensure_dataset(client, "example-project", "pmax_raw", location="EU")
     assert client.get_dataset_calls
     created = list(client.datasets.values())[0]
@@ -355,7 +200,7 @@ def test_ensure_dataset_get_then_create_eu():
 
 
 def test_ensure_table_get_then_create_partition_and_cluster():
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     spec = RAW_TABLES["volume_campaign"]
     ensure_table(
         client,
@@ -369,8 +214,25 @@ def test_ensure_table_get_then_create_partition_and_cluster():
     assert created.clustering_fields == spec.clustering_fields
 
 
+def test_ensure_table_makes_no_call_after_the_stop_flag():
+    """A lookup still queued in the load pool at SIGTERM touches nothing."""
+    from pmax_pack.termination import STATE, RunTerminated
+
+    client = SwapRunningBQ()
+    STATE.stopping = True
+    try:
+        with pytest.raises(RunTerminated):
+            ensure_table(
+                client, RAW_TABLES["volume_campaign"],
+                project="example-project", dataset="pmax_raw",
+            )
+    finally:
+        STATE.stopping = False
+    assert client.tables == {}
+
+
 def test_ensure_table_skips_create_when_present():
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     spec = RAW_TABLES["volume_campaign"]
     sentinel = object()
     client.tables["example-project.pmax_raw.volume_campaign"] = sentinel
@@ -379,7 +241,7 @@ def test_ensure_table_skips_create_when_present():
 
 
 def test_fixture_loader_lands_through_load_rows():
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     spec = RAW_TABLES["volume_campaign"]
     rows = report_to_rows(
         FakeReport([_row("2026-08-20", 1.0)]), RUN_ID, NOW, QUERY_HASH
@@ -399,7 +261,7 @@ def test_fixture_loader_lands_through_load_rows():
 
 def test_entity_snapshot_writes_only_snapshot_partition():
     """Family D must not empty-fill fact-window days (KTD1/KTD3 snapshot replace)."""
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     spec = RAW_TABLES["entities_campaign"]
     row = {
         "account_id": 1,
@@ -444,6 +306,7 @@ def test_url_expansion_opt_out_is_nullable_bool_not_in_query():
     assert by_name["url_expansion_opt_out"].field_type == "BOOL"
     assert by_name["url_expansion_opt_out"].mode == "NULLABLE"
     sql = Path_queries("entities_campaign")
+    # GAQL runs only against the Google Ads API, so the query file is read as text.
     assert "url_expansion_opt_out" not in sql
 
 
@@ -462,7 +325,7 @@ def Path_queries(name: str) -> str:
 def test_load_job_clustering_matches_spec_on_decorator_load():
     """Live BigQuery rejects a decorator load to a clustered table unless the
     job declares matching clustering (2026-08-26 characterization)."""
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     spec = RAW_TABLES["volume_campaign"]
     load_rows(
         client,
@@ -482,7 +345,7 @@ def test_load_job_clustering_matches_spec_on_decorator_load():
 
 
 def test_load_job_time_partitioning_field_matches_spec():
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     spec = RAW_TABLES["volume_campaign"]
     rows = report_to_rows(
         FakeReport([_row("2026-08-20", 1.0)]), RUN_ID, NOW, QUERY_HASH
@@ -502,7 +365,7 @@ def test_load_job_time_partitioning_field_matches_spec():
     assert partitioning == {"type": "DAY", "field": "date"}
     assert job_config.ignore_unknown_values is False
     entity = RAW_TABLES["entities_campaign"]
-    client2 = RecordingBQ()
+    client2 = SwapRunningBQ()
     snap = [
         {
             "account_id": 1,
@@ -524,13 +387,6 @@ def test_load_job_time_partitioning_field_matches_spec():
     )
     entity_part = client2.loads[0]["job_config"].to_api_repr()["load"]["timePartitioning"]
     assert entity_part == {"type": "DAY", "field": "snapshot_date"}
-    from pathlib import Path
-
-    loader_src = (
-        Path(__file__).resolve().parents[2] / "src" / "pmax_pack" / "loader.py"
-    ).read_text(encoding="utf-8")
-    assert "field=spec.partition_field" in loader_src or 'partition_field=spec.partition_field' in loader_src
-    assert "partitioning_kwargs[\"field\"]" in loader_src
 
 
 def test_gaql_fixtures_aliases_match_schema_and_load():
@@ -541,9 +397,12 @@ def test_gaql_fixtures_aliases_match_schema_and_load():
     from gaarf.query_editor import QuerySpecification
 
     queries = Path(__file__).resolve().parents[2] / "src" / "pmax_pack" / "queries"
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     macros = {"start_date": "2026-08-01", "end_date": "2026-08-31", "api_version": "v25"}
-    for name, spec in RAW_TABLES.items():
+    from pmax_pack.extract import QUERY_FAMILIES, query_tables
+
+    covered = set()
+    for name in (name for names in QUERY_FAMILIES.values() for name in names):
         sql = (queries / f"{name}.sql").read_text(encoding="utf-8")
         qspec = QuerySpecification(
             text=sql,
@@ -551,15 +410,20 @@ def test_gaql_fixtures_aliases_match_schema_and_load():
             args={"macro": macros},
             api_version="v25",
         ).generate()
-        aliases = list(qspec.column_names)
-        fixture = load_gaql_fixture(name)
-        assert fixture, name
-        fixture_keys = set(fixture[0].keys())
-        assert set(aliases) == fixture_keys, (
-            name,
-            sorted(set(aliases) - fixture_keys),
-            sorted(fixture_keys - set(aliases)),
+        aliases = set(qspec.column_names)
+        # A split query's columns are its tables' fixture columns together.
+        fixture_keys = set()
+        for table in query_tables(name):
+            fixture = load_gaql_fixture(table)
+            assert fixture, table
+            fixture_keys |= set(fixture[0].keys())
+        assert aliases == fixture_keys, (
+            name, sorted(aliases - fixture_keys), sorted(fixture_keys - aliases),
         )
+        covered.update(query_tables(name))
+    assert covered == set(RAW_TABLES)
+    for name, spec in RAW_TABLES.items():
+        fixture_keys = set(load_gaql_fixture(name)[0].keys())
         schema_names = {f.name for f in spec.fields}
         extra = fixture_keys - schema_names
         assert not extra, (name, extra)
@@ -569,9 +433,44 @@ def test_gaql_fixtures_aliases_match_schema_and_load():
         _ = json.dumps(last["rows"])
 
 
+def test_entity_spool_uploads_as_written_without_a_second_file():
+    """An entity partition uploads the extraction spool's own file; the
+    loaded rows equal the rows appended."""
+    from pmax_pack.extract import RowSpool
+
+    uploaded = []
+
+    class Client(SwapRunningBQ):
+        def load_table_from_file(self, file_obj, destination, **kwargs):
+            uploaded.append(file_obj)
+            return super().load_table_from_file(file_obj, destination, **kwargs)
+
+    rows = [
+        {"run_id": "r", "loaded_at": "2026-08-26T00:00:00+00:00", "query_hash": "h",
+         "account_id": 1, "campaign_id": 2, "campaign_name": "c",
+         "snapshot_date": "2026-08-26"},
+        {"run_id": "r", "loaded_at": "2026-08-26T00:00:00+00:00", "query_hash": "h",
+         "account_id": 1, "campaign_id": 3, "campaign_name": None,
+         "snapshot_date": "2026-08-26"},
+    ]
+    spool = RowSpool()
+    spool.extend(rows)
+    client = Client()
+    try:
+        flush_staged(
+            client, {("entities_campaign", date(2026, 8, 26)): spool},
+            project="example-project", dataset="pmax_raw",
+            window_start=date(2026, 8, 1),
+        )
+        assert uploaded == [spool.file]
+        assert client.loads[-1]["rows"] == rows
+    finally:
+        spool.close()
+
+
 def test_ae5_paused_snapshot_preserves_history():
     """Paused campaign snapshot plus historical facts through staged load."""
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     fact_spec = RAW_TABLES["volume_campaign"]
     ent_spec = RAW_TABLES["entities_campaign"]
     history = report_to_rows(
@@ -675,11 +574,11 @@ def test_ae5_paused_snapshot_preserves_history():
 
 
 def test_bind_load_stage_records_load_job_count_in_ledger():
-    from conftest import FakeBQClient, FakeStorageClient
+    from fakes import FakeBQClient, FakeStorageClient
     from pmax_pack.ledger import Ledger, Lease
     from pmax_pack.pipeline import RunContext, bind_load_stage, run_stages
 
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     spec = RAW_TABLES["volume_campaign"]
     rows = report_to_rows(
         FakeReport([_row("2026-08-20", 1.0)]), RUN_ID, NOW, QUERY_HASH
@@ -729,12 +628,15 @@ def test_bind_load_stage_records_load_job_count_in_ledger():
     for detail in parsed:
         duration = detail.pop("duration_seconds")
         assert isinstance(duration, (int, float)) and duration >= 0
-    assert any(detail == {"load_path_jobs": 2} for detail in parsed)
+    assert any(
+        detail == {"load_path_jobs": 2, "rejected_rows": {"volume_campaign": 0}}
+        for detail in parsed
+    )
     _ = spec
 
 
 def test_bind_backfill_stage_records_load_job_count_in_ledger(monkeypatch):
-    from conftest import FakeBQClient, FakeStorageClient
+    from fakes import FakeBQClient, FakeStorageClient
     from pmax_pack.config import parse_config
     from pmax_pack.ledger import Ledger, Lease
     from pmax_pack.pipeline import RunContext, bind_backfill_stage, run_stages
@@ -802,13 +704,62 @@ def test_bind_backfill_stage_records_load_job_count_in_ledger(monkeypatch):
         assert isinstance(duration, (int, float)) and duration >= 0
     assert parsed == [{
         "load_path_jobs": 4, "plan_accounts": ["1234567890"],
-        "pending_before": 0, "pending_after": 0,
+        "pending_before": 0, "pending_after": 0, "rejected_rows": {},
     }]
+
+
+def test_noop_backfill_still_writes_its_success_row_with_pending_after(monkeypatch):
+    """Contract pin: a backfill stage with nothing to do keeps
+    its STARTED and SUCCESS rows and its lease renewal. Deploy phase 70
+    (70-first-run.sh, build_run_evidence_sql and the pending_after check)
+    reads `pending_after` from that SUCCESS row and stops when it is
+    missing, so do not skip this stage's ledger writes to save time."""
+    from fakes import FakeBQClient, FakeStorageClient
+    from pmax_pack.config import parse_config
+    from pmax_pack.extract import BackfillPlan
+    from pmax_pack.ledger import Ledger, Lease
+    from pmax_pack.pipeline import RunContext, bind_backfill_stage, run_stages
+
+    monkeypatch.setattr("pmax_pack.extract.run_backfill", lambda **kwargs: 0)
+    empty = BackfillPlan(
+        start=date(2026, 8, 20), wall=date(2023, 7, 26), clamped=False,
+        chunks=[], pending=[], checkpoint_hash="hash1",
+    )
+    monkeypatch.setattr("pmax_pack.extract.backfill_plan", lambda *a, **k: empty)
+    ledger_bq = FakeBQClient()
+    ledger = Ledger(ledger_bq, "example-project", "pmax_ops", now_fn=lambda: NOW)
+    lease = Lease(FakeStorageClient({}), "report-bucket", "lease.json")
+    cfg = parse_config({
+        "accounts": ["1234567890"], "bulk_expansion": False,
+        "deployment": {"project": "example-project", "region": "europe-west1"},
+        "buckets": {"report_bucket": "report-bucket", "config_bucket": "config-bucket"},
+        "api_version": "v25",
+    })
+    ctx = RunContext(
+        run_id=RUN_ID, mode="run", as_of=date(2026, 8, 26),
+        accounts_configured=["1234567890"], accounts_resolved=["1234567890"],
+        image_digest="sha256:abc", credential_fingerprint="deadbeef0123",
+        checkpoint_hash="hash1", window_start=date(2026, 8, 20),
+        window_end=date(2026, 8, 20), timezone="UTC", dry_run=False,
+    )
+    stage = bind_backfill_stage(
+        config=cfg, ledger=ledger, fetcher=object(), bq_client=object(),
+        loaded_at_fn=lambda: NOW, lease=lease, plan=empty,
+    )
+    assert run_stages([stage], ctx, ledger, lease, now_fn=lambda: NOW) == "SUCCESS"
+    rows = [row for table, out in ledger_bq.inserts if table.endswith(".stages")
+            for row in out if row.get("stage") == "backfill"]
+    assert [row["status"] for row in rows] == ["STARTED", "SUCCESS"]
+    detail = json.loads(rows[1]["detail"])
+    assert (detail["pending_before"], detail["pending_after"]) == (0, 0)
+    events = [row["event"] for table, out in ledger_bq.inserts
+              if table.endswith(".lease_events") for row in out]
+    assert "RENEWED" in events
 
 
 @pytest.mark.parametrize("window_days", [7, 97])
 def test_one_landing_one_swap_per_fact_table(window_days):
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     end = NOW.date()
     start = end - timedelta(days=window_days - 1)
     staging = {
@@ -849,6 +800,8 @@ def test_one_landing_one_swap_per_fact_table(window_days):
         }
     for query in client.queries:
         sql = query["sql"]
+        # The swap is one BigQuery script sent as one job; the fake keeps its
+        # text, and the order of its statements is read from it.
         assert sql.index("BEGIN TRANSACTION") < sql.index("DELETE FROM")
         assert sql.index("DELETE FROM") < sql.index("INSERT INTO")
         assert sql.index("COMMIT TRANSACTION") < sql.index("DROP TABLE")
@@ -863,7 +816,7 @@ def test_one_landing_one_swap_per_fact_table(window_days):
     ("incremental", datetime(2026, 8, 27, tzinfo=timezone.utc), False),
 ])
 def test_ae17_swap_utc_date_rule(storage, clock_date, refuses):
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     def flush():
         return flush_staged(
             client, {("volume_campaign", NOW.date()): [_row("2026-08-26", 1)]},
@@ -880,7 +833,7 @@ def test_ae17_swap_utc_date_rule(storage, clock_date, refuses):
 
 
 def test_failure_after_landing_before_commit_is_idempotent(fact_staging):
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     target = "example-project.pmax_raw.volume_campaign"
     old = _row("2026-08-26", 99)
     new = _row("2026-08-26", 2)
@@ -891,6 +844,8 @@ def test_failure_after_landing_before_commit_is_idempotent(fact_staging):
         flush_staged(client, staging, project="example-project", dataset="pmax_raw", window_start=NOW.date())
     assert client.data[target] == [old]
     assert client.rollbacks == 1
+    # The fake keeps the text of each statement sent: the delete ran and the
+    # commit was never sent, so the rollback above undid it.
     assert any(sql.startswith("DELETE") for sql in client.executed_sql)
     assert not any(sql.startswith("COMMIT") for sql in client.executed_sql)
     assert len(client.loads) == 1
@@ -901,7 +856,7 @@ def test_failure_after_landing_before_commit_is_idempotent(fact_staging):
 
 
 def test_null_date_dropped_and_staged_bound_honored(fact_staging):
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     n = flush_staged(
         client, fact_staging(NOW.date(), [{"date": None}, _row("2026-08-25", 1)]),
         project="example-project", dataset="pmax_raw", window_start=date(2026, 8, 24),
@@ -913,29 +868,40 @@ def test_null_date_dropped_and_staged_bound_honored(fact_staging):
     assert str(params["window_end"]) == "2026-08-26"
 
 
-def test_spool_max_day_extends_swap_beyond_staged_key():
-    client = RecordingBQ()
+@pytest.mark.parametrize("explicit_end", [False, True], ids=["staged_key", "window_end"])
+def test_row_after_requested_end_is_rejected_and_never_widens_the_swap(
+    explicit_end, caplog,
+):
+    """The old behaviour deleted 2026-08-25 with no replacement row."""
+    client = SwapRunningBQ()
     target = "example-project.pmax_raw.volume_campaign"
-    untouched = _row("2026-08-27", 99)
-    replacement = _row("2026-08-26", 1)
-    client.data[target] = [_row("2026-08-25", 99), untouched]
+    kept = [_row("2026-08-25", 99), _row("2026-08-27", 99)]
+    client.data[target] = list(kept)
     staging = {}
-    stage_rows(staging, "volume_campaign", date(2026, 8, 24), [replacement])
+    in_window = _row("2026-08-24", 1)
+    stage_rows(staging, "volume_campaign", date(2026, 8, 24), [in_window, _row("2026-08-26", 1)])
+    end = {"window_end": date(2026, 8, 24)} if explicit_end else {}
     try:
-        assert flush_staged(
-            client, staging, project="example-project", dataset="pmax_raw",
-            window_start=date(2026, 8, 24),
-        ) == 2
+        with caplog.at_level("WARNING", logger="pmax_pack.loader"):
+            assert flush_staged(
+                client, staging, project="example-project", dataset="pmax_raw",
+                window_start=date(2026, 8, 24), **end,
+            ) == 2
         params = {p.name: p.value for p in client.queries[0]["job_config"].query_parameters}
-        assert params["window_end"] == date(2026, 8, 26)
-        assert sorted(client.data[target], key=lambda row: row["date"]) == [replacement, untouched]
+        assert params["window_end"] == date(2026, 8, 24)
+        assert client.loads[0]["rows"] == [in_window]
+        assert sorted(client.data[target], key=lambda row: row["date"]) == [in_window, *kept]
+        assert (
+            "rejected 1 volume_campaign row(s) without a date or dated outside "
+            "2026-08-24..2026-08-24"
+        ) in caplog.text
     finally:
         close_staging(staging)
 
 
 @pytest.mark.parametrize("include_null", [False, True], ids=["pre_window", "null_and_pre_window"])
 def test_spool_filters_invalid_fact_dates_without_changing_window_end(include_null):
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     replacement = _row("2026-08-25", 1)
     rows = [_row("2026-08-23", 99), replacement]
     if include_null:
@@ -956,7 +922,7 @@ def test_spool_filters_invalid_fact_dates_without_changing_window_end(include_nu
 
 
 def test_valid_fact_spool_upload_does_not_parse_rows_again(monkeypatch):
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     staging = {}
     rows = [_row("2026-08-25", 1), _row("2026-08-26", 2)]
     stage_rows(staging, "volume_campaign", NOW.date(), rows)
@@ -976,50 +942,11 @@ def test_valid_fact_spool_upload_does_not_parse_rows_again(monkeypatch):
         close_staging(staging)
 
 
-def test_swap_fake_accepts_reworded_leading_assert(monkeypatch):
-    from pmax_pack import loader
-
-    render_swap = loader._swap_sql
-
-    def reworded_swap(*args, **kwargs):
-        return render_swap(*args, **kwargs).replace(
-            "AS 'UTC-date rule: refusing swap after as_of'", "AS 'Different UTC guard diagnostic'",
-        )
-
-    monkeypatch.setattr(loader, "_swap_sql", reworded_swap)
-    client = RecordingBQ()
-    rows = [_row("2026-08-26", 1)]
-    assert flush_staged(
-        client, {("volume_campaign", NOW.date()): rows},
-        project="example-project", dataset="pmax_raw", window_start=NOW.date(),
-        storage="window", as_of=NOW.date(), now_fn=lambda: NOW,
-    ) == 2
-    assert client.data["example-project.pmax_raw.volume_campaign"] == rows
-
-
-def test_swap_fake_names_missing_transaction_before_rollback(monkeypatch):
-    from pmax_pack import loader
-
-    render_swap = loader._swap_sql
-
-    def missing_begin(*args, **kwargs):
-        return render_swap(*args, **kwargs).replace("BEGIN TRANSACTION;\n", "")
-
-    monkeypatch.setattr(loader, "_swap_sql", missing_begin)
-    client = RecordingBQ()
-    client.fail_before_commit = True
-    with pytest.raises(AssertionError, match="BEGIN TRANSACTION.*rollback"):
-        flush_staged(
-            client, {("volume_campaign", NOW.date()): [_row("2026-08-26", 1)]},
-            project="example-project", dataset="pmax_raw", window_start=NOW.date(),
-        )
-
-
 def test_sweep_only_other_run_labeled_expiring_landings():
     from google.cloud import bigquery
     from pmax_pack.loader import sweep_landing_tables
 
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     cases = [
         ("old", "old-run", True, True),
         ("expired", "old-run", True, True),
@@ -1051,7 +978,7 @@ def test_load_timeout_raises_and_every_job_has_labels():
         def result(self, timeout=None):
             assert timeout == 0.01
             raise TimeoutError("load timed out")
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     original = client.load_table_from_file
     def load(*args, **kwargs):
         original(*args, **kwargs)
@@ -1068,24 +995,28 @@ def test_load_timeout_raises_and_every_job_has_labels():
     }
 
 
-def test_entity_loads_and_fact_swaps_share_eight_worker_pool():
+def test_entity_loads_and_fact_swaps_share_the_load_pool():
+    """The shared load pool runs POOL_SIZE tasks at once and queues the next."""
+    from datetime import timedelta
+
     from pmax_pack import loader
 
-    release, eight_entered, ninth_entered = Event(), Event(), Event()
+    size = loader.POOL_SIZE
+    release, pool_full, one_more = Event(), Event(), Event()
     lock = Lock()
     active = peak = entered = 0
 
-    class ConcurrentBQ(RecordingBQ):
+    class ConcurrentBQ(SwapRunningBQ):
         def enter(self):
             nonlocal active, peak, entered
             with lock:
                 active += 1
                 entered += 1
                 peak = max(peak, active)
-                if entered == 8:
-                    eight_entered.set()
-                if entered == 9:
-                    ninth_entered.set()
+                if entered == size:
+                    pool_full.set()
+                if entered == size + 1:
+                    one_more.set()
             assert release.wait(timeout=10)
             with lock:
                 active -= 1
@@ -1102,27 +1033,34 @@ def test_entity_loads_and_fact_swaps_share_eight_worker_pool():
 
     client = ConcurrentBQ()
     staging = {("volume_campaign", NOW.date()): [_row("2026-08-26", 1)]}
-    entities = [name for name in RAW_TABLES if name.startswith("entities_")][:8]
-    staging.update({(name, NOW.date()): [] for name in entities})
+    # entities_customer loads after the others, so it is left out here.
+    entities = [
+        name for name in RAW_TABLES
+        if name.startswith("entities_") and name != "entities_customer"
+    ]
+    days = [NOW.date() - timedelta(days=offset) for offset in range(3)]
+    staging.update({(name, day): [] for name in entities for day in days})
+    tasks = len(entities) * len(days) + 1
+    assert tasks > size
     with ThreadPoolExecutor(max_workers=1) as driver:
         pending = driver.submit(
             flush_staged, client, staging, project="example-project", dataset="pmax_raw",
             window_start=NOW.date(),
         )
         try:
-            assert eight_entered.wait(timeout=10)
-            assert not ninth_entered.wait(timeout=0.2), "ninth task must stay queued"
-            assert loader._LOAD_POOL._max_workers == 8
-            assert peak == active == 8
+            assert pool_full.wait(timeout=10)
+            assert not one_more.wait(timeout=0.2), "a task past the pool size must queue"
+            assert loader._LOAD_POOL._max_workers == size
+            assert peak == active == size
         finally:
             release.set()
-        assert pending.result(timeout=10) == 10
-    assert ninth_entered.is_set()
-    assert peak == 8
+        assert pending.result(timeout=10) == tasks + 1
+    assert one_more.is_set()
+    assert peak == size
 
 
 def test_lease_renew_is_conditional_before_swap():
-    from conftest import FakeStorageClient
+    from fakes import FakeStorageClient
     from pmax_pack.ledger import Lease
     from google.api_core.exceptions import PreconditionFailed
 
@@ -1131,11 +1069,12 @@ def test_lease_renew_is_conditional_before_swap():
     # Exercise the real Lease.renew with its generation-match write.
     lease.acquire(run_id=RUN_ID, mode="first_run", now=NOW)
     generation = lease.generation
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     def renew():
         assert len(client.loads) == 1
         assert client.queries == []
-        lease.renew(NOW)
+        # Past the write throttle, so the renewal rewrites the object.
+        lease.renew(NOW + timedelta(minutes=1))
     args = dict(project="example-project", dataset="pmax_raw", window_start=NOW.date(), before_swap=renew)
     staging = {("volume_campaign", NOW.date()): [_row("2026-08-26", 1)]}
     flush_staged(client, staging, **args)
@@ -1174,7 +1113,7 @@ def test_bind_load_sweeps_before_loading_and_propagates_runtime_config(monkeypat
         env="ci", storage="window", maximum_bytes_billed=17, timeout_seconds=9,
         now_fn=clock,
     )
-    assert bound.fn(ctx) == {"load_path_jobs": 2}
+    assert bound.fn(ctx) == {"load_path_jobs": 2, "rejected_rows": {}}
     assert [e[0] for e in events] == ["sweep", "flush"]
     opts = events[1][1]
     assert opts["as_of"] == NOW.date()
@@ -1205,15 +1144,30 @@ def test_backfill_binder_snapshots_entities_only_in_backfill_mode(monkeypatch, m
 
 
 def test_all_target_metadata_preflight_finishes_before_any_load(monkeypatch):
-    class BrokenMetadataBQ(RecordingBQ):
+    class BrokenMetadataBQ(SwapRunningBQ):
         def get_table(self, table_id, **kwargs):
             if str(table_id).endswith("entities_campaign"):
                 raise RuntimeError("table metadata unavailable")
             return super().get_table(table_id, **kwargs)
+    from concurrent.futures import Future
+
+    from pmax_pack import loader as loader_module
+
     submitted = []
+    lookups = []
     class SpyPool:
-        def submit(self, *args):
-            submitted.append(args)
+        def submit(self, fn, *args, **kwargs):
+            # Metadata lookups run through the pool; nothing else may
+            # be submitted once one of them fails.
+            if fn is loader_module.ensure_table:
+                lookups.append(args[1].name)
+                future = Future()
+                try:
+                    future.set_result(fn(*args, **kwargs))
+                except Exception as exc:
+                    future.set_exception(exc)
+                return future
+            submitted.append((fn, args))
             return FakeJob()
     monkeypatch.setattr("pmax_pack.loader._LOAD_POOL", SpyPool())
     client = BrokenMetadataBQ()
@@ -1226,16 +1180,19 @@ def test_all_target_metadata_preflight_finishes_before_any_load(monkeypatch):
     assert client.loads == []
     assert client.queries == []
     assert submitted == []
+    assert sorted(lookups) == ["entities_campaign", "volume_campaign"]
 
 
 def test_window_swap_checks_server_utc_date_before_transaction():
-    client = RecordingBQ()
+    client = SwapRunningBQ()
     flush_staged(
         client, {("volume_campaign", NOW.date()): [_row("2026-08-26", 1)]},
         project="example-project", dataset="pmax_raw", window_start=NOW.date(),
         storage="window", as_of=NOW.date(), now_fn=lambda: NOW,
     )
     sql = client.queries[0]["sql"]
+    # BigQuery scripting (ASSERT, BEGIN TRANSACTION) does not run in DuckDB,
+    # so the order of the date check and the transaction is read as text.
     assert sql.index("ASSERT CURRENT_DATE('UTC') <= @as_of") < sql.index("BEGIN TRANSACTION")
     assert "UTC-date rule" in sql
     params = {p.name: p.value for p in client.queries[0]["job_config"].query_parameters}
@@ -1299,11 +1256,21 @@ def test_scale_factor_ten_spools_under_one_gib_with_flat_jobs():
             return file
         extract.TemporaryFile = loader.TemporaryFile = tracked_temporary_file
         count = 1000 * scale
-        names = {extract.load_query(name): name for name in RAW_TABLES}
-        fixtures = {
+        queries = [n for names_ in extract.QUERY_FAMILIES.values() for n in names_]
+        names = {extract.load_query(name): name for name in queries}
+        tables = {
             name: json.loads(((product_root / "tests/fixtures/gaql") / f"{name}.json").read_text())
             for name in RAW_TABLES
         }
+        # A split query returns its tables' fixture columns side by side.
+        fixtures = {}
+        for name in queries:
+            parts = [tables[table] for table in extract.query_tables(name)]
+            width = max(len(part) for part in parts)
+            fixtures[name] = [
+                {k: v for part in parts for k, v in part[i % len(part)].items()}
+                for i in range(width)
+            ]
         class Report:
             def __init__(self, rows):
                 self.column_names = list(rows[0])
@@ -1394,3 +1361,112 @@ def test_scale_factor_ten_spools_under_one_gib_with_flat_jobs():
     assert all(item["peak_spool_bytes"] > 0 for item in evidence), evidence
     assert all(item["peak_total_bytes"] < 1024 ** 3 for item in evidence), evidence
     assert all(item["rss_plus_peak_spool_bytes"] < 1024 ** 3 for item in evidence), evidence
+
+
+# --- run engine: entity writes, lease checks and refused rows ---
+
+
+def _entity_row(table: str, day: date) -> dict:
+    return {"account_id": 1234567890, "snapshot_date": day.isoformat()}
+
+
+def test_partial_load_never_writes_the_complete_snapshot_marker():
+    """A failed entity write leaves no entities_customer partition behind."""
+    class FailingCampaignBQ(SwapRunningBQ):
+        def load_table_from_file(self, file_obj, destination, job_config=None, **kwargs):
+            if "entities_campaign$" in str(destination):
+                raise RuntimeError("campaign load failed")
+            return super().load_table_from_file(file_obj, destination, job_config, **kwargs)
+
+    client = FailingCampaignBQ()
+    day = NOW.date()
+    # The marker comes first in staging: order alone must not decide.
+    staging = {
+        ("entities_customer", day): [_entity_row("entities_customer", day)],
+        ("entities_campaign", day): [_entity_row("entities_campaign", day)],
+    }
+    with pytest.raises(RuntimeError, match="campaign load failed"):
+        flush_staged(
+            client, staging, project="example-project", dataset="pmax_raw",
+            window_start=day,
+        )
+    assert not any("entities_customer" in load["destination"] for load in client.loads)
+
+
+def test_complete_snapshot_marker_is_the_last_write():
+    client = SwapRunningBQ()
+    day = NOW.date()
+    staging = {
+        ("entities_customer", day): [_entity_row("entities_customer", day)],
+        ("entities_campaign", day): [_entity_row("entities_campaign", day)],
+        ("volume_campaign", day): [_row("2026-08-26", 1)],
+    }
+    assert flush_staged(
+        client, staging, project="example-project", dataset="pmax_raw",
+        window_start=day,
+    ) == 4
+    assert "entities_customer$" in client.loads[-1]["destination"]
+    assert len(client.queries) == 1
+
+
+def test_lease_lost_before_entity_partition_writes_nothing():
+    """Entity partitions replace raw data too, so they check the lease."""
+    from pmax_pack.ledger import LeaseLost
+
+    client = SwapRunningBQ()
+    day = NOW.date()
+    checks = []
+
+    def lost():
+        checks.append(len(client.loads))
+        raise LeaseLost("lease taken over by another run")
+
+    with pytest.raises(LeaseLost):
+        flush_staged(
+            client, {("entities_campaign", day): [_entity_row("entities_campaign", day)]},
+            project="example-project", dataset="pmax_raw", window_start=day,
+            before_swap=lost,
+        )
+    assert checks == [0]
+    assert client.loads == []
+
+
+def test_server_side_utc_guard_refuses_a_swap_the_client_clock_allowed():
+    """The fake evaluates the ASSERT instead of stripping it."""
+    client = SwapRunningBQ()
+    target = "example-project.pmax_raw.volume_campaign"
+    old = _row("2026-08-26", 99)
+    client.data[target] = [old]
+    client.server_date = date(2026, 8, 27)
+    before_midnight = datetime(2026, 8, 26, 23, 59, tzinfo=timezone.utc)
+    with pytest.raises(RuntimeError, match="UTC-date rule"):
+        flush_staged(
+            client, {("volume_campaign", NOW.date()): [_row("2026-08-26", 1)]},
+            project="example-project", dataset="pmax_raw", window_start=NOW.date(),
+            storage="window", as_of=NOW.date(), now_fn=lambda: before_midnight,
+        )
+    assert client.data[target] == [old]
+    client.server_date = NOW.date()
+    flush_staged(
+        client, {("volume_campaign", NOW.date()): [_row("2026-08-26", 1)]},
+        project="example-project", dataset="pmax_raw", window_start=NOW.date(),
+        storage="window", as_of=NOW.date(), now_fn=lambda: before_midnight,
+    )
+    assert client.data[target] == [_row("2026-08-26", 1)]
+
+
+def test_rejected_counts_include_dateless_rows_and_zero_for_clean_tables():
+    """Every fact table reports its count; a row without a date counts."""
+    client = SwapRunningBQ()
+    rejected: dict = {}
+    staging = {}
+    stage_rows(staging, "volume_campaign", NOW.date(), [{"date": None}, _row("2026-08-26", 1)])
+    stage_rows(staging, "conv_campaign", NOW.date(), [])
+    try:
+        flush_staged(
+            client, staging, project="example-project", dataset="pmax_raw",
+            window_start=date(2026, 8, 24), rejected=rejected,
+        )
+    finally:
+        close_staging(staging)
+    assert rejected == {"volume_campaign": 1, "conv_campaign": 0}

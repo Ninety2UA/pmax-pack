@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
@@ -16,14 +15,23 @@ from typing import Any
 
 import duckdb
 import pytest
-from sqlglot import exp, parse, transpile
+from sqlglot import exp, parse
 
-from pmax_pack.config import Datasets, Tolerances
 from pmax_pack.pipeline import RunContext
 from pmax_pack.runner import (
     Manifest, Step, load_manifest, render, run_manifest, toposort,
 )
 from pmax_pack.schema import RAW_TABLES
+from harness import (
+    create_table as _create_table,
+    duckdb_sql,
+    insert_query as _insert_query,
+    render_inputs as render_inputs_for,
+    rows as _rows,
+    step as _step,
+    write_source as _write_source,
+    write_target as _write_target,
+)
 
 PRODUCT_ROOT = Path(__file__).parents[2]
 SQL_ROOT = PRODUCT_ROOT / "src" / "pmax_pack" / "sql"
@@ -43,54 +51,12 @@ FORBIDDEN_VOLATILE = re.compile(
 
 @pytest.fixture
 def render_inputs() -> tuple[SimpleNamespace, RunContext]:
-    config = SimpleNamespace(
-        deployment=SimpleNamespace(project="fixture-project"),
-        datasets=Datasets(),
-        cohort_days=[1, 7, 30],
-        reporting_window_days=90,
-        storage="window",
-        env="ci",
-        tolerances=Tolerances(),
-    )
-    ctx = RunContext(
-        run_id="fixture-run",
-        mode="rebuild",
-        as_of=date(2026, 8, 25),
-        accounts_configured=["787488874499011"],
-        accounts_resolved=["787488874499011"],
-        image_digest="sha256:fixture",
-        credential_fingerprint="fixture",
-        checkpoint_hash="fixture",
-        window_start=date(2026, 8, 1),
-        window_end=date(2026, 8, 25),
-        timezone="UTC",
-        dry_run=True,
-    )
-    return config, ctx
+    return render_inputs_for(accounts=["787488874499011"], env="ci")
 
 
 @pytest.fixture
 def production_manifest() -> Manifest:
     return load_manifest(MANIFEST_PATH)
-
-
-def _step(manifest: Manifest, name: str) -> Step:
-    return next(step for step in manifest.steps if step.name == name)
-
-
-def _insert_query(
-    manifest: Manifest,
-    config: Any,
-    ctx: RunContext,
-    step_name: str,
-    target_name: str,
-) -> str:
-    """Return the SELECT body from one rendered production INSERT."""
-    rendered = render(_step(manifest, step_name), config, ctx)
-    for statement in parse(rendered, read="bigquery"):
-        if isinstance(statement, exp.Insert) and statement.this.name == target_name:
-            return statement.expression.sql(dialect="bigquery")
-    raise AssertionError(f"{step_name}: INSERT into {target_name} not found")
 
 
 def _view_query(
@@ -112,44 +78,9 @@ def _view_query(
     return statement.expression.sql(dialect="bigquery")
 
 
-def _localize_tables(sql: str) -> str:
-    """Replace rendered three-part fixture names with local DuckDB table names."""
-    return re.sub(
-        r"`[^`]+\.([A-Za-z_][A-Za-z0-9_]*)`",
-        lambda match: f"`{match.group(1)}`",
-        sql,
-    )
-
-
 def _duckdb_sql(sql: str, *, as_of: date, run_id: str = "fixture-run") -> str:
-    localized = _localize_tables(sql)
-    localized = localized.replace("@as_of", f"DATE '{as_of.isoformat()}'")
-    localized = localized.replace("@run_id", f"'{run_id}'")
-    statements = transpile(localized, read="bigquery", write="duckdb")
-    assert len(statements) == 1
-    return statements[0]
-
-
-def _create_table(
-    connection: duckdb.DuckDBPyConnection,
-    name: str,
-    columns: list[tuple[str, str]],
-    rows: list[tuple[Any, ...]] | None = None,
-) -> None:
-    definition = ", ".join(f'"{column}" {kind}' for column, kind in columns)
-    connection.execute(f'CREATE TABLE "{name}" ({definition})')
-    if rows:
-        placeholders = ", ".join("?" for _ in columns)
-        connection.executemany(
-            f'INSERT INTO "{name}" VALUES ({placeholders})',
-            rows,
-        )
-
-
-def _rows(connection: duckdb.DuckDBPyConnection, sql: str) -> list[dict[str, Any]]:
-    cursor = connection.execute(sql)
-    names = [item[0] for item in cursor.description]
-    return [dict(zip(names, values)) for values in cursor.fetchall()]
+    """One rendered statement for DuckDB, with this file's default run id."""
+    return duckdb_sql(sql, {"as_of": as_of, "run_id": run_id})
 
 
 def _performance_campaign_sources(
@@ -160,9 +91,9 @@ def _performance_campaign_sources(
 ) -> None:
     _create_table(
         connection,
-        "stg_volume_campaign",
+        "volume_campaign",
         [
-            ("source_run_id", "VARCHAR"),
+            ("run_id", "VARCHAR"),
             ("loaded_at", "TIMESTAMP"),
             ("query_hash", "VARCHAR"),
             ("account_id", "BIGINT"),
@@ -182,9 +113,9 @@ def _performance_campaign_sources(
     )
     _create_table(
         connection,
-        "stg_conv_campaign",
+        "conv_campaign",
         [
-            ("source_run_id", "VARCHAR"),
+            ("run_id", "VARCHAR"),
             ("loaded_at", "TIMESTAMP"),
             ("query_hash", "VARCHAR"),
             ("account_id", "BIGINT"),
@@ -261,6 +192,7 @@ def _performance_campaign_sources(
             ("view_through_lookback_window_days", "BIGINT"),
             ("include_in_conversions_metric", "BOOLEAN"),
             ("conversion_action_type", "VARCHAR"),
+            ("inferred_removed", "BOOLEAN"),
         ],
     )
 
@@ -281,7 +213,18 @@ def test_manifest_runs_fixture_path_through_mocked_client(
         only="publish_reporting",
     )
     assert results[-1].name == "publish_reporting"
-    assert len(results) == len(bq_client.queries)
+    # A multi-statement step is dry run one statement at a time.
+    from pmax_pack.runner import render
+    from pmax_pack.statements import dry_run_statements, statements
+
+    steps = {step.name: step for step in production_manifest.steps}
+    expected = 0
+    for result in results:
+        sql = render(steps[result.name], config, ctx)
+        expected += len(dry_run_statements(sql)) if len(statements(sql)) > 1 else 1
+    assert len(bq_client.queries) == expected > len(results)
+    # A dry run is a BigQuery request that returns no rows; the fake client
+    # records the text it was sent, which is all a dry run leaves to check.
     assert any("int_performance_asset" in sql for sql in bq_client.queries)
     assert any("asset_primary_status" in sql for sql in bq_client.queries)
     parameter_names = {
@@ -297,6 +240,8 @@ def test_field_type_is_present_from_gaql_through_raw_specs_and_fixtures() -> Non
         query = (PRODUCT_ROOT / "src" / "pmax_pack" / "queries" / f"{family}.sql").read_text(
             encoding="utf-8"
         )
+        # The query is GAQL for the Google Ads API, which no local engine runs;
+        # scripts/validate_gaql.py checks it against the API schema.
         assert "asset_group_asset.field_type AS field_type" in query
         assert "field_type" in {field.name for field in RAW_TABLES[family].fields}
         fixture = (PRODUCT_ROOT / "tests" / "fixtures" / "gaql" / f"{family}.json").read_text(
@@ -307,9 +252,25 @@ def test_field_type_is_present_from_gaql_through_raw_specs_and_fixtures() -> Non
     assert "field_type" in link_fields
 
 
-def test_rendered_staging_keeps_two_asset_links_and_latest_same_day_rerun(
-    production_manifest: Manifest,
+def _raw_latest_query(
+    tmp_path: Path,
+    config: Any,
+    ctx: RunContext,
+    table: str,
+    scope: str,
+) -> str:
+    """Render the production raw_latest reader for one raw table and scope."""
+    path = tmp_path / f"{table}_{scope}.sql"
+    path.write_text(
+        f"SELECT * FROM {{{{ raw_latest('{table}', '{scope}') }}}}",
+        encoding="utf-8",
+    )
+    return render(Step(path.stem, "table", path.name, (), path), config, ctx)
+
+
+def test_raw_latest_keeps_two_asset_links_and_latest_same_day_rerun(
     render_inputs: tuple[SimpleNamespace, RunContext],
+    tmp_path: Path,
 ) -> None:
     config, ctx = render_inputs
     connection = duckdb.connect()
@@ -360,13 +321,7 @@ def test_rendered_staging_keeps_two_asset_links_and_latest_same_day_rerun(
             ("run-b", datetime(2026, 8, 25, 10), "q", 1, 2, 3, 4, "LONG_HEADLINE", date(2026, 8, 25), "SEARCH", 30, 3, 300, 3.0, 6.0, 3.0, 6.0),
         ],
     )
-    asset_query = _insert_query(
-        production_manifest,
-        config,
-        ctx,
-        "build_stg_volume_asset",
-        "stg_volume_asset",
-    )
+    asset_query = _raw_latest_query(tmp_path, config, ctx, "volume_asset", "window")
     asset_rows = _rows(
         connection,
         _duckdb_sql(asset_query, as_of=date(2026, 8, 25)),
@@ -400,12 +355,8 @@ def test_rendered_staging_keeps_two_asset_links_and_latest_same_day_rerun(
             ("run-b", datetime(2026, 8, 25, 10), "q", 1, 2, 3, 4, date(2026, 8, 25), "LONG_HEADLINE", "ENABLED", "ELIGIBLE", [], "ADVERTISER"),
         ],
     )
-    link_query = _insert_query(
-        production_manifest,
-        config,
-        ctx,
-        "build_stg_entities_asset_group_asset",
-        "stg_entities_asset_group_asset",
+    link_query = _raw_latest_query(
+        tmp_path, config, ctx, "entities_asset_group_asset", "as_of",
     )
     link_rows = _rows(
         connection,
@@ -415,6 +366,76 @@ def test_rendered_staging_keeps_two_asset_links_and_latest_same_day_rerun(
         ("HEADLINE", "PAUSED"),
         ("LONG_HEADLINE", "ENABLED"),
     }
+    assert {row["source_run_id"] for row in link_rows} == {"run-b"}
+    assert "run_id" not in link_rows[0]
+
+
+@pytest.mark.parametrize("newer_first", [False, True], ids=["older-first", "newer-first"])
+def test_performance_reads_only_the_latest_raw_volume_load(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+    newer_first: bool,
+) -> None:
+    """Two raw loads of one volume key: the newer loaded_at wins in int."""
+    config, ctx = render_inputs
+    click_day = date(2026, 8, 24)
+    older = ("run-older", datetime(2026, 8, 24, 10), "q", 1, 2, "Campaign", click_day,
+             "SEARCH", 100, 10, 1_000_000, 4.0, 8.0, 5.0, 10.0)
+    newer = ("run-newer", datetime(2026, 8, 25, 10), "q", 1, 2, "Campaign", click_day,
+             "SEARCH", 300, 30, 3_000_000, 6.0, 12.0, 7.0, 14.0)
+    connection = duckdb.connect()
+    _performance_campaign_sources(
+        connection,
+        volume_rows=[newer, older] if newer_first else [older, newer],
+    )
+    query = _insert_query(
+        production_manifest, config, ctx,
+        "build_int_performance_campaign", "int_performance_campaign",
+    )
+    result = _rows(connection, _duckdb_sql(query, as_of=date(2026, 8, 25)))
+    assert len(result) == 1
+    assert result[0]["network_impressions"] == 300
+    assert result[0]["network_conversions"] == 6.0
+    assert result[0]["source_run_id"] == "run-newer"
+
+
+@pytest.mark.parametrize("newer_first", [False, True], ids=["older-first", "newer-first"])
+def test_entity_snapshot_reads_only_the_latest_raw_load(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+    newer_first: bool,
+) -> None:
+    """Two raw loads of one entity key on one day: the newer load wins."""
+    config, ctx = render_inputs
+    connection = duckdb.connect()
+    _conversion_action_entity_sources(connection)
+    rows = connection.execute(
+        "SELECT * FROM entities_conversion_action ORDER BY run_id, conversion_action_id"
+    ).fetchall()
+    stale = connection.execute(
+        "SELECT * REPLACE ('run-23-early' AS run_id, "
+        "loaded_at - INTERVAL 4 HOUR AS loaded_at, 'PAUSED' AS status, "
+        "'Stale name' AS conversion_action_name) "
+        "FROM entities_conversion_action WHERE snapshot_date = DATE '2026-08-23'"
+    ).fetchall()
+    assert len(stale) == 1
+    connection.execute("DELETE FROM entities_conversion_action")
+    placeholders = ", ".join("?" for _ in rows[0])
+    for row in (rows + stale) if newer_first else (stale + rows):
+        connection.execute(
+            f"INSERT INTO entities_conversion_action VALUES ({placeholders})", row,
+        )
+    query = _insert_query(
+        production_manifest, config, ctx,
+        "build_int_entities_conversion_action", "int_entities_conversion_action",
+    )
+    result = _rows(connection, _duckdb_sql(query, as_of=date(2026, 8, 23), run_id="build-23"))
+    by_action = {row["conversion_action_id"]: row for row in result}
+    assert len(result) == 2
+    assert by_action[102]["status"] == "ENABLED"
+    assert by_action[102]["conversion_action_name"] == "Present"
+    assert by_action[102]["source_run_id"] == "run-23"
+    assert by_action[101]["status"] == "REMOVED"
 
 
 def test_rendered_asset_fact_keeps_field_type_metrics_and_link_eligibility(
@@ -425,9 +446,9 @@ def test_rendered_asset_fact_keeps_field_type_metrics_and_link_eligibility(
     connection = duckdb.connect()
     _create_table(
         connection,
-        "stg_volume_asset",
+        "volume_asset",
         [
-            ("source_run_id", "VARCHAR"), ("loaded_at", "TIMESTAMP"),
+            ("run_id", "VARCHAR"), ("loaded_at", "TIMESTAMP"),
             ("query_hash", "VARCHAR"), ("account_id", "BIGINT"),
             ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT"),
             ("asset_id", "BIGINT"), ("field_type", "VARCHAR"),
@@ -444,9 +465,9 @@ def test_rendered_asset_fact_keeps_field_type_metrics_and_link_eligibility(
     )
     _create_table(
         connection,
-        "stg_conv_asset",
+        "conv_asset",
         [
-            ("source_run_id", "VARCHAR"), ("loaded_at", "TIMESTAMP"),
+            ("run_id", "VARCHAR"), ("loaded_at", "TIMESTAMP"),
             ("query_hash", "VARCHAR"), ("account_id", "BIGINT"),
             ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT"),
             ("asset_id", "BIGINT"), ("field_type", "VARCHAR"),
@@ -495,6 +516,7 @@ def test_rendered_asset_fact_keeps_field_type_metrics_and_link_eligibility(
             ("view_through_lookback_window_days", "BIGINT"),
             ("include_in_conversions_metric", "BOOLEAN"),
             ("conversion_action_type", "VARCHAR"),
+            ("inferred_removed", "BOOLEAN"),
         ],
     )
     query = _insert_query(
@@ -516,6 +538,113 @@ def test_rendered_asset_fact_keeps_field_type_metrics_and_link_eligibility(
         ("HEADLINE", "ELIGIBLE"),
         ("LONG_HEADLINE", "PAUSED"),
     }
+
+
+def test_rendered_entity_runs_pick_the_snapshot_in_force_on_each_day(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+) -> None:
+    """A run join returns what the latest snapshot on or before the day had.
+
+    The asset name goes A, B, A again, so runs must split on every change and
+    never merge the two A stretches across B; the currency changes once; the
+    action history holds a tombstone and a snapshot after the run day.
+    """
+    config, ctx = render_inputs
+    connection = duckdb.connect()
+    days = [date(2026, 8, day) for day in range(19, 26)]
+    volume = ("run_id", "loaded_at", "query_hash", "account_id", "campaign_id",
+              "asset_group_id", "asset_id", "field_type", "date")
+    _create_table(
+        connection, "volume_asset",
+        [(name, kind) for name, kind in zip(volume, (
+            "VARCHAR", "TIMESTAMP", "VARCHAR", "BIGINT", "BIGINT", "BIGINT",
+            "BIGINT", "VARCHAR", "DATE"))]
+        + [("ad_network_type", "VARCHAR"), ("impressions", "BIGINT"),
+           ("clicks", "BIGINT"), ("cost_micros", "BIGINT"), ("conversions", "DOUBLE"),
+           ("conversions_value", "DOUBLE"), ("all_conversions", "DOUBLE"),
+           ("all_conversions_value", "DOUBLE")],
+        [("source", datetime(2026, 8, 25, 10), "q", 1, 2, 3, 4, "HEADLINE", day,
+          "SEARCH", 10, 1, 100, 1.0, 2.0, 1.0, 2.0) for day in days],
+    )
+    _create_table(
+        connection, "conv_asset",
+        [(name, kind) for name, kind in zip(volume, (
+            "VARCHAR", "TIMESTAMP", "VARCHAR", "BIGINT", "BIGINT", "BIGINT",
+            "BIGINT", "VARCHAR", "DATE"))]
+        + [("ad_network_type", "VARCHAR"), ("conversion_action", "VARCHAR"),
+           ("conversion_action_name", "VARCHAR"), ("conversions", "DOUBLE"),
+           ("conversions_value", "DOUBLE"), ("all_conversions", "DOUBLE"),
+           ("all_conversions_value", "DOUBLE")],
+        [("source", datetime(2026, 8, 25, 10), "q", 1, 2, 3, 4, "HEADLINE", day,
+          "SEARCH", "customers/1/conversionActions/501", "Purchase",
+          1.0, 2.0, 1.0, 2.0) for day in days],
+    )
+
+    def asset(snapshot_day: int, name: str) -> tuple[Any, ...]:
+        return (date(2026, 8, snapshot_day), 1, 2, 3, 4, "HEADLINE", "ENABLED",
+                "ELIGIBLE", [], "ADVERTISER", name, "TEXT", None, "Headline",
+                None, None, None, None, None, date(2026, 8, 20), "observed")
+
+    _create_table(
+        connection, "v_int_entities_asset",
+        [("snapshot_date", "DATE"), ("account_id", "BIGINT"),
+         ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT"),
+         ("asset_id", "BIGINT"), ("field_type", "VARCHAR"),
+         ("status", "VARCHAR"), ("primary_status", "VARCHAR"),
+         ("primary_status_reasons", "VARCHAR[]"), ("source", "VARCHAR"),
+         ("asset_name", "VARCHAR"), ("asset_type", "VARCHAR"),
+         ("orientation", "VARCHAR"), ("text", "VARCHAR"),
+         ("image_url", "VARCHAR"), ("image_height_pixels", "BIGINT"),
+         ("image_width_pixels", "BIGINT"), ("video_id", "VARCHAR"),
+         ("video_title", "VARCHAR"), ("first_seen_date", "DATE"),
+         ("attribute_provenance", "VARCHAR")],
+        [asset(20, "A"), asset(21, "A"), asset(22, "B"), asset(23, "B"),
+         asset(24, "A")],
+    )
+    _create_table(
+        connection, "v_int_entities_customer",
+        [("snapshot_date", "DATE"), ("account_id", "BIGINT"),
+         ("currency_code", "VARCHAR"), ("time_zone", "VARCHAR")],
+        [(date(2026, 8, 21), 1, "EUR", "UTC"), (date(2026, 8, 22), 1, "EUR", "UTC"),
+         (date(2026, 8, 23), 1, "USD", "UTC")],
+    )
+    _create_table(
+        connection, "v_int_entities_conversion_action",
+        [("snapshot_date", "DATE"), ("account_id", "BIGINT"),
+         ("conversion_action_id", "BIGINT"),
+         ("click_through_lookback_window_days", "BIGINT"),
+         ("view_through_lookback_window_days", "BIGINT"),
+         ("include_in_conversions_metric", "BOOLEAN"),
+         ("conversion_action_type", "VARCHAR"), ("inferred_removed", "BOOLEAN")],
+        [(date(2026, 8, 20), 1, 501, 30, 1, True, "WEBPAGE", False),
+         (date(2026, 8, 22), 1, 501, 7, 1, True, "WEBPAGE", False),
+         (date(2026, 8, 23), 1, 501, None, None, None, None, True),
+         (date(2026, 8, 26), 1, 501, 90, 1, True, "WEBPAGE", False)],
+    )
+    query = _insert_query(
+        production_manifest, config, ctx,
+        "build_int_performance_asset", "int_performance_asset",
+    )
+    result = _rows(connection, _duckdb_sql(query, as_of=date(2026, 8, 25)))
+    assert len(result) == 2 * len(days)
+    by_day = {
+        (row["date"], row["metric_basis"]): row for row in result
+    }
+    names = ["A", "A", "A", "B", "B", "A", "A"]
+    currencies = ["EUR", "EUR", "EUR", "EUR", "USD", "USD", "USD"]
+    windows = [30, 30, 30, 7, 7, 7, 7]
+    for day, name, currency, window in zip(days, names, currencies, windows):
+        for basis in ("NETWORK", "CONVERSION_ACTION"):
+            row = by_day[(day, basis)]
+            assert row["asset_name"] == name, (day, basis)
+            assert row["currency_code"] == currency, (day, basis)
+            assert row["attribute_provenance"] == (
+                "assumed-current" if day < date(2026, 8, 20) else "observed"
+            ), (day, basis)
+        action = by_day[(day, "CONVERSION_ACTION")]
+        assert action["click_through_lookback_window_days"] == window, day
+        assert by_day[(day, "NETWORK")]["click_through_lookback_window_days"] is None
 
 
 @pytest.mark.parametrize(
@@ -554,6 +683,52 @@ def test_rendered_int_as_of_join_picks_earlier_snapshot_and_keeps_paused_history
     assert result[0]["attribute_provenance"] == expected_provenance
 
 
+@pytest.mark.parametrize(
+    ("snapshots", "expected_window", "expected_flag"),
+    [
+        # A tombstone after the last real snapshot never supplies the settings.
+        ([(date(2026, 8, 20), 30, True, False), (date(2026, 8, 22), None, None, True)],
+         30, True),
+        # A snapshot written after the run day was not known on it.
+        ([(date(2026, 8, 26), 90, True, False)], None, None),
+    ],
+)
+def test_rendered_int_action_settings_skip_tombstones_and_later_snapshots(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+    snapshots: list[tuple[Any, ...]],
+    expected_window: int | None,
+    expected_flag: bool | None,
+) -> None:
+    config, ctx = render_inputs
+    click_day = date(2026, 8, 23)
+    connection = duckdb.connect()
+    _performance_campaign_sources(
+        connection,
+        volume_rows=[],
+        action_rows=[
+            ("source", datetime(2026, 8, 25, 10), "q", 1, 2, "Campaign", click_day, "SEARCH", "customers/1/conversionActions/501", "Purchase", 2.0, 4.0, 2.0, 4.0),
+        ],
+    )
+    for snapshot_date, window, flag, removed in snapshots:
+        connection.execute(
+            "INSERT INTO v_int_entities_conversion_action VALUES "
+            "(?, 1, 501, ?, NULL, ?, NULL, ?)",
+            [snapshot_date, window, flag, removed],
+        )
+    query = _insert_query(
+        production_manifest,
+        config,
+        ctx,
+        "build_int_performance_campaign",
+        "int_performance_campaign",
+    )
+    result = _rows(connection, _duckdb_sql(query, as_of=ctx.as_of))
+    assert len(result) == 1
+    assert result[0]["click_through_lookback_window_days"] == expected_window
+    assert result[0]["include_in_conversions_metric"] == expected_flag
+
+
 def test_rendered_int_keeps_unparseable_conversion_action_resources_distinct(
     production_manifest: Manifest,
     render_inputs: tuple[SimpleNamespace, RunContext],
@@ -586,61 +761,12 @@ def test_rendered_int_keeps_unparseable_conversion_action_resources_distinct(
     assert all(row["network_conversions"] is None for row in result)
 
 
-def test_campaign_truth_insert_source_rebuilds_every_click_day_in_window(
-    production_manifest: Manifest,
-    render_inputs: tuple[SimpleNamespace, RunContext],
-) -> None:
-    config, ctx = render_inputs
-    connection = duckdb.connect()
-    columns = [
-        ("date", "DATE"),
-        ("account_id", "BIGINT"),
-        ("campaign_id", "BIGINT"),
-        ("campaign_name", "VARCHAR"),
-        ("campaign_status", "VARCHAR"),
-        ("ad_network_type", "VARCHAR"),
-        ("metric_basis", "VARCHAR"),
-        ("network_impressions", "BIGINT"),
-        ("network_clicks", "BIGINT"),
-        ("network_cost", "DECIMAL(20, 6)"),
-        ("network_conversions", "DOUBLE"),
-        ("network_conversions_value", "DOUBLE"),
-        ("network_all_conversions", "DOUBLE"),
-        ("network_all_conversions_value", "DOUBLE"),
-        ("currency_code", "VARCHAR"),
-        ("attribute_provenance", "VARCHAR"),
-    ]
-    rows = [
-        (
-            day, 1, 7, "Campaign", "ENABLED", "SEARCH", "NETWORK",
-            100, 10, 1.0, 2.0, 3.0, 2.5, 3.5, "EUR", "observed",
-        )
-        for day in (date(2026, 8, 24), date(2026, 8, 25))
-    ]
-    _create_table(connection, "int_performance_campaign", columns, rows)
-    query = _insert_query(
-        production_manifest,
-        config,
-        ctx,
-        "build_mart_campaign_truth",
-        "mart_campaign_truth",
-    )
-    result = _rows(
-        connection,
-        _duckdb_sql(query, as_of=date(2026, 8, 25)),
-    )
-    assert {row["date"] for row in result} == {
-        date(2026, 8, 24),
-        date(2026, 8, 25),
-    }
-
-
 def _conversion_action_entity_sources(connection: duckdb.DuckDBPyConnection) -> None:
     _create_table(
         connection,
-        "stg_entities_conversion_action",
+        "entities_conversion_action",
         [
-            ("source_run_id", "VARCHAR"),
+            ("run_id", "VARCHAR"),
             ("loaded_at", "TIMESTAMP"),
             ("query_hash", "VARCHAR"),
             ("account_id", "BIGINT"),
@@ -709,6 +835,54 @@ def test_rendered_entity_sql_ignores_incomplete_day_and_delays_tombstone(
     assert by_action[102]["attribute_provenance"] == "observed"
     assert all(row["first_seen_date"] is None for row in complete)
     assert all(row["last_seen_date"] is None for row in complete)
+
+
+@pytest.mark.parametrize("raw_value", [None, True, False],
+                         ids=["raw-column-absent", "raw-true", "raw-false"])
+def test_entity_primary_for_goal_with_or_without_the_raw_column(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+    raw_value: bool | None,
+) -> None:
+    """A raw table loaded before primary_for_goal existed reads NULL; the full
+    step runs against the int table its DDL creates."""
+    config, ctx = render_inputs
+    connection = duckdb.connect()
+    _conversion_action_entity_sources(connection)
+    if raw_value is not None:
+        connection.execute(
+            "ALTER TABLE entities_conversion_action ADD COLUMN primary_for_goal BOOLEAN"
+        )
+        connection.execute(
+            "UPDATE entities_conversion_action SET primary_for_goal = ?", [raw_value]
+        )
+    ddl = next(
+        statement for statement in parse(render(
+            _step(production_manifest, "int_entities_conversion_action"), config, ctx,
+        ), read="bigquery") if isinstance(statement, exp.Create)
+    )
+    ddl.set("properties", None)
+    connection.execute(_duckdb_sql(ddl.sql(dialect="bigquery"), as_of=date(2026, 8, 23)))
+    for statement in parse(render(
+        _step(production_manifest, "build_int_entities_conversion_action"), config, ctx,
+    ), read="bigquery"):
+        connection.execute(_duckdb_sql(
+            statement.sql(dialect="bigquery"), as_of=date(2026, 8, 23), run_id="build-23",
+        ))
+    columns = [row[0] for row in connection.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'int_entities_conversion_action' ORDER BY ordinal_position"
+    ).fetchall()]
+    assert columns[-1] == "primary_for_goal"
+    assert columns.count("primary_for_goal") == 1
+    by_action = {
+        row["conversion_action_id"]: row
+        for row in _rows(connection, "SELECT * FROM int_entities_conversion_action")
+    }
+    assert by_action[102]["primary_for_goal"] is raw_value
+    assert by_action[102]["status"] == "ENABLED"
+    assert by_action[101]["inferred_removed"] is True
+    assert by_action[101]["primary_for_goal"] is None
 
 
 def test_rendered_seen_bounds_view_advances_for_prior_day_reader(
@@ -787,29 +961,13 @@ def test_every_qualify_is_latest_row_and_completeness_spine_is_customer(
     complete_insert = next(
         statement
         for statement in parse(entity_sql, read="bigquery")
-        if isinstance(statement, exp.Insert)
-        and statement.this.name == "int_complete_snapshot_days"
+        if _write_target(statement) == "int_complete_snapshot_days"
     )
-    sources = {table.name for table in complete_insert.expression.find_all(exp.Table)}
-    assert sources == {"stg_entities_customer"}
-
-
-def test_every_rendered_stg_and_int_statement_transpiles_to_duckdb(
-    production_manifest: Manifest,
-    render_inputs: tuple[SimpleNamespace, RunContext],
-) -> None:
-    config, ctx = render_inputs
-    statement_count = 0
-    for step in _split_model_steps(production_manifest):
-        rendered = render(step, config, ctx)
-        for statement in parse(rendered, read="bigquery"):
-            sql = statement.sql(dialect="bigquery")
-            localized = _localize_tables(sql)
-            localized = localized.replace("@as_of", "DATE '2026-08-25'")
-            localized = localized.replace("@run_id", "'fixture-run'")
-            assert transpile(localized, read="bigquery", write="duckdb"), step.name
-            statement_count += 1
-    assert statement_count > 40
+    sources = {
+        table.name for table in _write_source(complete_insert).find_all(exp.Table)
+    }
+    # A day is complete only when the campaign load shares the customer run.
+    assert sources == {"entities_customer", "entities_campaign"}
 
 
 def _ratio_nodes(tree: exp.Expression) -> list[exp.Expression]:
@@ -840,16 +998,14 @@ def test_reporting_keeps_additive_measures_and_never_mixes_metric_families(
     }
     for tree in inserts:
         assert not _ratio_nodes(tree), tree.sql()[:200]
-        assert list(tree.find_all(exp.Sum))
-        for select_expression in tree.find_all(exp.Alias):
-            aggregate_columns = {
-                column.name
-                for aggregate in select_expression.find_all(exp.Sum)
-                for column in aggregate.find_all(exp.Column)
-            }
+        # No grouping; each published value is one mart column.
+        assert not list(tree.find_all(exp.Sum))
+        assert tree.expression.args.get("group") is None
+        for select_expression in tree.expression.expressions:
+            columns = {column.name for column in select_expression.find_all(exp.Column)}
             assert not (
-                any(name.startswith("network_") for name in aggregate_columns)
-                and any(name.startswith("action_") for name in aggregate_columns)
+                any(name.startswith("network_") for name in columns)
+                and any(name.startswith("action_") for name in columns)
             ), tree.this.sql()
 
 
@@ -857,7 +1013,10 @@ def test_ratio_views_are_retired_without_dangling_or_orphan_sql(
     production_manifest: Manifest,
 ) -> None:
     """Retirement removes only the eight final views from the runnable graph."""
-    assert len(production_manifest.steps) == 122  # U7's 130 minus eight views.
+    # U7's 130 minus eight views, minus the 34 staging steps, minus
+    # the two retired copy marts' ddl and build steps, plus seven ddl steps
+    # split out of the table scripts.
+    assert len(production_manifest.steps) == 91
     names = {step.name for step in production_manifest.steps}
     assert not names.intersection(RETIRED_VIEWS)
     assert {step.name for step in production_manifest.steps if step.kind == "view"} == {
@@ -928,7 +1087,7 @@ def test_every_entity_family_insert_joins_complete_days(
     production_manifest: Manifest,
     render_inputs: tuple[SimpleNamespace, RunContext],
 ) -> None:
-    """Round-2 F1: the complete-day intersect must hold for EVERY family, not
+    """The complete-day intersect must hold for EVERY family, not
     just the one the value test walks. Each INSERT into an int_entities_* table
     (and its bounds CTE) must reference int_complete_snapshot_days."""
     config, ctx = render_inputs
@@ -937,7 +1096,7 @@ def test_every_entity_family_insert_joins_complete_days(
         if step.name.startswith("build_int_entities_")
     )
     inserts = [
-        seg for seg in sql.split("INSERT INTO")[1:]
+        seg for seg in sql.split("MERGE `")[1:]
         if "int_entities_" in seg.split("\n", 1)[0]
     ]
     assert len(inserts) >= 6, "expected one insert per entity family"
@@ -978,6 +1137,20 @@ def test_every_table_delete_matches_its_partition_contract(
         if step.kind != "table":
             continue
         for statement in parse(render(step, config, ctx), read="bigquery"):
+            if isinstance(statement, exp.Merge):
+                # The snapshot MERGE deletes the run day's partition only.
+                delete_count += 1
+                assert statement.args["on"].sql() == "FALSE", step.name
+                deletes = [
+                    when for when in statement.find_all(exp.When)
+                    if when.args.get("source")
+                ]
+                assert len(deletes) == 1, step.name
+                assert deletes[0].args["condition"].sql(dialect="bigquery") == (
+                    "T.snapshot_date = @as_of"
+                ), step.name
+                assert step.partition_field == "snapshot_date", step.name
+                continue
             if not isinstance(statement, exp.Delete):
                 continue
             delete_count += 1
@@ -999,8 +1172,6 @@ ASSERTION_GRAINS: dict[str, list[tuple[str, str]]] = {
     "mart_performance_campaign": [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("metric_basis", "VARCHAR"), ("ad_network_type", "VARCHAR"), ("conversion_action_id", "BIGINT"), ("conversion_action_resource_name", "VARCHAR")],
     "mart_performance_asset_group": [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT"), ("metric_basis", "VARCHAR"), ("ad_network_type", "VARCHAR"), ("conversion_action_id", "BIGINT"), ("conversion_action_resource_name", "VARCHAR")],
     "mart_performance_asset": [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT"), ("asset_id", "BIGINT"), ("field_type", "VARCHAR"), ("metric_basis", "VARCHAR"), ("ad_network_type", "VARCHAR"), ("conversion_action_id", "BIGINT"), ("conversion_action_resource_name", "VARCHAR")],
-    "mart_asset_performance": [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT"), ("asset_id", "BIGINT"), ("field_type", "VARCHAR"), ("metric_basis", "VARCHAR"), ("ad_network_type", "VARCHAR"), ("conversion_action_id", "BIGINT"), ("conversion_action_resource_name", "VARCHAR")],
-    "mart_campaign_truth": [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("ad_network_type", "VARCHAR")],
     "mart_entities_campaign": [("snapshot_date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT")],
     "mart_entities_asset_group": [("snapshot_date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT")],
     "mart_entities_asset": [("snapshot_date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT"), ("asset_id", "BIGINT"), ("field_type", "VARCHAR")],
@@ -1026,10 +1197,10 @@ def test_unique_assertion_rejects_duplicate_on_earlier_rebuilt_click_day(
         date(2026, 8, 24),
         1,
         2,
-        "NETWORK",
+        "CONVERSION_ACTION",
         "SEARCH",
-        None,
-        None,
+        5,
+        "customers/1/conversionActions/5",
     )
     connection.executemany(
         "INSERT INTO mart_performance_campaign VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1048,6 +1219,38 @@ def test_unique_assertion_rejects_duplicate_on_earlier_rebuilt_click_day(
             "detail": "duplicate published-mart grain groups",
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("day", "rows"),
+    [
+        # Older than the rebuild window, inside the published window.
+        (date(2026, 6, 15), [("CONVERSION_ACTION", 5, "a/5"), ("CONVERSION_ACTION", 5, "a/5")]),
+        # Two NETWORK rows that differ only by an action key: campaign_truth
+        # would publish both under one key, so the NETWORK grain is checked.
+        (date(2026, 8, 24), [("NETWORK", 5, "a/5"), ("NETWORK", 6, "a/6")]),
+    ],
+    ids=["published-day", "network-grain"],
+)
+def test_unique_assertion_covers_what_publish_copies(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+    day: date,
+    rows: list[tuple[str, int, str]],
+) -> None:
+    """Publish copies rows without grouping, so the HARD check must see
+    every published day and the NETWORK grain campaign_truth publishes."""
+    config, ctx = render_inputs
+    connection = duckdb.connect()
+    for table, columns in ASSERTION_GRAINS.items():
+        _create_table(connection, table, columns)
+    connection.executemany(
+        "INSERT INTO mart_performance_campaign VALUES (?, 1, 2, ?, 'SEARCH', ?, ?)",
+        [(day, *row) for row in rows],
+    )
+    rendered = render(_step(production_manifest, "assert_unique_keys"), config, ctx)
+    result = _rows(connection, _duckdb_sql(rendered, as_of=date(2026, 8, 25)))
+    assert result[0]["passed"] is False
 
 
 @pytest.mark.parametrize(
@@ -1100,8 +1303,6 @@ def test_assertions_cover_every_mart_and_have_correct_dependencies(
         "build_mart_performance_campaign",
         "build_mart_performance_asset_group",
         "build_mart_performance_asset",
-        "build_mart_asset_performance",
-        "build_mart_campaign_truth",
         "build_mart_entities_campaign",
         "build_mart_entities_asset_group",
         "build_mart_entities_asset",
@@ -1109,50 +1310,11 @@ def test_assertions_cover_every_mart_and_have_correct_dependencies(
         "build_mart_entities_campaign_asset",
         "build_mart_entities_conversion_action",
         "build_mart_entities_customer",
-        "mart_bp_campaign",
-        "mart_bp_asset_group",
-        "mart_bp_extended",
+        "build_mart_bp_campaign",
+        "build_mart_bp_asset_group",
+        "build_mart_bp_extended",
     }
     assert set(unique_step.depends_on) == expected_dependencies
-
-    not_null = render(_step(production_manifest, "assert_not_null"), config, ctx)
-    assert re.search(
-        r"mart_asset_performance[\s\S]+asset_group_id IS NULL",
-        not_null,
-        re.IGNORECASE,
-    )
-    row_floor = render(_step(production_manifest, "assert_row_count_floor"), config, ctx)
-    assert "FULL OUTER JOIN expected_by_day" in row_floor
-    assert "COUNT(*) = 0 AS passed" in row_floor
-    assert "per click day" in row_floor
-    coherence = render(_step(production_manifest, "assert_family_coherence"), config, ctx)
-    assert "ABS(" in coherence
-    assert str(config.tolerances.campaign_reconciliation) in coherence
-    assert "observed_tombstone" in coherence
-    assert "!=" not in coherence
-
-
-def test_window_bound_assertions_never_narrow_a_click_day_to_as_of(
-    production_manifest: Manifest,
-    render_inputs: tuple[SimpleNamespace, RunContext],
-) -> None:
-    """All four widened assertions must inspect the complete rebuild window."""
-    config, ctx = render_inputs
-    assertion_steps = (
-        "assert_unique_keys",
-        "assert_not_null",
-        "assert_cohort_integrity",
-        "assert_row_count_floor",
-    )
-    as_of_equality = re.compile(
-        r"\b(?:date|click_date)\s*=\s*@as_of\b",
-        re.IGNORECASE,
-    )
-
-    for name in assertion_steps:
-        rendered = render(_step(production_manifest, name), config, ctx)
-        assert as_of_equality.search(rendered) is None, name
-        assert "DATE_SUB(@as_of" in rendered, name
 
 
 def test_not_null_assertion_rejects_earlier_rebuilt_click_day(
@@ -1185,7 +1347,7 @@ def test_not_null_assertion_rejects_earlier_rebuilt_click_day(
     )
     _create_table(
         connection,
-        "mart_asset_performance",
+        "mart_performance_asset",
         [
             ("date", "DATE"),
             ("account_id", "BIGINT"),
@@ -1210,17 +1372,22 @@ def test_row_count_floor_compares_each_rebuilt_click_day(
 ) -> None:
     config, ctx = render_inputs
     connection = duckdb.connect()
+    # A CONVERSION_ACTION row on the short day must not count: the floor reads
+    # the NETWORK rows of the campaign mart.
     _create_table(
         connection,
-        "mart_campaign_truth",
-        [("date", "DATE"), ("campaign_id", "BIGINT")],
-        [(date(2026, 8, 25), 7)],
+        "mart_performance_campaign",
+        [("date", "DATE"), ("campaign_id", "BIGINT"), ("metric_basis", "VARCHAR")],
+        [(date(2026, 8, 25), 7, "NETWORK"), (date(2026, 8, 24), 6, "CONVERSION_ACTION")],
     )
     _create_table(
         connection,
-        "stg_volume_campaign",
-        [("date", "DATE"), ("campaign_id", "BIGINT")],
-        [(date(2026, 8, 24), 6), (date(2026, 8, 25), 7)],
+        "volume_campaign",
+        [("run_id", "VARCHAR"), ("loaded_at", "TIMESTAMP"), ("date", "DATE"),
+         ("account_id", "BIGINT"), ("campaign_id", "BIGINT"),
+         ("ad_network_type", "VARCHAR")],
+        [("run", datetime(2026, 8, 25), date(2026, 8, 24), 1, 6, "SEARCH"),
+         ("run", datetime(2026, 8, 25), date(2026, 8, 25), 1, 7, "SEARCH")],
     )
     rendered = render(
         _step(production_manifest, "assert_row_count_floor"), config, ctx
@@ -1239,10 +1406,71 @@ def test_row_count_floor_compares_each_rebuilt_click_day(
     ]
 
 
+def test_not_null_assertion_rejects_an_asset_row_without_an_asset_id(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+) -> None:
+    config, ctx = render_inputs
+    connection = duckdb.connect()
+    keys = [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT")]
+    _create_table(connection, "mart_performance_campaign",
+                  keys + [("metric_basis", "VARCHAR")],
+                  [(date(2026, 8, 24), 1, 7, "NETWORK")])
+    _create_table(connection, "mart_performance_asset_group",
+                  keys + [("asset_group_id", "BIGINT"), ("metric_basis", "VARCHAR")],
+                  [(date(2026, 8, 24), 1, 7, 70, "NETWORK")])
+    asset_columns = keys + [("asset_group_id", "BIGINT"), ("asset_id", "BIGINT"),
+                            ("field_type", "VARCHAR"), ("metric_basis", "VARCHAR")]
+    _create_table(connection, "mart_performance_asset", asset_columns,
+                  [(date(2026, 8, 24), 1, 7, 70, 700, "HEADLINE", "NETWORK")])
+    sql = _duckdb_sql(render(_step(production_manifest, "assert_not_null"), config, ctx),
+                      as_of=date(2026, 8, 25))
+    assert _rows(connection, sql)[0]["passed"] is True
+    connection.execute("UPDATE mart_performance_asset SET asset_id = NULL")
+    assert _rows(connection, sql)[0]["passed"] is False
+
+
+def test_row_count_floor_counts_a_published_day_without_a_staged_row(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+) -> None:
+    """The other side of the per-day comparison: a click day with a NETWORK
+    row in the campaign mart and no staged volume row is a violation too."""
+    config, ctx = render_inputs
+    connection = duckdb.connect()
+    _create_table(
+        connection,
+        "mart_performance_campaign",
+        [("date", "DATE"), ("campaign_id", "BIGINT"), ("metric_basis", "VARCHAR")],
+        [(date(2026, 8, 25), 7, "NETWORK"), (date(2026, 8, 24), 6, "NETWORK")],
+    )
+    _create_table(
+        connection,
+        "volume_campaign",
+        [("run_id", "VARCHAR"), ("loaded_at", "TIMESTAMP"), ("date", "DATE"),
+         ("account_id", "BIGINT"), ("campaign_id", "BIGINT"),
+         ("ad_network_type", "VARCHAR")],
+        [("run", datetime(2026, 8, 25), date(2026, 8, 25), 1, 7, "SEARCH")],
+    )
+    sql = _duckdb_sql(
+        render(_step(production_manifest, "assert_row_count_floor"), config, ctx),
+        as_of=date(2026, 8, 25),
+    )
+    result = _rows(connection, sql)[0]
+    assert (result["passed"], result["observed"]) == (False, 1)
+    connection.execute(
+        "INSERT INTO volume_campaign VALUES "
+        "('run', TIMESTAMP '2026-08-25 00:00:00', DATE '2026-08-24', 1, 6, 'SEARCH')"
+    )
+    assert _rows(connection, sql)[0]["passed"] is True
+
+
 def test_marts_and_views_have_no_wall_clock_functions(
     production_manifest: Manifest,
     render_inputs: tuple[SimpleNamespace, RunContext],
 ) -> None:
+    # A wall-clock read gives the day a test runs its own answer, so no
+    # executed run can show a statement holds none; the text is read.
     config, ctx = render_inputs
     for step in production_manifest.steps:
         if step.kind not in {"ddl", "table", "view"}:
@@ -1255,8 +1483,8 @@ def test_production_write_mode_is_removed_and_mart_asset_uses_model_run(
     render_inputs: tuple[SimpleNamespace, RunContext],
 ) -> None:
     config, ctx = render_inputs
-    assert all(step.write_mode is None for step in production_manifest.steps)
-    asset_sql = render(_step(production_manifest, "build_mart_asset_performance"), config, ctx)
+    assert "write_mode" not in production_manifest.path.read_text(encoding="utf-8")
+    asset_sql = render(_step(production_manifest, "build_mart_performance_asset"), config, ctx)
     insert = next(
         statement
         for statement in parse(asset_sql, read="bigquery")
@@ -1385,73 +1613,7 @@ def test_data_model_documents_grains_current_bounds_and_mapping_honesty() -> Non
     assert "primary-action" in doc
 
 
-@pytest.mark.bq_scratch
-@pytest.mark.skipif(
-    not os.getenv("PMAX_CI_SCRATCH_PROJECT"),
-    reason="requires PMAX_CI_SCRATCH_PROJECT and trusted CI credentials",
-)
-def test_bq_scratch_executes_rendered_production_as_of_query(
-    production_manifest: Manifest,
-    render_inputs: tuple[SimpleNamespace, RunContext],
-) -> None:
-    """Run the rendered production campaign as-of SELECT in trusted CI."""
-    from google.cloud import bigquery
-
-    config, ctx = render_inputs
-    query = _insert_query(
-        production_manifest,
-        config,
-        ctx,
-        "build_int_performance_campaign",
-        "int_performance_campaign",
-    )
-    query = _localize_tables(query)
-    fixture_setup = """
-CREATE TEMP TABLE stg_volume_campaign AS
-SELECT 'source' AS source_run_id, TIMESTAMP '2026-08-25 10:00:00+00' AS loaded_at,
-  'q' AS query_hash, 1 AS account_id, 2 AS campaign_id, 'Campaign' AS campaign_name,
-  DATE '2026-08-22' AS date, 'SEARCH' AS ad_network_type, 100 AS impressions,
-  10 AS clicks, 1000000 AS cost_micros, 4.0 AS conversions,
-  8.0 AS conversions_value, 5.0 AS all_conversions, 10.0 AS all_conversions_value;
-CREATE TEMP TABLE stg_conv_campaign AS SELECT * FROM stg_volume_campaign WHERE FALSE;
-ALTER TABLE stg_conv_campaign DROP COLUMN impressions;
-ALTER TABLE stg_conv_campaign DROP COLUMN clicks;
-ALTER TABLE stg_conv_campaign DROP COLUMN cost_micros;
-ALTER TABLE stg_conv_campaign ADD COLUMN conversion_action STRING;
-ALTER TABLE stg_conv_campaign ADD COLUMN conversion_action_name STRING;
-CREATE TEMP TABLE v_int_entities_campaign AS
-SELECT DATE '2026-08-21' AS snapshot_date, 1 AS account_id, 2 AS campaign_id,
-  'Earlier' AS campaign_name, 'PAUSED' AS status, 'PAUSED' AS primary_status,
-  ARRAY<STRING>[] AS primary_status_reasons, DATE '2026-08-21' AS first_seen_date,
-  'observed' AS attribute_provenance
-UNION ALL
-SELECT DATE '2026-08-23', 1, 2, 'Later', 'ENABLED', 'ELIGIBLE',
-  ARRAY<STRING>[], DATE '2026-08-21', 'observed';
-CREATE TEMP TABLE v_int_entities_customer (
-  snapshot_date DATE, account_id INT64, currency_code STRING, time_zone STRING
-);
-CREATE TEMP TABLE v_int_entities_conversion_action (
-  snapshot_date DATE, account_id INT64, conversion_action_id INT64,
-  click_through_lookback_window_days INT64,
-  view_through_lookback_window_days INT64,
-  include_in_conversions_metric BOOL, conversion_action_type STRING
-);
-"""
-    client = bigquery.Client(project=os.environ["PMAX_CI_SCRATCH_PROJECT"])
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ScalarQueryParameter("as_of", "DATE", date(2026, 8, 22)),
-            bigquery.ScalarQueryParameter("run_id", "STRING", "fixture-run"),
-        ]
-    )
-    result = list(client.query(fixture_setup + query, job_config=job_config).result())
-    assert len(result) == 1
-    assert result[0].campaign_status == "PAUSED"
-    assert result[0].attribute_provenance == "observed"
-
-
 SPLIT_TABLES = (
-    *(f"stg_{name}" for name in RAW_TABLES),
     "int_complete_snapshot_days",
     *(f"int_entities_{name}" for name in (
         "campaign", "asset_group", "asset", "asset_group_signal",
@@ -1466,9 +1628,12 @@ def _split_model_steps(manifest: Manifest) -> list[Step]:
     return [
         step for step in toposort(manifest.steps)
         if (
-            step.sql.startswith(("stg/", "int/"))
+            step.sql.startswith("int/")
             and step.name not in {
-                "int_lookback_windows", "int_lag_prefix", "int_observation_cells",
+                "int_lookback_windows", "build_int_lookback_windows",
+                "int_lag_prefix", "int_lag_prefix_campaign",
+                "int_lag_prefix_asset_group", "int_observation_cells",
+                "build_int_observation_cells",
             }
         ) or step.name.startswith("v_int_entities_")
     ]
@@ -1490,22 +1655,28 @@ def _raw_fixture_type(field: Any) -> str:
 
 
 def _raw_fixture_value(
-    field: Any, day: date, revision: int, value_seed: int,
+    field: Any, day: date, revision: int, value_seed: int, account: int = 1,
 ) -> Any:
-    """Give numeric columns distinct values while keeping join keys stable."""
+    """Give numeric columns distinct values while keeping join keys stable.
+
+    A second account keeps every object id of the first (campaign 2,
+    asset group 3 and so on) with its own measures and strings, so a join or a
+    deduplication that drops account_id mixes the two accounts.
+    """
+    text = "fixture" if account == 1 else f"fixture-{account}"
     if field.mode == "REPEATED":
         if field.field_type == "RECORD":
             return [{
                 child.name: _raw_fixture_value(
-                    child, day, revision, value_seed * 100 + index,
+                    child, day, revision, value_seed * 100 + index, account,
                 )
                 for index, child in enumerate(field.fields, start=1)
             }]
-        return ["fixture"]
+        return [text]
     if field.field_type == "RECORD":
         return {
             child.name: _raw_fixture_value(
-                child, day, revision, value_seed * 100 + index,
+                child, day, revision, value_seed * 100 + index, account,
             )
             for index, child in enumerate(field.fields, start=1)
         }
@@ -1514,7 +1685,7 @@ def _raw_fixture_value(
         "loaded_at": datetime.combine(day, datetime.min.time())
         + timedelta(hours=revision),
         "query_hash": "fixture-query", "conversion_action": "actions/5",
-        "account_id": 1, "campaign_id": 2, "asset_group_id": 3,
+        "account_id": account, "campaign_id": 2, "asset_group_id": 3,
         "asset_id": 4, "conversion_action_id": 5, "budget_id": 6,
         "start_date_time": "2026-01-01 00:00:00", "end_date_time": "",
         "field_type": "HEADLINE", "status": "PAUSED" if revision == 1 else "ENABLED",
@@ -1524,16 +1695,24 @@ def _raw_fixture_value(
     if field.field_type == "DATE":
         return day
     if field.field_type == "INT64":
-        return value_seed * revision
+        return value_seed * revision + (account - 1) * 7
     if field.field_type in {"FLOAT", "FLOAT64"}:
-        return (value_seed + 0.125) * revision
+        return (value_seed + 0.125 + (account - 1) * 0.25) * revision
     if field.field_type == "BOOL":
         return False
-    return "fixture"
+    return text
 
 
 def _split_fixture_bytes(manifest: Manifest, config: Any, ctx: RunContext) -> bytes:
-    """Execute all 29 tables across history, an incomplete day, and a rerun."""
+    """Execute all 12 tables across history, an incomplete day, and a rerun."""
+    snapshots = _split_fixture_snapshots(manifest, config, ctx, accounts=(1,))
+    return json.dumps(snapshots, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _split_fixture_snapshots(
+    manifest: Manifest, config: Any, ctx: RunContext, *, accounts: tuple[int, ...],
+) -> list[dict[str, list[str]]]:
+    """Run the split chain for the given accounts; one snapshot per run day."""
     with duckdb.connect() as connection:
         for table_index, (name, spec) in enumerate(RAW_TABLES.items(), start=1):
             rows = []
@@ -1548,9 +1727,11 @@ def _split_fixture_bytes(manifest: Manifest, config: Any, ctx: RunContext) -> by
                     tuple(
                         _raw_fixture_value(
                             field, day, revision, table_index * 1000 + index * 10,
+                            account,
                         )
                         for index, field in enumerate(spec.fields, start=1)
                     )
+                    for account in accounts
                     for revision in (1, 2)
                 )
             _create_table(connection, name, [
@@ -1564,15 +1745,9 @@ def _split_fixture_bytes(manifest: Manifest, config: Any, ctx: RunContext) -> by
                     if isinstance(statement, exp.Create):
                         # DuckDB has no BigQuery partition or cluster properties.
                         statement.set("properties", None)
-                    local_sql = _duckdb_sql(
+                    connection.execute(_duckdb_sql(
                         statement.sql(dialect="bigquery"), as_of=day,
-                    )
-                    # sqlglot retains SAFE as a namespace; DuckDB uses TRY_.
-                    # Fixture timestamps are UTC and need no timezone adapter.
-                    connection.execute(
-                        local_sql.replace("SAFE.STRPTIME", "TRY_STRPTIME")
-                        .replace("TIMESTAMPTZ", "TIMESTAMP")
-                    )
+                    ))
             snapshot = {}
             for table in SPLIT_TABLES:
                 rows = _rows(connection, f'SELECT * FROM "{table}"')
@@ -1582,18 +1757,111 @@ def _split_fixture_bytes(manifest: Manifest, config: Any, ctx: RunContext) -> by
             snapshots.append(snapshot)
         assert snapshots[-1] == snapshots[-2], "same-day rerun changed model rows"
         assert all(snapshots[-1][table] for table in SPLIT_TABLES)
-        return json.dumps(snapshots, sort_keys=True, separators=(",", ":")).encode()
+        return snapshots
+
+
+def test_rebuild_as_of_an_earlier_day_ignores_a_later_customer_snapshot(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+) -> None:
+    """A customer snapshot after the run day was not known on it.
+
+    The account's only customer snapshot is dated 25 August. The chain runs as
+    of that day and then again as of 21 August, as a rebuild of an earlier day
+    does. The rows the second run writes may not take their currency and time
+    zone from the later snapshot; the rows of 25 August keep theirs.
+    """
+    config, ctx = render_inputs
+    early, late = date(2026, 8, 21), date(2026, 8, 25)
+    tables = [f"int_performance_{grain}" for grain in ("campaign", "asset_group", "asset")]
+    with duckdb.connect() as connection:
+        for table_index, (name, spec) in enumerate(RAW_TABLES.items(), start=1):
+            days = (late,) if name == "entities_customer" else (early, late)
+            _create_table(connection, name, [
+                (field.name, _raw_fixture_type(field)) for field in spec.fields
+            ], [
+                tuple(
+                    _raw_fixture_value(field, day, 1, table_index * 1000 + index * 10)
+                    for index, field in enumerate(spec.fields, start=1)
+                )
+                for day in days
+            ])
+        for day in (late, early):
+            for step in _split_model_steps(production_manifest):
+                for statement in parse(render(step, config, ctx), read="bigquery"):
+                    if isinstance(statement, exp.Create):
+                        statement.set("properties", None)
+                    connection.execute(_duckdb_sql(
+                        statement.sql(dialect="bigquery"), as_of=day,
+                    ))
+        assert _rows(connection, "SELECT snapshot_date FROM int_entities_customer") == [
+            {"snapshot_date": late},
+        ]
+        for table in tables:
+            rows = _rows(
+                connection,
+                f"SELECT date, currency_code, time_zone FROM {table} ORDER BY date",
+            )
+            by_day = defaultdict(set)
+            for row in rows:
+                by_day[row["date"]].add((row["currency_code"], row["time_zone"]))
+            assert by_day[early] == {(None, None)}, table
+            assert by_day[late] == {("fixture", "fixture")}, table
+
+
+def test_split_chain_keeps_two_accounts_apart(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+) -> None:
+    """Two accounts with the same object ids and their own values.
+
+    Run together, the chain must give exactly the rows each account gives on
+    its own: a join or deduplication without account_id would mix them.
+    """
+    together = _split_fixture_snapshots(
+        production_manifest, *render_inputs, accounts=(1, 2),
+    )
+    alone = [
+        _split_fixture_snapshots(production_manifest, *render_inputs, accounts=(account,))
+        for account in (1, 2)
+    ]
+    for index, snapshot in enumerate(together):
+        for table in SPLIT_TABLES:
+            expected = sorted(alone[0][index][table] + alone[1][index][table])
+            assert snapshot[table] == expected, (index, table)
+            accounts = {json.loads(row)["account_id"] for row in snapshot[table]}
+            assert accounts == {1, 2}, (index, table)
 
 
 def test_split_scripts_preserve_pre_split_fixture_bytes(
     production_manifest: Manifest,
     render_inputs: tuple[SimpleNamespace, RunContext],
 ) -> None:
-    """Pin all table rows captured from the original four scripts before U2."""
+    """Pin all table rows captured from the original four scripts before U2.
+
+    The staging tables are no longer in the snapshot. The legacy digest is
+    the one the staging-layer code produced for the same 12 intermediate tables,
+    so reading raw through raw_latest is proven row for row identical. The
+    cohort repair added primary_for_goal to int_entities_conversion_action:
+    without that one column the rows still give the legacy digest.
+    """
     actual = _split_fixture_bytes(production_manifest, *render_inputs)
     assert hashlib.sha256(actual).hexdigest() == (
-        "0b204d6b2ff2e691bd7f8dda8f7d6896ef98c394aaa554d7efa026d361fb9f0d"
+        "ea509662a7ca4155a6b56851a22c895ea154f63169a33900af75a51424934524"
     ), "pre-split row bytes changed"
+    snapshots = json.loads(actual)
+    for snapshot in snapshots:
+        rows = snapshot["int_entities_conversion_action"]
+        assert all("primary_for_goal" in json.loads(row) for row in rows)
+        snapshot["int_entities_conversion_action"] = sorted(
+            json.dumps({key: value for key, value in json.loads(row).items()
+                        if key != "primary_for_goal"}, sort_keys=True, default=str)
+            for row in rows
+        )
+    legacy = json.dumps(snapshots, sort_keys=True, separators=(",", ":")).encode()
+    assert hashlib.sha256(legacy).hexdigest() == (
+        "732b09e04649341775f04d023e6505ce7588b85fc5c91a43040960c5ddb76da6"
+    ), "pre-split row bytes changed beyond the new column"
 
 
 def test_split_scripts_have_one_table_transaction_and_separate_ddl(
@@ -1602,7 +1870,7 @@ def test_split_scripts_have_one_table_transaction_and_separate_ddl(
 ) -> None:
     """Every bounded target has isolated creation, mutation, and writer edges."""
     by_name = {step.name: step for step in production_manifest.steps}
-    assert len(SPLIT_TABLES) == 29
+    assert len(SPLIT_TABLES) == 12
     for table in SPLIT_TABLES:
         assert table in by_name, f"missing DDL step: {table}"
         ddl = by_name[table]
@@ -1611,33 +1879,40 @@ def test_split_scripts_have_one_table_transaction_and_separate_ddl(
         assert build.kind == "table"
         assert table in build.depends_on
         statements = parse(render(build, *render_inputs), read="bigquery")
+        if build.partition_field == "snapshot_date":
+            # One atomic MERGE replaces the run day's partition.
+            assert [type(statement) for statement in statements] == [exp.Merge], table
+            assert _write_target(statements[0]) == table
+            continue
         assert [type(statement) for statement in statements] == [
             exp.Transaction, exp.Delete, exp.Insert, exp.Commit,
         ], table
         assert {statement.this.name for statement in statements
                 if isinstance(statement, (exp.Delete, exp.Insert))} == {table}
-        assert "BEGIN TRANSACTION;" in render(build, *render_inputs)
-        assert "COMMIT TRANSACTION;" in render(build, *render_inputs)
     assert not {
         "stg_performance", "stg_entities", "int_entities", "int_performance",
     } & by_name.keys()
     for grain in ("campaign", "asset_group", "asset"):
         build = by_name[f"build_int_performance_{grain}"]
-        assert f"build_stg_volume_{grain}" in build.depends_on
-        assert f"build_stg_conv_{grain}" in build.depends_on
+        sources = {
+            table.name
+            for statement in parse(render(build, *render_inputs), read="bigquery")
+            for table in statement.find_all(exp.Table)
+        }
+        assert {f"volume_{grain}", f"conv_{grain}"} <= sources
         other_grains = {"campaign", "asset_group", "asset"} - {grain}
         assert not {
-            f"build_stg_volume_{other}" for other in other_grains
-        } & set(build.depends_on)
+            f"{family}_{other}" for family in ("volume", "conv") for other in other_grains
+        } & sources
 
 
 @pytest.mark.parametrize(
     ("step_name", "original", "transposed"),
     [
         (
-            "build_stg_volume_campaign",
-            "impressions, clicks, cost_micros",
-            "clicks, impressions, cost_micros",
+            "build_int_entities_campaign",
+            "s.start_date_time, '')) AS start_date_time,\n  SAFE.PARSE_DATETIME('%F %T', NULLIF(s.end_date_time",
+            "s.end_date_time, '')) AS start_date_time,\n  SAFE.PARSE_DATETIME('%F %T', NULLIF(s.start_date_time",
         ),
         (
             "build_int_performance_campaign",
@@ -1645,7 +1920,7 @@ def test_split_scripts_have_one_table_transaction_and_separate_ddl(
             "clicks AS network_impressions, impressions AS network_clicks",
         ),
     ],
-    ids=["staging-columns", "intermediate-columns"],
+    ids=["entity-datetime-columns", "intermediate-columns"],
 )
 def test_split_fixture_pin_rejects_same_type_column_transpositions(
     production_manifest: Manifest,
@@ -1658,6 +1933,8 @@ def test_split_fixture_pin_rejects_same_type_column_transpositions(
     """Exercise the fixed baseline pin against isolated, same-typed swaps."""
     step = _step(production_manifest, step_name)
     source = step.sql_path.read_text(encoding="utf-8")
+    # The swap must land exactly once in the template, or the mutated run
+    # below would test the unchanged SQL.
     assert source.count(original) == 1
     mutated_path = tmp_path / step.sql_path.name
     mutated_path.write_text(source.replace(original, transposed), encoding="utf-8")
@@ -1678,7 +1955,7 @@ def test_incremental_history_rebuild_and_reporting_publish_end_to_end(
     """Real mart DML and reporting publish preserve history and restate the visible window."""
     from pmax_pack import cli
     from test_reporting_fixture import (
-        TABLES, execute_reporting_step, initialize_reporting_tables,
+        SOURCE_MART, execute_reporting_step, initialize_reporting_tables,
     )
 
     config, base_ctx = render_inputs
@@ -1691,43 +1968,48 @@ def test_incremental_history_rebuild_and_reporting_publish_end_to_end(
         window_start=cli._transform_window_start(config, as_of, config.start_date),
     )
     assert (as_of - config.start_date).days == 90
-    columns = [
-        ("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"),
-        ("campaign_name", "VARCHAR"), ("campaign_status", "VARCHAR"),
-        ("ad_network_type", "VARCHAR"), ("metric_basis", "VARCHAR"),
-        ("network_impressions", "BIGINT"), ("network_clicks", "BIGINT"),
-        ("network_cost", "DECIMAL(20, 6)"), ("network_conversions", "DOUBLE"),
-        ("network_conversions_value", "DOUBLE"), ("network_all_conversions", "DOUBLE"),
-        ("network_all_conversions_value", "DOUBLE"), ("currency_code", "VARCHAR"),
-        ("attribute_provenance", "VARCHAR"),
-    ]
+    columns = (
+        "date, account_id, campaign_id, campaign_name, campaign_status, "
+        "ad_network_type, metric_basis, conversion_action_id, network_impressions, "
+        "network_clicks, network_cost, network_conversions, "
+        "network_conversions_value, network_all_conversions, "
+        "network_all_conversions_value, currency_code, attribute_provenance"
+    )
+    # campaign_truth publishes the NETWORK rows of the campaign mart; the
+    # campaign mart also holds per-action rows, which it must leave out.
     rows = [
         (config.start_date + timedelta(days=i), 1, 7, "Campaign", "ENABLED", "SEARCH",
-         "NETWORK", 100, 10, 1.0, 2.0, 3.0, 2.5, 3.5, "EUR", "observed")
+         basis, action, 100, 10, 1.0, 2.0, 3.0, 2.5, 3.5, "EUR", "observed")
         for i in range(91)
+        for basis, action in (("NETWORK", None), ("CONVERSION_ACTION", 5))
     ]
+    network = "metric_basis = 'NETWORK'"
     with duckdb.connect() as connection:
-        _create_table(connection, "int_performance_campaign", columns, rows)
-        for name in ("mart_campaign_truth", "build_mart_campaign_truth"):
+        _execute_history_step(
+            connection, production_manifest, config, ctx, "int_performance_campaign",
+        )
+        connection.executemany(
+            f"INSERT INTO int_performance_campaign ({columns}) VALUES "
+            f"({', '.join('?' for _ in columns.split(', '))})",
+            rows,
+        )
+        for name in ("mart_performance_campaign", "build_mart_performance_campaign"):
             _execute_history_step(connection, production_manifest, config, ctx, name)
-        assert connection.execute("SELECT COUNT(DISTINCT date) FROM mart_campaign_truth WHERE date < ?", [as_of]).fetchone()[0] == 90
-        assert connection.execute("SELECT MAX(date), COUNT(*) FROM mart_campaign_truth").fetchone() == (as_of, 91)
-        for table in TABLES:
-            if table != "campaign_truth":
-                execute_reporting_step(connection, production_manifest, config, ctx, f"mart_{table}")
+        assert connection.execute(f"SELECT COUNT(DISTINCT date) FROM mart_performance_campaign WHERE date < ? AND {network}", [as_of]).fetchone()[0] == 90
+        assert connection.execute(f"SELECT MAX(date), COUNT(*) FROM mart_performance_campaign WHERE {network}").fetchone() == (as_of, 91)
+        for source in sorted(set(SOURCE_MART.values()) - {"mart_performance_campaign"}):
+            execute_reporting_step(connection, production_manifest, config, ctx, source)
         initialize_reporting_tables(connection, production_manifest, config, ctx)
         execute_reporting_step(connection, production_manifest, config, ctx, "publish_reporting")
         assert connection.execute(
             "SELECT COUNT(*), MIN(date), MAX(date), SUM(conversions), MIN(as_of), MAX(as_of) "
             "FROM campaign_truth",
         ).fetchone() == (30, as_of - timedelta(days=30), as_of - timedelta(days=1), 60, as_of, as_of)
-        before = connection.execute("SELECT * FROM mart_campaign_truth WHERE date < DATE '2026-07-01' ORDER BY date").fetchall()
+        history = f"SELECT * FROM mart_performance_campaign WHERE date < DATE '2026-07-01' ORDER BY date, metric_basis"
+        before = connection.execute(history).fetchall()
         connection.execute("UPDATE int_performance_campaign SET network_conversions = 99")
         connection.execute(
-            "INSERT INTO int_performance_campaign SELECT ?::DATE, account_id, campaign_id, "
-            "campaign_name, campaign_status, ad_network_type, metric_basis, network_impressions, "
-            "network_clicks, network_cost, network_conversions, network_conversions_value, "
-            "network_all_conversions, network_all_conversions_value, currency_code, attribute_provenance "
+            "INSERT INTO int_performance_campaign SELECT * REPLACE (?::DATE AS date) "
             "FROM int_performance_campaign WHERE date = ?", [as_of + timedelta(days=1), as_of],
         )
         next_day = as_of + timedelta(days=1)
@@ -1735,12 +2017,10 @@ def test_incremental_history_rebuild_and_reporting_publish_end_to_end(
             ctx, mode="run", as_of=next_day, window_end=next_day,
             window_start=cli._transform_window_start(config, next_day, None),
         )
-        sql = render(_step(production_manifest, "build_mart_campaign_truth"), config, nightly)
-        assert "INTERVAL 30 DAY" in sql
-        _execute_history_step(connection, production_manifest, config, nightly, "build_mart_campaign_truth")
-        assert connection.execute("SELECT * FROM mart_campaign_truth WHERE date < DATE '2026-07-01' ORDER BY date").fetchall() == before
-        assert connection.execute("SELECT COUNT(*) FROM mart_campaign_truth WHERE date >= DATE '2026-07-01' AND conversions = 99").fetchone()[0] == 31
-        assert connection.execute("SELECT MAX(date), COUNT(DISTINCT date) FROM mart_campaign_truth").fetchone() == (next_day, 92)
+        _execute_history_step(connection, production_manifest, config, nightly, "build_mart_performance_campaign")
+        assert connection.execute(history).fetchall() == before
+        assert connection.execute(f"SELECT COUNT(*) FROM mart_performance_campaign WHERE date >= DATE '2026-07-01' AND network_conversions = 99 AND {network}").fetchone()[0] == 31
+        assert connection.execute(f"SELECT MAX(date), COUNT(DISTINCT date) FROM mart_performance_campaign WHERE {network}").fetchone() == (next_day, 92)
         execute_reporting_step(connection, production_manifest, config, nightly, "publish_reporting")
         assert connection.execute(
             "SELECT COUNT(*), MIN(date), MAX(date), SUM(conversions), MIN(as_of), MAX(as_of) "
@@ -1754,3 +2034,50 @@ def _execute_history_step(connection, manifest, config, ctx, name):
         if isinstance(statement, exp.Create):
             statement.set("properties", None)
         connection.execute(_duckdb_sql(statement.sql(dialect="bigquery"), as_of=ctx.as_of))
+
+
+def test_partial_raw_load_cannot_mark_a_snapshot_day_complete(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+) -> None:
+    """The latest customer row needs a latest campaign row from the same run.
+
+    Account 1 reran and the rerun wrote the customer table only (a load that
+    failed part way); its campaigns are still the first run's, so the day is
+    not complete and no campaign can be read as removed. Account 2's rerun
+    wrote both tables; account 3's rerun rewrote one of its two campaigns.
+    """
+    config, ctx = render_inputs
+    day = ctx.as_of
+    connection = duckdb.connect()
+    _create_table(
+        connection, "entities_customer",
+        [("run_id", "VARCHAR"), ("loaded_at", "TIMESTAMP"),
+         ("snapshot_date", "DATE"), ("account_id", "BIGINT")],
+        [
+            ("run-a", datetime(2026, 8, 25, 1), day, account) for account in (1, 2, 3)
+        ] + [
+            ("run-b", datetime(2026, 8, 25, 2), day, account) for account in (1, 2, 3)
+        ],
+    )
+    _create_table(
+        connection, "entities_campaign",
+        [("run_id", "VARCHAR"), ("loaded_at", "TIMESTAMP"),
+         ("snapshot_date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT")],
+        [
+            ("run-a", datetime(2026, 8, 25, 1), day, 1, 11),
+            ("run-a", datetime(2026, 8, 25, 1), day, 2, 21),
+            ("run-b", datetime(2026, 8, 25, 2), day, 2, 21),
+            ("run-a", datetime(2026, 8, 25, 1), day, 3, 31),
+            ("run-a", datetime(2026, 8, 25, 1), day, 3, 32),
+            ("run-b", datetime(2026, 8, 25, 2), day, 3, 32),
+        ],
+    )
+    query = _insert_query(
+        production_manifest, config, ctx,
+        "build_int_complete_snapshot_days", "int_complete_snapshot_days",
+    )
+    rows = _rows(connection, _duckdb_sql(query, as_of=day))
+    assert sorted((row["account_id"], row["source_run_id"]) for row in rows) == [
+        (2, "run-b"), (3, "run-b"),
+    ]

@@ -1,6 +1,10 @@
 -- Required set: performance, lag, and cohort at campaign and asset-group
 -- grain. Entity marts are not in this empty-table contract because some are
 -- legitimately empty; customer timezone completeness is enforced at observe.
+-- The first-run exemption needs a real fact: every account is on its first
+-- run and the snapshot holds campaigns, none of them enabled, or every enabled
+-- one starts (Ads start date) on or after the run day. No campaign row at all,
+-- or an unknown start date, is never exempt: a NULL verdict counts as false.
 WITH
 account_state AS (
   SELECT
@@ -13,9 +17,14 @@ account_state AS (
   WHERE c.snapshot_date = @as_of
 ),
 campaign_state AS (
-  SELECT MIN(first_seen_date) AS earliest_campaign_start
+  SELECT
+    COUNT(*) AS campaign_count,
+    COUNTIF(status = 'ENABLED') AS enabled_campaign_count,
+    MIN(IF(status = 'ENABLED', DATE(start_date_time), NULL))
+      AS earliest_enabled_start
   FROM `{{ project }}.{{ marts_dataset }}.mart_entities_campaign`
   WHERE snapshot_date = @as_of
+    AND NOT COALESCE(inferred_removed, FALSE)
 ),
 counts AS (
   SELECT 'mart_performance_campaign' AS table_name, COUNT(*) AS row_count
@@ -54,12 +63,12 @@ violations AS (
   CROSS JOIN account_state AS a
   CROSS JOIN campaign_state AS s
   WHERE c.row_count = 0
-    AND NOT (
+    AND NOT COALESCE(
       a.account_count > 0
       AND a.first_run_account_count = a.account_count
-      AND s.earliest_campaign_start >= DATE_SUB(
-        @as_of, INTERVAL {{ window_days }} DAY
-      )
+      AND s.campaign_count > 0
+      AND (s.enabled_campaign_count = 0 OR s.earliest_enabled_start >= @as_of),
+      FALSE
     )
 )
 SELECT

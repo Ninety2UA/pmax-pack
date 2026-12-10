@@ -29,6 +29,8 @@ from dateutil.relativedelta import relativedelta
 from pmax_pack.ads_client import AccountExtractionError, fetch_family, worker_fetcher
 from pmax_pack.config import Config
 from pmax_pack.redact import redact
+from pmax_pack.runner import RunTerminated
+from pmax_pack.termination import STATE
 
 log = logging.getLogger(__name__)
 
@@ -46,7 +48,6 @@ QUERY_FAMILIES: dict[str, tuple[str, ...]] = {
         "entities_campaign",
         "entities_asset_group",
         "entities_asset_group_asset",
-        "entities_asset",
         "entities_asset_group_signal",
         "entities_campaign_asset",
         "entities_customer_asset",
@@ -54,6 +55,19 @@ QUERY_FAMILIES: dict[str, tuple[str, ...]] = {
         "entities_customer",
     ),
 }
+
+# One Google Ads query whose rows feed several raw tables. The asset and
+# the asset-group-asset tables were two queries with the same FROM and WHERE
+# (one row per asset_group_asset link); each table keeps its own columns.
+SPLIT_QUERIES: dict[str, tuple[str, ...]] = {
+    "entities_asset_group_asset": ("entities_asset_group_asset", "entities_asset"),
+}
+
+
+def query_tables(name: str) -> tuple[str, ...]:
+    """The raw tables a query's rows land in."""
+    return SPLIT_QUERIES.get(name, (name,))
+
 
 _INT_KEYS = {
     "account_id",
@@ -72,6 +86,8 @@ _INT_KEYS = {
     "view_through_lookback_window_days",
 }
 _STRING_ID_KEYS = {"video_id"}
+# The API returns an unset signal audience as "", which would count as a signal.
+_EMPTY_AS_NULL_KEYS = {"audience"}
 _FLOAT_KEYS = {
     "conversions",
     "conversions_value",
@@ -96,10 +112,6 @@ def all_query_texts() -> list[str]:
     for family in FACT_FAMILIES:
         names.extend(QUERY_FAMILIES[family])
     return [load_query(name) for name in names]
-
-
-def query_file_hash(name: str) -> str:
-    return hashlib.sha256(load_query(name).encode("utf-8")).hexdigest()
 
 
 def _jsonable_element(value: Any) -> Any:
@@ -200,6 +212,8 @@ def iter_report_rows(
                 row[key] = _as_list(value)
             elif key in _STRING_ID_KEYS:
                 row[key] = None if value in (None, "") else str(value)
+            elif key in _EMPTY_AS_NULL_KEYS and value == "":
+                row[key] = None
             elif key in _INT_KEYS or key.endswith("_id") or key.endswith("_micros"):
                 row[key] = _as_int(value)
             elif key in _FLOAT_KEYS:
@@ -214,28 +228,6 @@ def iter_report_rows(
         row["loaded_at"] = loaded
         row["query_hash"] = query_hash
         yield row
-
-
-def report_to_rows(
-    report: Any,
-    run_id: str,
-    loaded_at: datetime | str,
-    query_hash: str,
-) -> list[dict[str, Any]]:
-    """Return adapted rows as a list for callers needing the legacy API."""
-    return list(iter_report_rows(report, run_id, loaded_at, query_hash))
-
-
-def fetched_date_range(rows: Iterable[dict[str, Any]]) -> tuple[date | None, date | None]:
-    first = last = None
-    for row in rows:
-        raw = row.get("date") or row.get("snapshot_date")
-        if raw in (None, ""):
-            continue
-        day = date.fromisoformat(str(raw)[:10])
-        first = min(first, day) if first is not None else day
-        last = max(last, day) if last is not None else day
-    return first, last
 
 
 class RowSpool:
@@ -288,32 +280,6 @@ def close_staging(staging: dict[tuple[str, date], Any]) -> None:
     staging.clear()
 
 
-def stage_rows(
-    staging: dict[tuple[str, date], RowSpool],
-    table: str,
-    day: date,
-    rows: Iterable[dict[str, Any]],
-) -> None:
-    """Accumulate the per-(table, day) union across accounts.
-
-    An empty row list still creates the key so a successful zero-row
-    entity snapshot can flush a complete, empty day partition.
-    """
-    key = (table, day)
-    if key not in staging:
-        staging[key] = RowSpool()
-    staging[key].extend(rows)
-
-
-def _row_day(row: dict[str, Any], *, snapshot: bool) -> date | None:
-    raw = row.get("snapshot_date") if snapshot else row.get("date")
-    if snapshot and not raw:
-        raw = row.get("date")
-    if raw in (None, ""):
-        return None
-    return date.fromisoformat(str(raw)[:10])
-
-
 def extract_accounts(
     *,
     fetcher: Any,
@@ -338,10 +304,15 @@ def extract_accounts(
     spools: list[RowSpool] = []
     spool_lock = Lock()
 
-    def extract_query(family: str, name: str) -> tuple[tuple[str, date], RowSpool]:
-        spool = RowSpool()
+    def extract_query(
+        family: str, name: str,
+    ) -> list[tuple[tuple[str, date], RowSpool]]:
+        tables = query_tables(name)
+        targets = [(table, RowSpool()) for table in tables]
         with spool_lock:
-            spools.append(spool)
+            spools.extend(spool for _, spool in targets)
+        # A split query writes each table only the columns of its schema.
+        columns = _split_columns(tables) if len(tables) > 1 else None
         account = accounts[0] if accounts else ""
         try:
             if not hasattr(workers, "fetcher"):
@@ -354,11 +325,19 @@ def extract_accounts(
                 for row in iter_report_rows(report, run_id, loaded_at, qhash):
                     if is_entity:
                         row["snapshot_date"] = snap.isoformat()
-                    elif _row_day(row, snapshot=False) is None:
+                    # A fact row without a date is staged too: the loader
+                    # rejects and counts it instead of a silent drop.
+                    if columns is None:
+                        targets[0][1].append(row)
                         continue
-                    spool.append(row)
+                    for table, spool in targets:
+                        spool.append(
+                            {key: value for key, value in row.items()
+                             if key in columns[table]}
+                        )
                 del report
-            return (name, snap if is_entity else window_end), spool
+            day = snap if is_entity else window_end
+            return [((table, day), spool) for table, spool in targets]
         except AccountExtractionError:
             raise
         except Exception as exc:
@@ -368,7 +347,11 @@ def extract_accounts(
         return
     completed: dict[tuple[str, date], RowSpool] = {}
     try:
-        with ThreadPoolExecutor(max_workers=EXTRACTION_WORKERS) as pool:
+        pool = ThreadPoolExecutor(max_workers=EXTRACTION_WORKERS)
+        # SIGTERM leaves running streams behind instead of joining them, so
+        # the exit row and the lease release land inside the grace.
+        join_workers = True
+        try:
             futures = [
                 pool.submit(extract_query, family, name)
                 for family in families
@@ -376,21 +359,28 @@ def extract_accounts(
             ]
             try:
                 for future in as_completed(futures):
-                    key, spool = future.result()
-                    completed[key] = spool
-            except BaseException:
+                    for key, spool in future.result():
+                        completed[key] = spool
+            except BaseException as exc:
                 for future in futures:
                     future.cancel()
+                join_workers = not isinstance(exc, RunTerminated)
                 raise
+        finally:
+            stopping = STATE.stopping or not join_workers
+            pool.shutdown(wait=not stopping, cancel_futures=stopping)
         for key, spool in completed.items():
             if key in staging:
                 staging[key].extend(spool)
                 spool.close()
             else:
                 staging[key] = spool
-    except BaseException:
-        for spool in spools:
-            spool.close()
+    except BaseException as exc:
+        if not (STATE.stopping or isinstance(exc, RunTerminated)):
+            for spool in spools:
+                spool.close()
+        # else: abandoned workers may still write to their spools; the
+        # temporary files are unlinked already and go with the process.
         close_staging(staging)
         raise
 
@@ -533,10 +523,20 @@ def _table_specs_for(families: Iterable[str]) -> dict[str, Any]:
     from pmax_pack.schema import RAW_TABLES
 
     return {
-        name: RAW_TABLES[name]
+        table: RAW_TABLES[table]
         for fam in families
         for name in QUERY_FAMILIES[fam]
-        if name in RAW_TABLES
+        for table in query_tables(name)
+        if table in RAW_TABLES
+    }
+
+
+def _split_columns(tables: Iterable[str]) -> dict[str, frozenset[str]]:
+    from pmax_pack.schema import RAW_TABLES
+
+    return {
+        table: frozenset(field.name for field in RAW_TABLES[table].fields)
+        for table in tables
     }
 
 
@@ -557,6 +557,7 @@ def run_backfill(
     lease: Any | None = None,
     now_fn: Callable[[], datetime] | None = None,
     include_entities: bool = True,
+    rejected: dict[str, int] | None = None,
 ) -> int:
     """Extract pending A/B/C chunks, flush, checkpoint; then one D snapshot.
 
@@ -564,8 +565,9 @@ def run_backfill(
     family D is queried once at `run_date` (as-of) and flushed. Checkpoints
     carry only A/B/C. ``plan_accounts`` scopes checkpoint reads, while every
     resolved ``account`` is extracted, union-written, and checkpointed. A
-    failed flush does not write checkpoints. The lease renews conditionally
-    before each swap. Run mode skips the trailing snapshot because its
+    failed flush does not write checkpoints. The lease renews (at most one
+    object write per few seconds) before each swap and each entity partition
+    write. Run mode skips the trailing snapshot because its
     extraction stage already pulled family D. Window storage skips fact chunks
     but an explicit backfill still sweeps landing tables and snapshots family D.
     """
@@ -622,6 +624,7 @@ def run_backfill(
                 project=config.deployment.project,
                 dataset=config.datasets.raw,
                 window_start=start,
+                window_end=end,
                 specs=fact_specs,
                 run_id=run_id,
                 as_of=run_date,
@@ -629,14 +632,18 @@ def run_backfill(
                 env=config.env,
                 now_fn=clock,
                 before_swap=before_swap,
+                rejected=rejected,
                 chunk=chunk,
                 stage="backfill",
+                location=config.deployment.bigquery_location,
             )
         except AccountExtractionError as exc:
             record_ledger_error(ledger, run_id, "backfill", exc.account, str(exc))
             raise
         finally:
-            close_staging(staging)
+            # After SIGTERM load workers may still read these spools.
+            if not STATE.stopping:
+                close_staging(staging)
         load_jobs += n
         for account in accounts:
             for family in family_list:
@@ -646,7 +653,8 @@ def run_backfill(
                     family,
                     selected_plan.checkpoint_hash,
                     run_id,
-                    now=loaded_at,
+                    # Stamp the completion, not the stage start.
+                    now=clock(),
                 )
     if not include_entities:
         return load_jobs
@@ -670,18 +678,23 @@ def run_backfill(
             project=config.deployment.project,
             dataset=config.datasets.raw,
             window_start=run_date,
+            window_end=run_date,
             specs=entity_specs,
             run_id=run_id,
             as_of=run_date,
             storage=config.storage,
             env=config.env,
             now_fn=clock,
+            before_swap=before_swap,
             chunk="snapshot",
             stage="backfill",
+            location=config.deployment.bigquery_location,
         )
     except AccountExtractionError as exc:
         record_ledger_error(ledger, run_id, "backfill", exc.account, str(exc))
         raise
     finally:
-        close_staging(entity_staging)
+        # After SIGTERM load workers may still read these spools.
+        if not STATE.stopping:
+            close_staging(entity_staging)
     return load_jobs

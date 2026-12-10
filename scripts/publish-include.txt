@@ -1,0 +1,23 @@
+# Published roots. A tracked path is exported only when it
+# sits under one of these roots AND publish-exclude.txt does not exclude it. A
+# tracked path under no root and not excluded fails the publish, so a new
+# private file or folder is caught before it ships.
+/.dockerignore
+/.gcloudignore
+/.github/
+/.gitignore
+/.gitleaks.toml
+/CODEOWNERS
+/Dockerfile
+/LICENSE
+/Makefile
+/NOTICE
+/README.md
+/pyproject.toml
+/uv.lock
+/config/
+/deploy/
+/docs/
+/scripts/
+/src/
+/tests/

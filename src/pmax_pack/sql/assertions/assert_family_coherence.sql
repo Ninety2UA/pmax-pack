@@ -1,3 +1,9 @@
+{% macro tol(ref) -%}
+GREATEST({{ tolerances.cohort_abs_floor }}, {{ tolerances.campaign_reconciliation }} * ABS({{ ref }}))
+{%- endmacro -%}
+-- Action totals equal network totals on every published day (the network
+-- figure is the reference; campaign_reconciliation is a fraction, with the
+-- cohort floor below it). Tombstones are checked on the run day's snapshot.
 WITH
 network AS (
   SELECT date, account_id,
@@ -6,7 +12,10 @@ network AS (
     SUM(network_all_conversions) AS all_conversions,
     SUM(network_all_conversions_value) AS all_conversions_value
   FROM `{{ project }}.{{ marts_dataset }}.mart_performance_campaign`
-  WHERE date = @as_of AND metric_basis = 'NETWORK'
+  WHERE date BETWEEN
+      DATE_SUB(@as_of, INTERVAL {{ reporting_window_days }} DAY)
+      AND DATE_SUB(@as_of, INTERVAL 1 DAY)
+    AND metric_basis = 'NETWORK'
   GROUP BY date, account_id
 ),
 action AS (
@@ -16,7 +25,10 @@ action AS (
     SUM(action_all_conversions) AS all_conversions,
     SUM(action_all_conversions_value) AS all_conversions_value
   FROM `{{ project }}.{{ marts_dataset }}.mart_performance_campaign`
-  WHERE date = @as_of AND metric_basis = 'CONVERSION_ACTION'
+  WHERE date BETWEEN
+      DATE_SUB(@as_of, INTERVAL {{ reporting_window_days }} DAY)
+      AND DATE_SUB(@as_of, INTERVAL 1 DAY)
+    AND metric_basis = 'CONVERSION_ACTION'
   GROUP BY date, account_id
 ),
 metric_mismatches AS (
@@ -26,13 +38,13 @@ metric_mismatches AS (
   FROM network AS n
   FULL OUTER JOIN action AS a USING (date, account_id)
   WHERE ABS(COALESCE(n.conversions, 0) - COALESCE(a.conversions, 0))
-      > {{ tolerances.campaign_reconciliation }}
+      > {{ tol('COALESCE(n.conversions, 0)') }}
     OR ABS(COALESCE(n.conversions_value, 0) - COALESCE(a.conversions_value, 0))
-      > {{ tolerances.campaign_reconciliation }}
+      > {{ tol('COALESCE(n.conversions_value, 0)') }}
     OR ABS(COALESCE(n.all_conversions, 0) - COALESCE(a.all_conversions, 0))
-      > {{ tolerances.campaign_reconciliation }}
+      > {{ tol('COALESCE(n.all_conversions, 0)') }}
     OR ABS(COALESCE(n.all_conversions_value, 0) - COALESCE(a.all_conversions_value, 0))
-      > {{ tolerances.campaign_reconciliation }}
+      > {{ tol('COALESCE(n.all_conversions_value, 0)') }}
 ),
 observed_tombstone AS (
   SELECT 'campaign' AS entity_type, account_id,

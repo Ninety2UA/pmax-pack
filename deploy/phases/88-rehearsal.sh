@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prove the runtime, retention map, rollback schema, and reader boundary on twins.
+# Prove the runtime, retention map, rollback, and reader boundary on twins.
 
 # shellcheck source=looker-probes.sh
 # shellcheck disable=SC1091
@@ -8,12 +8,17 @@ source "${BASH_SOURCE[0]%/*}/looker-probes.sh"
 REHEARSAL_KEY="$(image_record_key "$IMAGE_REF")"
 REHEARSAL_RECORD="$ROOT/deployments/$PROJECT/rehearsal-evidence-$REHEARSAL_KEY.json"
 TWIN_RETENTION_RECORD="$ROOT/deployments/$PROJECT/rehearsal-retention-$REHEARSAL_KEY.json"
+DEPLOY_LIB="$PHASE_ROOT/../lib"
+# The anchor is the release that was live before the upgrade (rollback-anchor.txt);
+# it runs from a clean checkout at its commit with the config live with it.
 ANCHOR_CHECKOUT="${PMAX_ANCHOR_CHECKOUT:-<anchor-product-root>}"
-ANCHOR_CONFIG="${PMAX_ANCHOR_CONFIG:-$ROOT/deployments/$PROJECT/config-pre-v2.1.0.yaml}"
+ANCHOR_CONFIG="${PMAX_ANCHOR_CONFIG:-$CONFIG_LOCAL}"
 RETENTION_VALUE="$(retention_expected)"
 export REHEARSAL_RECORD
 ANCHOR_APPLICABLE="${ANCHOR_REHEARSAL_REQUIRED:-$UPGRADE}"
-ANCHOR_WINDOW_UNCOVERED_DAYS=null
+# The candidate reporting days the anchor's rebuild leaves uncovered, and the
+# rule that gave them (deploy/lib/anchor_config.py); none without an anchor.
+ANCHOR_WINDOW_UNCOVERED='{"days": null, "source": null}'
 
 if [[ "$PLAN" -eq 0 ]]; then
   [[ "${REVIEW_RECORDED:-0}" == 1 ]] || die "phase 88 requires the signed review"
@@ -22,6 +27,7 @@ if [[ "$PLAN" -eq 0 ]]; then
 fi
 
 if [[ "$ANCHOR_APPLICABLE" -eq 1 ]]; then
+  # Commit named, checkout clean, digest equal to the pre-upgrade image.
   verify_anchor_checkout
 fi
 capture_retention_operator
@@ -32,65 +38,38 @@ if [[ "$PLAN" -eq 0 && "$ANCHOR_APPLICABLE" -eq 1 ]]; then
      -f "$ANCHOR_CHECKOUT/pyproject.toml" ]] || \
     die "PMAX_ANCHOR_CHECKOUT must name the anchor product root"
   [[ -f "$ANCHOR_CONFIG" ]] || \
-    die "PMAX_ANCHOR_CONFIG must name the saved anchor-compatible config"
-  ANCHOR_WINDOW_UNCOVERED_DAYS="$(uv run python - "$CONFIG_LOCAL" "$ANCHOR_CONFIG" "$REPORTING_WINDOW_DAYS" "$ANCHOR_CHECKOUT" "$RUN_DAY" <<'PY'
-import sys
-from datetime import date
-from pathlib import Path
-from types import ModuleType
-import yaml
-from pmax_pack.config import load_config
-
-current = load_config(sys.argv[1])
-anchor_yaml = yaml.safe_load(Path(sys.argv[2]).read_text(encoding="utf-8"))
-if 0 in anchor_yaml.get("cohort_days", []):
-    raise SystemExit("anchor config cohort_days must exclude 0")
-# Load the verified source directly so candidate defaults and ignored bytecode
-# cannot replace the parser contract of the saved anchor.
-source_root = Path(sys.argv[4]).resolve() / "src"
-source = (source_root / "pmax_pack/config.py").resolve()
-if not source.is_relative_to(source_root):
-    raise SystemExit("anchor config parser is outside verified checkout")
-anchor_config = ModuleType("rehearsal_anchor_config")
-anchor_config.__file__ = str(source)
-sys.modules[anchor_config.__name__] = anchor_config
-exec(compile(source.read_bytes(), str(source), "exec"), anchor_config.__dict__)
-anchor = anchor_config.load_config(sys.argv[2], run_date=date.fromisoformat(sys.argv[5]))
-if anchor.deployment.project != current.deployment.project:
-    raise SystemExit("anchor config project must match the current deployment")
-for key in ("raw", "marts_verify", "ops"):
-    if getattr(anchor.datasets, key) != getattr(current.datasets, key):
-        raise SystemExit(f"anchor config datasets.{key} must match the current deployment")
-if anchor.accounts != current.accounts:
-    raise SystemExit("anchor config accounts must match the current deployment")
-# Record a config-derived reference band; live Family-D lookbacks can make
-# the rollback band smaller or larger.
-anchor_window_days = max(anchor.cohort_days) + anchor.restatement_margin_days
-print(max(0, int(sys.argv[3]) - anchor_window_days))
-PY
-)"
-  # Absolute paths survive uv's anchor working-directory change.
+    die "PMAX_ANCHOR_CONFIG must name the config live with the anchor"
+  ANCHOR_WINDOW_UNCOVERED="$(uv run python "$DEPLOY_LIB/anchor_config.py" "$CONFIG_LOCAL" \
+    "$ANCHOR_CONFIG" "$ANCHOR_CHECKOUT" "$RUN_DAY" "$REPORTING_WINDOW_DAYS")" || \
+    die "anchor config does not fit this deployment"
+  # Absolute paths: the anchor's commands then name the same checkout and
+  # config whatever the working directory (uv run --project does not change it).
   ANCHOR_CHECKOUT="$(uv run python -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$ANCHOR_CHECKOUT")"
   ANCHOR_CONFIG="$(uv run python -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$ANCHOR_CONFIG")"
 fi
 
+# The rehearsal executions start only on an idle ladder. A busy ladder
+# refuses before the earlier evidence is touched.
+assert_ladder_idle 88-rehearsal
+
 if [[ "$PLAN" -eq 0 ]]; then
   mkdir -p "${REHEARSAL_RECORD%/*}"
   # Invalidate any earlier success before starting a new attempt.
-  uv run python - "$REHEARSAL_RECORD" "$IMAGE_REF" "$ANCHOR_WINDOW_UNCOVERED_DAYS" <<'PY'
+  uv run python - "$REHEARSAL_RECORD" "$IMAGE_REF" "$ANCHOR_WINDOW_UNCOVERED" <<'PY'
 import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 path = Path(sys.argv[1])
+uncovered = json.loads(sys.argv[3])
 record = {
     "image_digest": sys.argv[2],
     "rehearsal_passed": False,
     "option_map_asserted": False,
     "never_expire_asserted": False,
-    "anchor_window_uncovered_days": json.loads(sys.argv[3]),
-    "anchor_window_uncovered_days_source": "config",
+    "anchor_window_uncovered_days": uncovered["days"],
+    "anchor_window_uncovered_days_source": uncovered["source"],
     "started_at": datetime.now(timezone.utc).isoformat(),
 }
 temporary = path.with_suffix(".tmp")
@@ -105,13 +84,27 @@ from pmax_pack.labels import label_value
 print(label_value("ladder-88-" + "-".join(sys.argv[1:])))
 PY
 )"
-BQ_REHEARSAL=(env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= bq query
-  --project_id="$PROJECT" --location=EU --use_legacy_sql=false
-  --format=json --maximum_bytes_billed=10485760 --label=app:pmax
+# On-demand BigQuery bills at least 10 MiB for every table a statement reads,
+# an INFORMATION_SCHEMA view included, and refuses a job whose minimum is above
+# its --maximum_bytes_billed before it runs. The checks below read at most two
+# tables, so 100 MiB leaves room; the refill check reads nineteen tables
+# (raw among them) and the refill statements carry the anchor's own caps.
+# scripts/lint_plan_commands.py holds every printed cap to that floor.
+REHEARSAL_CHECK_CAP=104857600
+REHEARSAL_SCAN_CAP=10737418240
+BQ_REHEARSAL=(env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= bq
+  --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query
+  --use_legacy_sql=false --maximum_bytes_billed="$REHEARSAL_CHECK_CAP" --label=app:pmax
   --label=env:"$PMAX_ENV" --label=run_id:"$REHEARSAL_RUN_ID" --label=stage:ladder-88)
+# The same call with another cap (the refill check, the anchor's refill statements).
+bq_rehearsal_capped() {
+  local cap="$1"
+  shift
+  "${BQ_REHEARSAL[@]/--maximum_bytes_billed=$REHEARSAL_CHECK_CAP/--maximum_bytes_billed=$cap}" "$@"
+}
 
-# Clear only these six scratch tables before the candidate rebuild. Its tables
-# must then survive the anchor rehearsal, matching the live rollback shape.
+# Clear only these six scratch tables before the candidate rebuild, so a
+# schema an earlier generation left cannot meet the candidate's inserts.
 COHORT_TABLES=(int_lag_prefix_campaign int_lag_prefix_asset_group int_observation_cells
   mart_cohort_campaign mart_cohort_asset_group mart_cohort_asset)
 BT=$'\x60'
@@ -119,6 +112,19 @@ DROP_TWIN_COHORT_SQL=""
 for table in "${COHORT_TABLES[@]}"; do
   DROP_TWIN_COHORT_SQL+="DROP TABLE IF EXISTS ${BT}$PROJECT.$DATASET_VERIFY.$table${BT};"$'\n'
 done
+# What the upgrade added and retired comes from deploy/lib/rollback_release.py.
+# The restore form adds the candidate's new columns to twin tables an earlier
+# rehearsal left behind and drops every retired table (the candidate writes
+# none of them, and a leftover keeps an option the twin option map refuses);
+# the drop form removes the added columns before the anchor's positional INSERTs.
+TWIN_RESTORE_SQL="$(uv run python "$DEPLOY_LIB/rollback_release.py" twin-sql \
+  --project "$PROJECT" --twin "$DATASET_VERIFY" --action restore)" || die "could not render the twin restore"
+TWIN_DROP_SQL="$(uv run python "$DEPLOY_LIB/rollback_release.py" twin-sql \
+  --project "$PROJECT" --twin "$DATASET_VERIFY" --action drop)" || die "could not render the twin column drops"
+TWIN_RESTORE_CHECK_SQL="$(uv run python "$DEPLOY_LIB/rollback_release.py" twin-sql \
+  --project "$PROJECT" --twin "$DATASET_VERIFY" --action check)" || die "could not render the twin restore check"
+TWIN_RESTORED_COLUMNS="$(uv run python "$DEPLOY_LIB/rollback_release.py" added-column-count)" || \
+  die "could not count the twin's added columns"
 reset_twin_cohort_tables() {
   local before="$1"
   run_cmd "${BQ_REHEARSAL[@]}" "$DROP_TWIN_COHORT_SQL"
@@ -152,19 +158,26 @@ else
     --impersonate-service-account="$RUNTIME_SA" --lifetime=300 --quiet | wc -c)"
   [[ "$RUNTIME_TOKEN_BYTES" -gt 0 ]] || die "runtime impersonation returned no token"
 fi
+# Kept: the deployed job's own dry run of the rebuild command on live marts,
+# which must pass before the twin cohort tables below are dropped. Phase 70 of
+# an upgrade pass already ran a real rebuild, but a first deployment's phase 70
+# runs the daily run, not the rebuild command, so earlier phases do not give
+# this proof on every pass.
 run_cmd gcloud run jobs execute pmax-pack-daily --project="$PROJECT" \
   --region="$REGION" \
   --args="rebuild,--as-of,$RUN_DAY,--target-dataset,$DATASET_MARTS,--dry-run" \
   --task-timeout=6h --wait --quiet
 reset_twin_cohort_tables candidate_rebuild
+[[ -z "$TWIN_RESTORE_SQL" ]] || run_cmd "${BQ_REHEARSAL[@]}" "$TWIN_RESTORE_SQL"
 run_cmd gcloud run jobs execute pmax-pack-daily --project="$PROJECT" \
   --region="$REGION" \
   --args="rebuild,--as-of,$RUN_DAY,--target-dataset,$DATASET_VERIFY" \
   --task-timeout=6h --wait --quiet
 
-# pmax-pack retention owns the protected-name and dataset-default guards.
-# Both invocations run locally as the operator: SCHEMATA_OPTIONS requires
-# project-scope metadata access.
+# pmax-pack retention owns the protected-name and dataset-default guards. It
+# reads each dataset's defaults and time travel through one get_dataset call
+# per dataset. Both invocations run locally as the operator, as phase 89 does:
+# the ALTERs and the retention record are the operator's, never the runtime's.
 capture_cmd TWIN_RETENTION_PREVIEW env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= \
   PMAX_CONFIG="$CONFIG_LOCAL" uv run pmax-pack retention --target-dataset "$DATASET_VERIFY"
 if [[ "$PLAN" -eq 0 ]]; then
@@ -264,94 +277,308 @@ if not predicates["option_map_matches"]:
 PY_OPTIONS
 fi
 
-# The anchor cannot redirect its hard-coded lease/report prefixes. Execute only
-# its pinned cohort SQL, without its CLI, run_manifest, ledger, or storage client.
-if [[ "$ANCHOR_APPLICABLE" -eq 1 ]]; then
-  ANCHOR_RENDERER="$WORK_DIR/rehearsal-anchor-render.py"
-  ANCHOR_SQL_DIR="$WORK_DIR/rehearsal-anchor-sql"
-  cat >"$ANCHOR_RENDERER" <<'PY_ANCHOR'
-from __future__ import annotations
-
-import argparse
-from dataclasses import replace
-from datetime import date, timedelta
-from pathlib import Path
+# The anchor rollback, rehearsed on the twins only, in the order of the
+# rollback in docs/migrations/v2.2.0.md and with the anchor release's own code and
+# config: drop the added columns, record the reporting date, list and refill
+# the history the anchor reads but the candidate no longer writes, prove the
+# refill for all nine tables, run the anchor's own rebuild into the marts
+# verify twin (its config pairs that twin with reporting_verify), and re-read
+# the reporting date. The twin goes back into the candidate's shape whether or
+# not a step failed, and on SIGINT or SIGTERM during these steps. A red anchor
+# rehearsal stops here, so phase 89 never finds a passing record for it.
+ANCHOR_FAILURE=""
+ANCHOR_REFILL_DAYS=()
+ANCHOR_REPORT_URI=""
+ANCHOR_HARD_FAILURES=null
+TWIN_REPORTING_DATE="$RUN_DAY"
+anchor_step_failed() {
+  [[ -n "$ANCHOR_FAILURE" ]] || ANCHOR_FAILURE="$1"
+}
+# bq prints its errors on stdout: keep what a step printed and show it when
+# the step fails, instead of discarding it.
+rehearsal_bq_step() {
+  local output="$WORK_DIR/rehearsal-bq-step.out" status=0
+  "$@" >"$output" 2>&1 || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    echo "deploy: phase 88 bq exited $status:" >&2
+    cat "$output" >&2
+  fi
+  return "$status"
+}
+# Put the twin back into the candidate's shape (re-add the columns, drop the
+# tables only the anchor writes) and read its metadata to prove it.
+restore_twin() {
+  [[ -z "$TWIN_RESTORE_SQL" ]] || run_cmd "${BQ_REHEARSAL[@]}" "$TWIN_RESTORE_SQL"
+  if [[ "$PLAN" -eq 1 ]]; then
+    print_command "${BQ_REHEARSAL[@]}" "$TWIN_RESTORE_CHECK_SQL"
+    return 0
+  fi
+  TWIN_RESTORE_ROWS="$("${BQ_REHEARSAL[@]}" "$TWIN_RESTORE_CHECK_SQL")" || \
+    die "the twin restore check failed: $TWIN_RESTORE_ROWS"
+  uv run python - "$TWIN_RESTORE_ROWS" "$TWIN_RESTORED_COLUMNS" <<'PY_TWIN_RESTORED' || \
+    die "the twin is not back in the candidate's shape after the anchor rehearsal: $TWIN_RESTORE_ROWS"
+import json
 import sys
-from types import SimpleNamespace
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--anchor-checkout", required=True)
-parser.add_argument("--config", required=True)
-parser.add_argument("--as-of", required=True, type=date.fromisoformat)
-parser.add_argument("--target-dataset", required=True)
-parser.add_argument("--window-days", required=True, type=int)
-parser.add_argument("--run-id", required=True)
-parser.add_argument("--output-dir", required=True)
-args = parser.parse_args()
-source = Path(args.anchor_checkout).resolve() / "src"
-sys.path.insert(0, str(source))
-from pmax_pack import config as anchor_config, runner as anchor_runner
+rows = json.loads(sys.argv[1])
+if not (len(rows) == 1 and str(rows[0].get("restored_columns")) == sys.argv[2]
+        and str(rows[0].get("retired_tables")) == "0"):
+    raise SystemExit(1)
+PY_TWIN_RESTORED
+}
+anchor_interrupted() {
+  trap - INT TERM
+  echo "deploy: phase 88 received SIG$1 during the anchor rehearsal; restoring the twin" >&2
+  restore_twin
+  die "anchor rehearsal interrupted by SIG$1; twin restored"
+}
+# The twin reporting date, validated as a date (it is written into later SQL).
+read_twin_reporting_date() {
+  local rows
+  rows="$("${BQ_REHEARSAL[@]}" "$REPORTING_DATE_SQL")" || { printf '%s\n' "$rows" >&2; return 1; }
+  uv run python -c 'import json, sys
+from datetime import date
+rows = json.loads(sys.argv[1])
+if len(rows) != 1 or not rows[0].get("reporting_date"):
+    raise SystemExit("no reporting date")
+print(date.fromisoformat(rows[0]["reporting_date"]).isoformat())' "$rows"
+}
+if [[ "$ANCHOR_APPLICABLE" -eq 1 ]]; then
+  ANCHOR_SQL_DIR="$WORK_DIR/rehearsal-anchor-refill-sql"
+  # A tag of this attempt in the anchor's run id. v2.1.0 names a run
+  # rebuild-<as_of>-<UTC stamp>-<tag> and keeps 22 characters of the tag, so a
+  # report from another attempt or another run can never carry it.
+  if [[ "$PLAN" -eq 1 ]]; then
+    ANCHOR_RUN_TAG=a88-plan-attempt
+  else
+    ANCHOR_RUN_TAG="a88-$(uv run python -c 'import secrets; print(secrets.token_hex(8))')" || \
+      die "could not draw the anchor run tag"
+  fi
+  [[ "$ANCHOR_RUN_TAG" =~ ^[a-z0-9-]{1,22}$ ]] || die "the anchor run tag does not survive the run id"
+  [[ "$PLAN" -eq 1 ]] || trap 'anchor_interrupted INT' INT
+  [[ "$PLAN" -eq 1 ]] || trap 'anchor_interrupted TERM' TERM
 
-for module in (anchor_config, anchor_runner):
-    if not Path(module.__file__).resolve().is_relative_to(source):
-        raise SystemExit("anchor renderer imported code outside verified checkout")
-config = anchor_config.load_config(args.config, run_date=args.as_of)
-if args.target_dataset != config.datasets.marts_verify:
-    raise SystemExit("anchor cohort target must be the configured marts_verify twin")
-config = replace(config, datasets=replace(config.datasets, marts=args.target_dataset))
-ctx = SimpleNamespace(as_of=args.as_of,
-                      window_start=args.as_of - timedelta(days=args.window_days),
-                      run_id=args.run_id)
-manifest = anchor_runner.load_manifest(source / "pmax_pack/manifest.yaml")
-steps = {step.name: step for step in manifest.steps}
-output = Path(args.output_dir)
-output.mkdir(parents=True, exist_ok=True)
-# The pinned anchor's int_lag_prefix script writes two tables; these five steps
-# collectively write exactly the six cohort tables used by the rollback.
-for name in ("int_lag_prefix", "int_observation_cells", "build_mart_cohort_campaign",
-             "build_mart_cohort_asset_group", "build_mart_cohort_asset"):
-    if name not in steps:
-        raise SystemExit(f"anchor manifest lacks required cohort step: {name}")
-    sql = anchor_runner.render(steps[name], config, ctx)
-    (output / f"{name}.sql").write_text(sql + "\n", encoding="utf-8")
-PY_ANCHOR
-  # A fresh bytecode prefix keeps git-ignored __pycache__ files in the anchor
-  # checkout from shadowing its verified sources.
-  run_cmd env -u PYTHONPATH PYTHONPYCACHEPREFIX="$WORK_DIR/rehearsal-anchor-pycache" \
-    uv run python "$ANCHOR_RENDERER" \
-    --anchor-checkout "$ANCHOR_CHECKOUT" --config "$ANCHOR_CONFIG" \
-    --as-of "$RUN_DAY" --target-dataset "$DATASET_VERIFY" \
-    --window-days "$REPORTING_WINDOW_DAYS" --run-id "$REHEARSAL_RUN_ID" \
-    --output-dir "$ANCHOR_SQL_DIR"
-  DROP_COHORT_SQL=""
-  ADD_COHORT_SQL=""
-  for table in "${COHORT_TABLES[@]}"; do
-    DROP_COHORT_SQL+="ALTER TABLE ${BT}$PROJECT.$DATASET_VERIFY.$table${BT} DROP COLUMN IF EXISTS cohort_counting;"$'\n'
-    ADD_COHORT_SQL+="ALTER TABLE ${BT}$PROJECT.$DATASET_VERIFY.$table${BT} ADD COLUMN IF NOT EXISTS cohort_counting STRING;"$'\n'
-  done
-  run_cmd "${BQ_REHEARSAL[@]}" "$DROP_COHORT_SQL"
-  # The pinned v2.0.3 cohort steps have no per-step cap and use the anchor's
-  # 10 GiB runner default. Keep metadata and column DDL at their 10 MiB cap.
-  BQ_ANCHOR=("${BQ_REHEARSAL[@]/--maximum_bytes_billed=10485760/--maximum_bytes_billed=10737418240}")
-  ANCHOR_EXIT=0
-  for step in int_lag_prefix int_observation_cells build_mart_cohort_campaign \
-    build_mart_cohort_asset_group build_mart_cohort_asset; do
-    if [[ "$PLAN" -eq 1 ]]; then
-      print_command "${BQ_ANCHOR[@]}" --parameter=as_of:DATE:"$RUN_DAY" \
-        --parameter=run_id::"$REHEARSAL_RUN_ID" "< rendered anchor $step SQL against $DATASET_VERIFY (stdin)"
+  # Rollback step 0: the added columns go before the anchor's positional INSERTs.
+  if [[ "$PLAN" -eq 1 ]]; then
+    [[ -z "$TWIN_DROP_SQL" ]] || print_command "${BQ_REHEARSAL[@]}" "$TWIN_DROP_SQL"
+  elif [[ -n "$TWIN_DROP_SQL" ]]; then
+    rehearsal_bq_step "${BQ_REHEARSAL[@]}" "$TWIN_DROP_SQL" || anchor_step_failed "twin column drop failed"
+  fi
+
+  # Step 1: the reporting date the twin holds is the as_of the anchor republishes.
+  REPORTING_DATE_SQL="SELECT CAST(MAX(as_of) AS STRING) AS reporting_date FROM ${BT}$PROJECT.$DATASET_REPORTING_VERIFY.campaign_truth${BT} WHERE date BETWEEN DATE '0001-01-01' AND DATE '9999-12-31'"
+  if [[ "$PLAN" -eq 1 ]]; then
+    print_command "${BQ_REHEARSAL[@]}" "$REPORTING_DATE_SQL"
+  elif [[ -z "$ANCHOR_FAILURE" ]]; then
+    if TWIN_REPORTING_DATE="$(read_twin_reporting_date)"; then
+      [[ "$TWIN_REPORTING_DATE" == "$RUN_DAY" ]] || \
+        anchor_step_failed "the twin reports $TWIN_REPORTING_DATE, not the candidate rebuild's $RUN_DAY"
     else
-      # The rendered anchor SQL opens with a comment line, and bq parses a
-      # positional argument that starts with "--" as an unknown flag (live
-      # crash 2026-09-28). Feed the statement through stdin instead.
-      "${BQ_ANCHOR[@]}" --parameter=as_of:DATE:"$RUN_DAY" \
-        --parameter=run_id::"$REHEARSAL_RUN_ID" < "$ANCHOR_SQL_DIR/$step.sql" || {
-        ANCHOR_EXIT=$?
-        break
-      }
+      anchor_step_failed "the twin reporting date read failed"
     fi
-  done
-  run_cmd "${BQ_REHEARSAL[@]}" "$ADD_COHORT_SQL"
-  [[ "$ANCHOR_EXIT" -eq 0 ]] || die "anchor cohort scripts failed; twin columns restored"
+  fi
+
+  # Step 2: every complete snapshot day up to that date needs its history rows.
+  # The retired tables were dropped from the twin before the candidate rebuild,
+  # so each of these days is missing from all nine of them. The days come back
+  # as one row: bq query prints at most --max_rows rows (100 by default) and
+  # drops the rest without an error, and a twin can hold more complete days.
+  REFILL_DAYS_SQL="SELECT STRING_AGG(DISTINCT CAST(snapshot_date AS STRING), ',' ORDER BY CAST(snapshot_date AS STRING)) AS snapshot_days FROM ${BT}$PROJECT.$DATASET_VERIFY.int_complete_snapshot_days${BT} WHERE snapshot_date <= DATE '$TWIN_REPORTING_DATE'"
+  if [[ "$PLAN" -eq 1 ]]; then
+    print_command "${BQ_REHEARSAL[@]}" "$REFILL_DAYS_SQL"
+  elif [[ -z "$ANCHOR_FAILURE" ]]; then
+    if REFILL_DAY_ROWS="$("${BQ_REHEARSAL[@]}" "$REFILL_DAYS_SQL")" && \
+        REFILL_DAY_LIST="$(uv run python -c 'import json, sys
+from datetime import date
+rows = json.loads(sys.argv[1])
+if len(rows) != 1 or set(rows[0]) != {"snapshot_days"}:
+    raise SystemExit("not one row of snapshot days")
+days = (rows[0]["snapshot_days"] or "").split(",")
+print(" ".join(date.fromisoformat(day).isoformat() for day in days if day))' \
+          "$REFILL_DAY_ROWS")"; then
+      read -r -a ANCHOR_REFILL_DAYS <<<"$REFILL_DAY_LIST"
+      [[ "${#ANCHOR_REFILL_DAYS[@]}" -gt 0 ]] || anchor_step_failed "the twin has no complete snapshot day to refill"
+    else
+      anchor_step_failed "the twin snapshot-day read failed: ${REFILL_DAY_ROWS:-no answer}"
+    fi
+  fi
+
+  # Step 3: the refill the rollback helper runs, rendered by the same module
+  # with --target twin (only the helper renders --target live, behind its
+  # terminal confirmation), oldest day first. The anchor's own DDL creates
+  # the nine tables in the twin first.
+  ANCHOR_REFILL_RENDER=(env -u PYTHONPATH PYTHONPYCACHEPREFIX="$WORK_DIR/rehearsal-anchor-pycache"
+    uv run python "$DEPLOY_LIB/entity_staging_refill.py" --checkout "$ANCHOR_CHECKOUT"
+    --config "$ANCHOR_CONFIG" --out-dir "$ANCHOR_SQL_DIR" --first-day "$TWIN_REPORTING_DATE" --target twin)
+  if [[ "$PLAN" -eq 1 ]]; then
+    print_command "${ANCHOR_REFILL_RENDER[@]}"
+    print_command "${BQ_REHEARSAL[@]}" "< rendered anchor stg_entities DDL against $DATASET_VERIFY (stdin)"
+    print_command "${BQ_REHEARSAL[@]/--maximum_bytes_billed=$REHEARSAL_CHECK_CAP/--maximum_bytes_billed=$REHEARSAL_SCAN_CAP}" \
+      --parameter=as_of:DATE:"$RUN_DAY" "< rendered anchor stg_entities refill against $DATASET_VERIFY, each listed day (stdin)"
+  elif [[ -z "$ANCHOR_FAILURE" ]]; then
+    if ANCHOR_REFILL_PLAN="$("${ANCHOR_REFILL_RENDER[@]}")"; then
+      read -r REFILL_PROJECT REFILL_DATASET _ _ REFILL_BUILDS REFILL_DDLS <<<"$ANCHOR_REFILL_PLAN"
+      [[ "$REFILL_PROJECT" == "$PROJECT" && "$REFILL_DATASET" == "$DATASET_VERIFY" ]] || \
+        anchor_step_failed "the refill renders for $REFILL_PROJECT.$REFILL_DATASET, not the twin"
+    else
+      anchor_step_failed "could not render the anchor's refill for the twin"
+    fi
+    refill_run() {
+      local entry="$1" day="${2:-}" step cap
+      step="${entry%%:*}"
+      cap="${entry##*:}"
+      local command=(bq_rehearsal_capped "$cap")
+      [[ -z "$day" ]] || command+=(--parameter=as_of:DATE:"$day")
+      # The rendered statement opens with a comment line; bq reads it from stdin.
+      rehearsal_bq_step "${command[@]}" <"$ANCHOR_SQL_DIR/$step.sql"
+    }
+    if [[ -z "$ANCHOR_FAILURE" ]]; then
+      IFS=',' read -r -a REFILL_DDL_STEPS <<<"$REFILL_DDLS"
+      IFS=',' read -r -a REFILL_BUILD_STEPS <<<"$REFILL_BUILDS"
+      for entry in "${REFILL_DDL_STEPS[@]}"; do
+        refill_run "$entry" || { anchor_step_failed "anchor DDL ${entry%%:*} failed"; break; }
+      done
+      for day in "${ANCHOR_REFILL_DAYS[@]}"; do
+        [[ -z "$ANCHOR_FAILURE" ]] || break
+        for entry in "${REFILL_BUILD_STEPS[@]}"; do
+          refill_run "$entry" "$day" || { anchor_step_failed "refill ${entry%%:*} for $day failed"; break; }
+        done
+      done
+    fi
+  fi
+
+  # Step 4: the rollback's step 2 check, before the anchor runs (its rebuild
+  # writes its own as_of day into all nine tables and would hide a skipped
+  # refill of that day): every complete day has its row in each of the nine
+  # stg_entities_* tables, unless raw holds no row of that kind on a day raw
+  # entities_customer holds (an empty kind), and no raw day is gone.
+  REFILL_CHECK_FIRST="${ANCHOR_REFILL_DAYS[0]:-$TWIN_REPORTING_DATE}"
+  if [[ "$PLAN" -eq 1 || -z "$ANCHOR_FAILURE" ]]; then
+    if REFILL_CHECK_SQL="$(uv run python "$DEPLOY_LIB/rollback_release.py" refill-check-sql \
+        --project "$PROJECT" --twin "$DATASET_VERIFY" --raw "$DATASET_RAW" \
+        --first-day "$REFILL_CHECK_FIRST" --last-day "$TWIN_REPORTING_DATE")"; then
+      if [[ "$PLAN" -eq 1 ]]; then
+        print_command "${BQ_REHEARSAL[@]/--maximum_bytes_billed=$REHEARSAL_CHECK_CAP/--maximum_bytes_billed=$REHEARSAL_SCAN_CAP}" \
+          "$REFILL_CHECK_SQL"
+      elif REFILL_CHECK_ROWS="$(bq_rehearsal_capped "$REHEARSAL_SCAN_CAP" "$REFILL_CHECK_SQL")" && \
+          REFILL_CHECK_RESULT="$(uv run python -c 'import json, sys
+rows = json.loads(sys.argv[1])
+if len(rows) != 1:
+    raise SystemExit("not one row")
+print(int(rows[0]["refillable_missing"]), int(rows[0]["raw_gaps"]))' "$REFILL_CHECK_ROWS")"; then
+        read -r REFILLABLE_MISSING RAW_GAPS <<<"$REFILL_CHECK_RESULT"
+        [[ "$REFILLABLE_MISSING" == 0 && "$RAW_GAPS" == 0 ]] || \
+          anchor_step_failed "the twin refill is incomplete before the anchor rebuild: $REFILLABLE_MISSING refillable (table, account, day) rows missing, $RAW_GAPS with the raw day gone"
+      else
+        anchor_step_failed "the twin refill check failed: ${REFILL_CHECK_ROWS:-no answer}"
+      fi
+    else
+      anchor_step_failed "could not render the twin refill check"
+    fi
+  fi
+
+  # Step 5: the anchor's own rebuild, locally as the operator, from the clean
+  # checkout with its locked dependencies. It republishes the twin reporting
+  # date without --allow-older-as-of. No Google Ads credential is mounted:
+  # the path names a file that does not exist, so none is read. The caller's
+  # uv and virtualenv settings are dropped: the anchor syncs exactly its own
+  # lock into its own environment under WORK_DIR, never into the candidate's
+  # environment or the verified checkout, and reads no env file.
+  ANCHOR_REBUILD=(env -u PYTHONPATH -u UV_PROJECT_ENVIRONMENT -u UV_NO_SYNC -u UV_NO_PROJECT
+    -u UV_ENV_FILE -u UV_PYTHON -u UV_WORKING_DIR -u VIRTUAL_ENV
+    UV_PROJECT_ENVIRONMENT="$WORK_DIR/rehearsal-anchor-venv"
+    CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_CONFIG="$ANCHOR_CONFIG"
+    PMAX_RUN_ID="$ANCHOR_RUN_TAG" GOOGLE_ADS_CONFIGURATION_FILE_PATH="$WORK_DIR/rehearsal-no-ads-credential"
+    PYTHONPYCACHEPREFIX="$WORK_DIR/rehearsal-anchor-pycache"
+    uv run --project "$ANCHOR_CHECKOUT" --frozen --no-dev --exact --no-env-file
+    pmax-pack rebuild --as-of "$TWIN_REPORTING_DATE" --target-dataset "$DATASET_VERIFY")
+  if [[ "$PLAN" -eq 1 ]]; then
+    print_command "${ANCHOR_REBUILD[@]}"
+    print_command env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= gcloud storage cat \
+      "gs://$REPORT_BUCKET/reports/$PROJECT/rebuild-$TWIN_REPORTING_DATE-<stamp>-$ANCHOR_RUN_TAG.md" \
+      --project="$PROJECT" --quiet
+    echo "PLAN  pass only on anchor exit 0 and this attempt's passing rebuild report of reporting_verify with 0 hard failures"
+  elif [[ -e "$WORK_DIR/rehearsal-no-ads-credential" ]]; then
+    anchor_step_failed "the absent credential path exists"
+  elif [[ -z "$ANCHOR_FAILURE" ]]; then
+    ANCHOR_REBUILD_EXIT=0
+    ANCHOR_OUTPUT="$("${ANCHOR_REBUILD[@]}")" || ANCHOR_REBUILD_EXIT=$?
+    printf '%s\n' "$ANCHOR_OUTPUT"
+    # The URI is the last line the anchor printed, and it must name this
+    # attempt's report: gs://<report bucket>/reports/<project>/<run id>.md.
+    if ! ANCHOR_RUN_NAME="$(uv run python -c 'import re, sys
+output, bucket, project, day, tag = sys.argv[1:]
+lines = [line for line in output.splitlines() if line.strip()]
+match = re.fullmatch(rf"gs://{re.escape(bucket)}/reports/{re.escape(project)}/"
+                     rf"(rebuild-{re.escape(day)}-[0-9]{{8}}-[0-9]{{12}}-{re.escape(tag)})\.md",
+                     lines[-1] if lines else "")
+if not match:
+    raise SystemExit(1)
+print(match.group(1))' "$ANCHOR_OUTPUT" "$REPORT_BUCKET" "$PROJECT" "$TWIN_REPORTING_DATE" "$ANCHOR_RUN_TAG")"; then
+      ANCHOR_RUN_NAME=""
+    fi
+    if [[ "$ANCHOR_REBUILD_EXIT" -ne 0 ]]; then
+      anchor_step_failed "the anchor rebuild exited $ANCHOR_REBUILD_EXIT"
+    elif [[ -z "$ANCHOR_RUN_NAME" ]]; then
+      anchor_step_failed "the anchor rebuild printed no report URI of this attempt ($ANCHOR_RUN_TAG)"
+    elif ANCHOR_REPORT_URI="gs://$REPORT_BUCKET/reports/$PROJECT/$ANCHOR_RUN_NAME.md" && \
+        ANCHOR_REPORT="$(env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= gcloud storage cat \
+          "$ANCHOR_REPORT_URI" --project="$PROJECT" --quiet)"; then
+      # The hard-failure count, then why the report is not this run's passing
+      # rebuild of the reporting twin (empty when it is).
+      if ANCHOR_REPORT_VERDICT="$(uv run python - "$ANCHOR_REPORT" "$TWIN_REPORTING_DATE" "$ANCHOR_RUN_NAME" \
+          "$DATASET_REPORTING_VERIFY" "$DATASET_REPORTING" <<'PY_ANCHOR_REPORT'
+import re
+import sys
+
+report, day, run_id, twin, live = sys.argv[1:]
+summary = re.search(r"^Summary: (\d+) hard failure\(s\)", report, re.M)
+lines = report.splitlines()
+tables = [line.split("|")[1].strip() for line in lines if line.startswith("| ")]
+checks = (
+    (lines[:1] == ["# PASS: Validation report"], "it is not a PASS report"),
+    (f"- Run ID: `{run_id}`" in lines, f"it is not run {run_id}"),
+    ("- Mode: `rebuild`" in lines, "it is not a rebuild"),
+    (f"- As of: `{day}`" in lines, f"its as_of is not {day}"),
+    ("- Dry run: no" in lines, "it is a dry run"),
+    ("- Credential fingerprint: `not-used`" in lines, "it read a credential"),
+    (any(table.startswith(twin + ".") for table in tables), f"it names no {twin} table"),
+    (not any(table.startswith(live + ".") for table in tables), f"it names the live {live} tables"),
+)
+reasons = [reason for passed, reason in checks if not passed]
+print(f"{summary.group(1) if summary else 'unreadable'}\t{reasons[0] if reasons else ''}")
+PY_ANCHOR_REPORT
+)"; then
+        IFS=$'\t' read -r ANCHOR_HARD_FAILURES ANCHOR_REPORT_MISMATCH <<<"$ANCHOR_REPORT_VERDICT"
+        if [[ "$ANCHOR_HARD_FAILURES" != 0 ]]; then
+          anchor_step_failed "the anchor report shows ${ANCHOR_HARD_FAILURES:-unreadable} hard failure(s)"
+        elif [[ -n "$ANCHOR_REPORT_MISMATCH" ]]; then
+          anchor_step_failed "the anchor report is not this attempt's rebuild of $TWIN_REPORTING_DATE: $ANCHOR_REPORT_MISMATCH"
+        fi
+      else
+        anchor_step_failed "could not read the anchor report's verdict"
+      fi
+    else
+      anchor_step_failed "could not read the anchor report"
+    fi
+  fi
+
+  # Step 6: the anchor republished the reporting date the twin held.
+  if [[ "$PLAN" -eq 1 ]]; then
+    print_command "${BQ_REHEARSAL[@]}" "$REPORTING_DATE_SQL"
+  elif [[ -z "$ANCHOR_FAILURE" ]]; then
+    if REPUBLISHED_DATE="$(read_twin_reporting_date)"; then
+      [[ "$REPUBLISHED_DATE" == "$TWIN_REPORTING_DATE" ]] || \
+        anchor_step_failed "after the anchor rebuild the twin reports $REPUBLISHED_DATE, not $TWIN_REPORTING_DATE"
+    else
+      anchor_step_failed "the twin reporting date re-read failed"
+    fi
+  fi
+
+  # Back into the candidate's shape, always.
+  restore_twin
+  [[ "$PLAN" -eq 1 ]] || trap - INT TERM
+  [[ -z "$ANCHOR_FAILURE" ]] || die "anchor rehearsal failed: $ANCHOR_FAILURE; twin restored"
 else
   echo "anchor rehearsal not applicable: no previous image"
 fi
@@ -364,12 +591,17 @@ if [[ "$PLAN" -eq 1 ]]; then
   echo "PLAN  write phase 88 evidence: $REHEARSAL_RECORD"
   return 0
 fi
+ANCHOR_RELEASES="$(uv run python -c 'import sys; sys.path.insert(0, sys.argv[1])
+import rollback_release as r; print(r.RELEASE, r.ANCHOR_RELEASE)' "$DEPLOY_LIB")" || \
+  die "could not read the declared rollback release"
 uv run python - "$REHEARSAL_RECORD" "$RUN_DAY" "$DATASET_VERIFY" \
   "$STORAGE" "$RETENTION_VALUE" "$TWIN_RETENTION_RECORD" \
   "$ANCHOR_CHECKOUT" "$ANCHOR_CONFIG" "$TWIN_RETENTION_PREVIEW" \
   "$LOOKER_REHEARSAL_OUTPUT" "$ANCHOR_APPLICABLE" "${ANCHOR_SOURCE_COMMIT:-}" \
   "${ANCHOR_SOURCE_KIND:-}" "${ANCHOR_DIGEST:-}" "$RETENTION_OPERATOR_ACCOUNT" \
-  "$RETENTION_OPERATOR_IMPERSONATION" "${RETENTION_OPERATOR_ADC_VERIFIED:-false}" <<'PY'
+  "$RETENTION_OPERATOR_IMPERSONATION" "${RETENTION_OPERATOR_ADC_VERIFIED:-false}" \
+  "$ANCHOR_REPORT_URI" "$ANCHOR_HARD_FAILURES" "$TWIN_REPORTING_DATE" "$ANCHOR_RELEASES" \
+  ${ANCHOR_REFILL_DAYS[@]+"${ANCHOR_REFILL_DAYS[@]}"} <<'PY'
 import json
 import sys
 from datetime import datetime, timezone
@@ -377,7 +609,9 @@ from pathlib import Path
 
 (path_text, day, target, storage, confirmed, retention_record,
  anchor_checkout, anchor_config, preview, looker_output, upgrade, anchor_commit,
- anchor_kind, anchor_digest, operator_account, operator_impersonation, adc_verified) = sys.argv[1:]
+ anchor_kind, anchor_digest, operator_account, operator_impersonation, adc_verified,
+ anchor_report, anchor_hard, reporting_date, releases) = sys.argv[1:22]
+refill_days = sys.argv[22:]
 if adc_verified != "true":
     raise SystemExit("phase 88 retention ADC operator identity was not verified")
 retention = json.loads(Path(retention_record).read_text(encoding="utf-8"))
@@ -404,7 +638,7 @@ record.update({
     "retention_record": retention_record,
     "retention_preview": preview,
     "dataset_options_guard": {
-        "status": "PASSED", "identity": operator_account, "source": "SCHEMATA_OPTIONS",
+        "status": "PASSED", "identity": operator_account, "source": "dataset metadata through get_dataset",
         "impersonation": operator_impersonation,
     },
     "retention_operator_account": operator_account,
@@ -414,17 +648,23 @@ record.update({
     "time_travel_hours_source": retention_metadata["time_travel_hours_source"],
     "anchor_rehearsal_applicable": upgrade == "1",
     "anchor_rehearsal_status": "PASSED" if upgrade == "1" else "not applicable: no previous image",
-    "anchor_scripts_passed": True if upgrade == "1" else None,
-    "cohort_counting_restored": True if upgrade == "1" else None,
+    "anchor_rebuild_passed": True if upgrade == "1" else None,
+    "twin_restored": True if upgrade == "1" else None,
     "looker_probes_passed": True,
     "looker_probe_record": looker_paths[0],
     "rehearsal_passed": True,
     "finished_at": datetime.now(timezone.utc).isoformat(),
 })
 if upgrade == "1":
+    if anchor_hard != "0" or not anchor_report or not refill_days:
+        raise SystemExit("phase 88 anchor evidence is incomplete")
+    release, anchor_release = releases.split()
     record.update({"anchor_checkout": anchor_checkout, "anchor_config": anchor_config,
                    "anchor_source_commit": anchor_commit, "anchor_source_kind": anchor_kind,
-                   "anchor_digest": anchor_digest})
+                   "anchor_digest": anchor_digest, "anchor_release": anchor_release,
+                   "candidate_release": release, "anchor_report_uri": anchor_report,
+                   "anchor_hard_failures": 0, "anchor_as_of": reporting_date,
+                   "anchor_refill_days": refill_days})
 temporary = path.with_suffix(".tmp")
 temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 temporary.replace(path)

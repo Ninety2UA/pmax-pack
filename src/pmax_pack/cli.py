@@ -16,10 +16,13 @@ import json
 import logging
 import os
 import re
+import signal
 import sys
+import threading
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Executor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -28,7 +31,8 @@ from zoneinfo import ZoneInfo
 
 from pmax_pack.labels import label_value
 from pmax_pack.redact import install_redaction, redact
-from pmax_pack.runner import execution_pool
+from pmax_pack.runner import RunTerminated, execution_pool
+from pmax_pack.termination import STATE as TERMINATION, on_sigterm
 
 _MANIFEST_PATH = Path(__file__).resolve().parent / "manifest.yaml"
 
@@ -49,6 +53,11 @@ class _ExecutionState:
     process_started: float = field(default_factory=lambda: _PROCESS_STARTED)
     pre_lease_started: float | None = None
     rebuild_window_start: date | None = None
+    # Rows the load stage rejected, by table; None when no load ran.
+    rejected_rows: dict[str, int] | None = None
+    # Runs this run closed for ending without an exit row; None when the
+    # closing did not run (dry run).
+    closed_runs: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -61,7 +70,44 @@ class _WindowContract:
     window_reason: str | None = None
     observation_days: int = 0
     observation_source: str = "config_fallback"
-    forfeited_actions: tuple[str, ...] = ()
+    # (consequence, action) pairs for ENABLED actions only; the report
+    # groups the pairs by consequence into one warning each.
+    forfeited_actions: tuple[tuple[str, str], ...] = ()
+    # Hidden or removed actions whose window also exceeds the margin: counted
+    # in one summary line, never warned one by one.
+    inactive_forfeited: int = 0
+
+
+# The widest worker pool is 24 (runner.DEFAULT_MAX_WORKERS); the requests
+# adapter keeps 10 connections by default and would reopen the rest.
+BIGQUERY_HTTP_POOL_SIZE = 32
+
+
+def _widen_http_pool(bq_client: Any) -> None:
+    """Give the BigQuery client as many kept connections as there are workers.
+
+    Google's documented way for more than 10 threads on one client: mount a
+    larger requests adapter on the client's session and on the session that
+    refreshes its token. A client without those sessions is left as it is.
+    """
+    from requests.adapters import HTTPAdapter
+
+    adapter = HTTPAdapter(
+        pool_connections=BIGQUERY_HTTP_POOL_SIZE,
+        pool_maxsize=BIGQUERY_HTTP_POOL_SIZE,
+    )
+    session = getattr(bq_client, "_http", None)
+    for target in (
+        session,
+        getattr(getattr(session, "_auth_request", None), "session", None),
+    ):
+        if callable(getattr(target, "mount", None)):
+            target.mount("https://", adapter)
+
+
+def _verify_lease_name(marts_dataset: str) -> str:
+    """The lease object of a rebuild into verification datasets."""
+    return "lease-" + marts_dataset + ".json"
 
 
 def _utc_now() -> datetime:
@@ -97,6 +143,15 @@ def _transform_window_start(config: Any, as_of: date, override: date | None) -> 
         return as_of - timedelta(days=config.reporting_window_days)
     if override > as_of:
         raise ValueError("rebuild: --window-start must be on or before --as-of")
+    nightly_start = as_of - timedelta(days=config.reporting_window_days)
+    if override > nightly_start:
+        # Publish replaces the whole reporting window, so a narrower
+        # rebuild would republish days it never rebuilt.
+        raise ValueError(
+            "rebuild: --window-start must be on or before "
+            f"{nightly_start.isoformat()} (--as-of minus reporting_window_days); "
+            "the publish stage replaces the whole reporting window"
+        )
     return max(override, wall_start(as_of))
 
 
@@ -171,14 +226,27 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_retention.add_argument("--record", type=Path, help="durable per-digest JSON record")
     p_retention.add_argument("--digest", default=os.environ.get("PMAX_IMAGE_DIGEST"))
-    p_retention.add_argument("--phase-88-record", help="signed-pass rehearsal evidence path")
+    p_retention.add_argument(
+        "--phase-88-record", help="phase-88 rehearsal record file (phase 89 and the twin)",
+    )
+    p_retention.add_argument(
+        "--review-record", help="phase-85 signed review validation record file (phase 89)",
+    )
+    p_retention.add_argument(
+        "--anchor-rehearsal-required", choices=("0", "1"),
+        help="the ladder's answer: does a previous image need an anchor rehearsal",
+    )
+    p_retention.add_argument(
+        "--clearing-migration-record",
+        help="phase-68 clearing only: the reviewed migration record file of this digest",
+    )
     p_retention.add_argument("--target-dataset", help="configured marts_verify twin only")
 
-    p_parity = sub.add_parser("parity", help="run the parity harness")
+    p_parity = sub.add_parser("parity", help="run live parity")
     p_parity.add_argument(
         "--source",
-        choices=("live", "fixtures"),
-        help="parity source",
+        choices=("live",),
+        help="parity source; fixture parity runs from tests/",
     )
     p_parity.add_argument("--account", help="10-digit customer id")
     p_parity.add_argument("--date", help="ISO date")
@@ -324,21 +392,22 @@ def _submanifest(manifest: Any, names: set[str]) -> Any:
 
 
 def _manifest_stages(manifest: Any) -> dict[str, Any]:
-    """Route each step by kind and target dataset before name heuristics."""
+    """Route each step by kind and target dataset.
+
+    Every mart step runs in one ``build`` stage, one manifest call, so the
+    score, lag and cohort chains overlap as the DAG allows. Ledger rows
+    written before v2.2.0 name those three stages instead.
+    """
     stages: dict[str, set[str]] = {
-        name: set() for name in ("score", "lag", "cohort", "validate", "publish")
+        name: set() for name in ("build", "validate", "publish")
     }
     for step in manifest.steps:
         if step.kind == "assertion":
             stage = "validate"
         elif step.target_dataset == "reporting":
             stage = "publish"
-        elif step.name in {"int_lookback_windows", "int_lag_prefix"}:
-            stage = "lag"
-        elif "cohort" in step.name or step.name == "int_observation_cells":
-            stage = "cohort"
         else:
-            stage = "score"
+            stage = "build"
         stages[stage].add(step.name)
     return {
         stage: _submanifest(manifest, names) for stage, names in stages.items()
@@ -362,10 +431,32 @@ def _query_rows(
         params,
         DEFAULT_MAXIMUM_BYTES_BILLED,
         False,
-        None,
+        _read_timeout(),
         {"app": "pmax", "env": config.env, "run_id": run_id},
     )
     return [_as_row(row) for row in result.rows]
+
+
+# Report collectors and window reads are small SELECTs; a short bound keeps a
+# failure report from holding the lease for the 30-minute query default.
+READ_QUERY_TIMEOUT_SECONDS = 300
+# The lease expiry while a report collects under it; None outside.
+_READ_DEADLINE: dict[str, datetime | None] = {"lease_expires_at": None}
+
+
+def _read_timeout() -> float:
+    """The read bound; under a lease never past its expiry, and none after."""
+    from pmax_pack.ledger import LeaseLost
+
+    timeout = float(READ_QUERY_TIMEOUT_SECONDS)
+    expires_at = _READ_DEADLINE["lease_expires_at"]
+    if expires_at is not None:
+        # The clock the lease was written with.
+        remaining = (expires_at - _utc_now()).total_seconds()
+        if remaining <= 0:
+            raise LeaseLost("lease expired; report read refused")
+        timeout = min(timeout, remaining)
+    return timeout
 
 
 class _OlderAsOfRefused(ValueError):
@@ -495,6 +586,7 @@ def _window_contract(
     fallback_days = max(cohort_days) + 1 + restatement_margin_days
     rows: list[dict[str, Any]] = []
     fallback_reason: str | None = None
+    reporting_days = int(config.reporting_window_days)
     if accounts:
         account_ids = ", ".join(str(int(account)) for account in accounts)
         try:
@@ -538,7 +630,8 @@ snapshot_actions AS (
     s.account_id,
     a.conversion_action_id,
     a.conversion_action_name AS name,
-    a.click_through_lookback_window_days AS window_days
+    a.click_through_lookback_window_days AS window_days,
+    a.status
   FROM latest_snapshots AS s
   INNER JOIN `{project}.{raw_dataset}.entities_conversion_action` AS a
     ON a.account_id = s.account_id
@@ -547,26 +640,211 @@ snapshot_actions AS (
   WHERE a.click_through_lookback_window_days IS NOT NULL
     AND a.snapshot_date BETWEEN DATE_SUB(@as_of, INTERVAL 37 MONTH) AND @as_of
 ),
-account_windows AS (
+-- The depth counts actions that are ENABLED now, or were ENABLED or
+-- converting inside the reporting window, so retiring an action never cuts
+-- the readings still due for earlier click days. An action that qualified
+-- earlier also keeps the longest window it had on the complete snapshots
+-- of the window, even when the latest snapshot no longer lists it or
+-- lists it with a shorter window. Completeness decides which window is
+-- trusted, never whether an ENABLED row dated inside the window qualifies
+-- its action.
+window_snapshots AS (
+  -- Complete snapshots of the reporting window: the customer row is written
+  -- last, and the load that wrote it succeeded. They are the snapshots dated
+  -- inside the window and, for each account, the latest one on or before its
+  -- first day, which is the snapshot in force when the window opens.
   SELECT
+    c.account_id,
+    c.snapshot_date,
+    c.run_id
+  FROM `{project}.{raw_dataset}.entities_customer` AS c
+  INNER JOIN successful_loads AS s USING (run_id)
+  WHERE c.snapshot_date BETWEEN DATE_SUB(@as_of, INTERVAL {reporting_days} DAY) AND @as_of
+    AND c.account_id IN ({account_ids})
+  UNION DISTINCT
+  SELECT account_id, snapshot_date, run_id
+  FROM (
+    SELECT
+      c.account_id,
+      c.snapshot_date,
+      c.run_id
+    FROM `{project}.{raw_dataset}.entities_customer` AS c
+    INNER JOIN successful_loads AS s USING (run_id)
+    WHERE c.snapshot_date BETWEEN DATE_SUB(@as_of, INTERVAL 37 MONTH)
+        AND DATE_SUB(@as_of, INTERVAL {reporting_days} DAY)
+      AND c.account_id IN ({account_ids})
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY c.account_id
+      ORDER BY c.snapshot_date DESC, c.run_id DESC
+    ) = 1
+  )
+),
+-- ENABLED on any snapshot dated inside the reporting window, complete or
+-- not, or on a complete snapshot of the window (the one in force when the
+-- window opens included), with or without a window on that row: an ENABLED
+-- row says the action was live, and its windows come from complete snapshots.
+enabled_in_window AS (
+  SELECT DISTINCT account_id, conversion_action_id
+  FROM `{project}.{raw_dataset}.entities_conversion_action`
+  WHERE snapshot_date BETWEEN DATE_SUB(@as_of, INTERVAL {reporting_days} DAY) AND @as_of
+    AND account_id IN ({account_ids})
+    AND status = 'ENABLED'
+  UNION DISTINCT
+  SELECT a.account_id, a.conversion_action_id
+  FROM window_snapshots AS s
+  INNER JOIN `{project}.{raw_dataset}.entities_conversion_action` AS a
+    ON a.account_id = s.account_id
+    AND a.snapshot_date = s.snapshot_date
+    AND a.run_id = s.run_id
+  WHERE a.status = 'ENABLED'
+    AND a.snapshot_date BETWEEN DATE_SUB(@as_of, INTERVAL 37 MONTH) AND @as_of
+),
+window_actions AS (
+  SELECT
+    s.account_id,
+    a.conversion_action_id,
+    a.click_through_lookback_window_days AS window_days
+  FROM window_snapshots AS s
+  INNER JOIN `{project}.{raw_dataset}.entities_conversion_action` AS a
+    ON a.account_id = s.account_id
+    AND a.snapshot_date = s.snapshot_date
+    AND a.run_id = s.run_id
+  WHERE a.click_through_lookback_window_days IS NOT NULL
+    AND a.snapshot_date BETWEEN DATE_SUB(@as_of, INTERVAL 37 MONTH) AND @as_of
+),
+pre_window_actions AS (
+  -- Each action's own latest row on a complete snapshot dated on or before
+  -- the first day of the reporting window, even when the account's latest
+  -- complete snapshot before the window does not list the action. In the
+  -- cohort tables the row in force on a click day is the latest snapshot on
+  -- or before it that lists the action, so a click day inside the window can
+  -- still carry that window until a later snapshot lists the action again.
+  -- As there, a row counts when it has a window or is ENABLED; a row without
+  -- a window adds nothing. On that latest day every complete load's row
+  -- counts, and the longest window sizes the depth.
+  SELECT account_id, conversion_action_id, window_days
+  FROM (
+    SELECT
+      a.account_id,
+      a.conversion_action_id,
+      a.click_through_lookback_window_days AS window_days,
+      RANK() OVER (
+        PARTITION BY a.account_id, a.conversion_action_id
+        ORDER BY a.snapshot_date DESC
+      ) AS day_rank
+    FROM `{project}.{raw_dataset}.entities_customer` AS c
+    INNER JOIN successful_loads AS s USING (run_id)
+    INNER JOIN `{project}.{raw_dataset}.entities_conversion_action` AS a
+      ON a.account_id = c.account_id
+      AND a.snapshot_date = c.snapshot_date
+      AND a.run_id = c.run_id
+    WHERE c.snapshot_date BETWEEN DATE_SUB(@as_of, INTERVAL 37 MONTH)
+        AND DATE_SUB(@as_of, INTERVAL {reporting_days} DAY)
+      AND c.account_id IN ({account_ids})
+      AND a.snapshot_date BETWEEN DATE_SUB(@as_of, INTERVAL 37 MONTH)
+        AND DATE_SUB(@as_of, INTERVAL {reporting_days} DAY)
+      AND (
+        a.click_through_lookback_window_days IS NOT NULL
+        OR a.status = 'ENABLED'
+      )
+  )
+  WHERE day_rank = 1
+    AND window_days IS NOT NULL
+),
+converting_in_window AS (
+  -- A conversion or a conversion value inside the reporting window, read
+  -- from the conversion rows and the lag rows at campaign and at asset-group
+  -- grain: an action whose conversions reach only one of those tables still
+  -- converted. Every row counts, since more evidence can only deepen the
+  -- depth.
+  SELECT DISTINCT
     account_id,
-    MAX(window_days) AS max_window_days
-  FROM snapshot_actions
-  GROUP BY account_id
+    SAFE_CAST(REGEXP_EXTRACT(conversion_action, r'/(\\d+)$') AS INT64)
+      AS conversion_action_id
+  FROM (
+    SELECT
+      account_id, conversion_action, conversions, conversions_value,
+      all_conversions, all_conversions_value
+    FROM `{project}.{raw_dataset}.conv_campaign`
+    WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {reporting_days} DAY) AND @as_of
+      AND account_id IN ({account_ids})
+    UNION ALL
+    SELECT
+      account_id, conversion_action, conversions, conversions_value,
+      all_conversions, all_conversions_value
+    FROM `{project}.{raw_dataset}.conv_asset_group`
+    WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {reporting_days} DAY) AND @as_of
+      AND account_id IN ({account_ids})
+    UNION ALL
+    SELECT
+      account_id, conversion_action, conversions, conversions_value,
+      all_conversions, all_conversions_value
+    FROM `{project}.{raw_dataset}.lag_campaign`
+    WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {reporting_days} DAY) AND @as_of
+      AND account_id IN ({account_ids})
+    UNION ALL
+    SELECT
+      account_id, conversion_action, conversions, conversions_value,
+      all_conversions, all_conversions_value
+    FROM `{project}.{raw_dataset}.lag_asset_group`
+    WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {reporting_days} DAY) AND @as_of
+      AND account_id IN ({account_ids})
+  )
+  WHERE COALESCE(conversions, 0) != 0
+    OR COALESCE(conversions_value, 0) != 0
+    OR COALESCE(all_conversions, 0) != 0
+    OR COALESCE(all_conversions_value, 0) != 0
+),
+depth_actions AS (
+  -- ENABLED on a snapshot of the reporting window (enabled_in_window), or
+  -- converting inside it, with every window it had on the complete snapshots
+  -- of the window, whatever its status there: the longest one sizes the
+  -- depth. The account's latest complete snapshot is one of them, so an
+  -- action ENABLED there counts with its latest window.
+  SELECT w.account_id, w.window_days
+  FROM window_actions AS w
+  WHERE EXISTS (
+    SELECT 1 FROM enabled_in_window AS e
+    WHERE e.account_id = w.account_id
+      AND e.conversion_action_id = w.conversion_action_id
+  )
+    OR EXISTS (
+      SELECT 1 FROM converting_in_window AS c
+      WHERE c.account_id = w.account_id
+        AND c.conversion_action_id = w.conversion_action_id
+    )
+  UNION ALL
+  -- The same actions, by the same two tests, with the window of their own
+  -- latest row before the window opens. This branch never qualifies an
+  -- action: it only adds a window to one that qualifies by the tests above.
+  SELECT p.account_id, p.window_days
+  FROM pre_window_actions AS p
+  WHERE EXISTS (
+    SELECT 1 FROM enabled_in_window AS e
+    WHERE e.account_id = p.account_id
+      AND e.conversion_action_id = p.conversion_action_id
+  )
+    OR EXISTS (
+      SELECT 1 FROM converting_in_window AS c
+      WHERE c.account_id = p.account_id
+        AND c.conversion_action_id = p.conversion_action_id
+    )
 )
 SELECT
-  MAX(max_window_days) AS max_window_days,
-  COUNT(DISTINCT account_id) AS account_count,
+  (SELECT MAX(window_days) FROM depth_actions) AS max_window_days,
+  -- An account is complete from its latest successful customer snapshot,
+  -- whether or not that snapshot lists an action.
+  (SELECT COUNT(DISTINCT account_id) FROM latest_snapshots) AS account_count,
   ARRAY(
     SELECT AS STRUCT
       account_id,
       conversion_action_id,
       name,
-      window_days
+      window_days,
+      status
     FROM snapshot_actions
     ORDER BY account_id, conversion_action_id
   ) AS actions
-FROM account_windows
 """.strip(),
                 {"as_of": as_of},
                 run_id=run_id,
@@ -593,23 +871,27 @@ FROM account_windows
         requested_days = fallback_days
         source = "config_fallback"
         reason = fallback_reason or "family D unavailable or incomplete"
-    reporting_days = config.reporting_window_days
-    forfeited: list[str] = []
+    forfeited: list[tuple[str, str]] = []
+    inactive_forfeited = 0
     for action in row.get("actions") or []:
         action_window = int(action["window_days"])
         if action_window + 1 + restatement_margin_days <= reporting_days:
+            continue
+        if action.get("status") != "ENABLED":
+            inactive_forfeited += 1
             continue
         unmeasurable = (
             f"D{reporting_days}-D{action_window}"
             if reporting_days <= action_window else "none"
         )
         margin_start = max(0, reporting_days - restatement_margin_days)
-        forfeited.append(
-            f"account={action['account_id']}, action={action['conversion_action_id']} "
-            f"({action.get('name') or 'unnamed'}), window={action_window}; "
-            f"unmeasurable rungs {unmeasurable}; "
-            f"full-margin coverage lost D{margin_start}-D{action_window}"
-        )
+        forfeited.append((
+            f"window={action_window}; unmeasurable rungs {unmeasurable}; "
+            f"full-margin coverage lost D{margin_start}-D{action_window}",
+            f"account={action['account_id']}, "
+            f"action={action['conversion_action_id']} "
+            f"({action.get('name') or 'unnamed'})",
+        ))
     return _WindowContract(
         window_start=as_of - timedelta(days=reporting_days),
         window_days=reporting_days,
@@ -618,6 +900,7 @@ FROM account_windows
         observation_days=min(reporting_days, requested_days),
         observation_source=source,
         forfeited_actions=tuple(forfeited),
+        inactive_forfeited=inactive_forfeited,
     )
 
 
@@ -642,8 +925,6 @@ _TABLE_FRESHNESS = (
     ("mart_performance_campaign", "date"),
     ("mart_performance_asset_group", "date"),
     ("mart_performance_asset", "date"),
-    ("mart_asset_performance", "date"),
-    ("mart_campaign_truth", "date"),
     ("int_lag_prefix_campaign", "click_date"),
     ("int_lag_prefix_asset_group", "click_date"),
     ("mart_entities_campaign", "snapshot_date"),
@@ -730,11 +1011,10 @@ def _table_metrics(client: Any, config: Any, ctx: Any) -> list[Any]:
         ]
     rows.extend(reporting_rows)
     asset_expected = ctx.as_of - timedelta(days=min(config.cohort_days) + 1)
-    min_positive_rung = min((day for day in config.cohort_days if day > 0), default=None)
-    google_expected = (
-        ctx.as_of - timedelta(days=min_positive_rung)
-        if min_positive_rung is not None else None
-    )
+    min_positive_rung = min(day for day in config.cohort_days if day > 0)
+    # A Google lag rung matures the day after its horizon opens, so its
+    # freshest complete click date is one day further back.
+    google_expected = ctx.as_of - timedelta(days=min_positive_rung + 1)
     cohort_expected = {
         "mart_cohort_asset": asset_expected,
         "mart_cohort_asset_group": google_expected,
@@ -748,22 +1028,13 @@ def _table_metrics(client: Any, config: Any, ctx: Any) -> list[Any]:
         )
         for table, _ in _REPORTING_FRESHNESS
     })
-    no_positive_rung = {
-        "mart_cohort_campaign", "mart_cohort_asset_group",
-        f"{reporting_dataset}.cohort_campaign",
-        f"{reporting_dataset}.cohort_asset_group",
-    }
     return [
         TableMetric(
             table=str(row["table_name"]),
             row_count=int(row.get("row_count") or 0),
             fresh_through=row.get("fresh_through"),
             expected_fresh_through=expected.get(str(row["table_name"]), ctx.as_of),
-            expectation_note=row.get("expectation_note") or (
-                "no configured expectation (ladder has no positive rung)"
-                if min_positive_rung is None and row["table_name"] in no_positive_rung
-                else None
-            ),
+            expectation_note=row.get("expectation_note") or None,
         )
         for row in rows
     ]
@@ -803,12 +1074,13 @@ WITH campaign_truth AS (
   SELECT
     account_id,
     ad_network_type,
-    SUM(conversions) AS conversions,
-    SUM(conversions_value) AS conversions_value,
-    SUM(all_conversions) AS all_conversions,
-    SUM(all_conversions_value) AS all_conversions_value
-  FROM `{project}.{dataset}.mart_campaign_truth`
-  WHERE date = @as_of
+    SUM(network_conversions) AS conversions,
+    SUM(network_conversions_value) AS conversions_value,
+    SUM(network_all_conversions) AS all_conversions,
+    SUM(network_all_conversions_value) AS all_conversions_value
+  FROM `{project}.{dataset}.mart_performance_campaign`
+  WHERE date = @report_day
+    AND metric_basis = 'NETWORK'
   GROUP BY account_id, ad_network_type
 ), asset_participation AS (
   SELECT
@@ -818,8 +1090,8 @@ WITH campaign_truth AS (
     SUM(network_conversions_value) AS conversions_value,
     SUM(network_all_conversions) AS all_conversions,
     SUM(network_all_conversions_value) AS all_conversions_value
-  FROM `{project}.{dataset}.mart_asset_performance`
-  WHERE date = @as_of
+  FROM `{project}.{dataset}.mart_performance_asset`
+  WHERE date = @report_day
     AND metric_basis = 'NETWORK'
   GROUP BY account_id, ad_network_type
 ), paired AS (
@@ -881,7 +1153,9 @@ def _asset_participation_ratios(
             config.deployment.project,
             config.datasets.marts,
         ),
-        {"as_of": ctx.as_of},
+        # The last complete, published day, not the run day that has
+        # barely started at 04:00 local.
+        {"report_day": ctx.as_of - timedelta(days=1)},
         run_id=ctx.run_id,
         config=config,
     )
@@ -898,6 +1172,11 @@ def _asset_participation_ratios(
     ]
 
 
+# Google's lag bucket boundaries (int_lag_prefix.sql); a window rung on one of
+# them is a bucket prefix that excludes unknown lag.
+_LAG_BOUNDARY_DAYS = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 21, 30, 45, 60, 90"
+
+
 def _cohort_metrics(
     client: Any,
     config: Any,
@@ -910,15 +1189,24 @@ def _cohort_metrics(
     unknown = _query_rows(
         client,
         f"""
+-- One window-rung row per click-day key, so the share does not grow with
+-- the number of configured rungs. A non-boundary window rung reads the
+-- complete click-day total, which already holds the unknown lag.
 SELECT
   account_id,
   metric_basis AS basis,
   SAFE_DIVIDE(
-    SUM(unknown_lag_conversions),
-    SUM(unknown_lag_conversions + cohorted_conversions)
+    SUM(IF(cohorted_conversions IS NULL, NULL, unknown_lag_conversions)),
+    SUM(
+      IF(window_days IN ({_LAG_BOUNDARY_DAYS})
+        OR window_provenance = 'capped by reporting window',
+        unknown_lag_conversions + cohorted_conversions,
+        cohorted_conversions)
+    )
   ) AS share
 FROM `{project}.{dataset}.mart_cohort_campaign`
 WHERE click_date BETWEEN @window_start AND @as_of
+  AND is_window_rung
 GROUP BY account_id, metric_basis
 """.strip(),
         {"window_start": ctx.window_start, "as_of": ctx.as_of},
@@ -1023,15 +1311,27 @@ LIMIT 1
     )
     if not rows:
         return None
-    payload = json.loads(str(rows[0]["detail"]))
-    return ParityRun(
-        run_date=date.fromisoformat(str(payload["date"])),
-        result="PASS" if payload.get("passed") else "FAIL",
-        image_digest=str(payload.get("image_digest") or "unknown"),
-        query_hash=str(payload.get("query_hash") or "unknown"),
-        api_version=str(payload.get("api_version") or "unknown"),
-        reference_commit=str(payload.get("reference_commit") or "unknown"),
-    )
+    try:
+        payload = json.loads(str(rows[0]["detail"]))
+        return ParityRun(
+            run_date=date.fromisoformat(str(payload["date"])),
+            result="PASS" if payload.get("passed") else "FAIL",
+            image_digest=str(payload.get("image_digest") or "unknown"),
+            query_hash=str(payload.get("query_hash") or "unknown"),
+            api_version=str(payload.get("api_version") or "unknown"),
+            reference_commit=str(payload.get("reference_commit") or "unknown"),
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
+        # One malformed row is a warning, not a collector failure that
+        # would turn every night into FAIL.
+        return ParityRun(
+            run_date=None,
+            result="UNREADABLE",
+            image_digest="unknown",
+            query_hash="unknown",
+            api_version="unknown",
+            reference_commit="unknown",
+        )
 
 
 def _report_details(
@@ -1053,21 +1353,24 @@ def _report_details(
 WITH cells AS (
   SELECT 'campaign' AS grain, click_date, account_id, campaign_id,
     CAST(NULL AS INT64) AS asset_group_id, CAST(NULL AS INT64) AS asset_id,
+    CAST(NULL AS STRING) AS field_type, ad_network_type, conversion_action_id,
     metric_basis, cohort_day, unavailable_reason, maturity, observed_through,
     missing_cost_cell_count, stale_cell_count, provenance
   FROM `{project}.{dataset}.mart_cohort_campaign`
   WHERE click_date BETWEEN @window_start AND @as_of
   UNION ALL
   SELECT 'asset_group', click_date, account_id, campaign_id, asset_group_id,
-    CAST(NULL AS INT64), metric_basis, cohort_day, unavailable_reason,
+    CAST(NULL AS INT64), CAST(NULL AS STRING), ad_network_type,
+    conversion_action_id, metric_basis, cohort_day, unavailable_reason,
     maturity, observed_through, missing_cost_cell_count, stale_cell_count,
     provenance
   FROM `{project}.{dataset}.mart_cohort_asset_group`
   WHERE click_date BETWEEN @window_start AND @as_of
   UNION ALL
   SELECT 'asset', click_date, account_id, campaign_id, asset_group_id,
-    asset_id, metric_basis, cohort_day, unavailable_reason, maturity,
-    observed_through, missing_cost_cell_count, stale_cell_count, provenance
+    asset_id, field_type, ad_network_type, conversion_action_id, metric_basis,
+    cohort_day, unavailable_reason, maturity, observed_through,
+    missing_cost_cell_count, stale_cell_count, provenance
   FROM `{project}.{dataset}.mart_cohort_asset`
   WHERE click_date BETWEEN @window_start AND @as_of
 ), issues AS (
@@ -1090,7 +1393,8 @@ WITH cells AS (
   FROM issues
   WHERE category != 'NULL-cost cell'
   ORDER BY click_date, account_id, campaign_id, grain, asset_group_id,
-    asset_id, metric_basis, cohort_day, category, reason
+    asset_id, field_type, ad_network_type, conversion_action_id, metric_basis,
+    cohort_day, category, reason
   LIMIT 50
 )
 SELECT
@@ -1105,6 +1409,9 @@ SELECT
   CAST(NULL AS INT64) AS campaign_id,
   CAST(NULL AS INT64) AS asset_group_id,
   CAST(NULL AS INT64) AS asset_id,
+  CAST(NULL AS STRING) AS field_type,
+  CAST(NULL AS STRING) AS ad_network_type,
+  CAST(NULL AS INT64) AS conversion_action_id,
   CAST(NULL AS STRING) AS metric_basis,
   CAST(NULL AS INT64) AS cohort_day,
   CAST(NULL AS STRING) AS maturity,
@@ -1124,13 +1431,17 @@ SELECT
   campaign_id,
   asset_group_id,
   asset_id,
+  field_type,
+  ad_network_type,
+  conversion_action_id,
   metric_basis,
   cohort_day,
   maturity,
   CAST(observed_through AS STRING) AS observed_through
 FROM examples
 ORDER BY row_type, month, grain, reason, click_date, account_id, campaign_id,
-  asset_group_id, asset_id, metric_basis, cohort_day
+  asset_group_id, asset_id, field_type, ad_network_type, conversion_action_id,
+  metric_basis, cohort_day
 """.strip(),
         {"window_start": ctx.window_start, "as_of": ctx.as_of},
         run_id=ctx.run_id,
@@ -1148,6 +1459,13 @@ ORDER BY row_type, month, grain, reason, click_date, account_id, campaign_id,
             keys.append(f"asset_group={row['asset_group_id']}")
         if row.get("asset_id") is not None:
             keys.append(f"asset={row['asset_id']}")
+        # The grain columns that tell otherwise identical examples apart.
+        if row.get("field_type") is not None:
+            keys.append(f"field={row['field_type']}")
+        if row.get("ad_network_type") is not None:
+            keys.append(f"network={row['ad_network_type']}")
+        if row.get("conversion_action_id") is not None:
+            keys.append(f"action={row['conversion_action_id']}")
         keys.extend(
             [
                 f"basis={row.get('metric_basis')}",
@@ -1188,12 +1506,12 @@ WITH campaigns AS (
   SELECT account_id, campaign_id, ANY_VALUE(status) AS status,
     MAX(budget_amount) AS budget_amount
   FROM `{project}.{dataset}.mart_entities_campaign`
-  WHERE snapshot_date = @as_of AND NOT inferred_removed
+  WHERE snapshot_date = @report_day AND NOT inferred_removed
   GROUP BY account_id, campaign_id
 ), cost AS (
-  SELECT account_id, campaign_id, SUM(cost) AS cost
-  FROM `{project}.{dataset}.mart_campaign_truth`
-  WHERE date = @as_of
+  SELECT account_id, campaign_id, SUM(network_cost) AS cost
+  FROM `{project}.{dataset}.mart_performance_campaign`
+  WHERE date = @report_day AND metric_basis = 'NETWORK'
   GROUP BY account_id, campaign_id
 )
 SELECT c.account_id, c.campaign_id, c.budget_amount
@@ -1204,7 +1522,8 @@ WHERE c.status = 'ENABLED'
   AND COALESCE(p.cost, 0) = 0
 ORDER BY c.account_id, c.campaign_id
 """.strip(),
-        {"as_of": ctx.as_of},
+        # Serving at the start of the last complete day, zero cost all day.
+        {"report_day": ctx.as_of - timedelta(days=1)},
         run_id=ctx.run_id,
         config=config,
     )
@@ -1218,7 +1537,9 @@ ORDER BY c.account_id, c.campaign_id
     if config.storage == "incremental":
         configured_chunks = monthly_chunks(config.start_date, ctx.window_end)
         for account in ctx.accounts_resolved:
-            for chunk in ledger.frozen_chunks(account, wall_start, configured_chunks):
+            for chunk in ledger.frozen_chunks(
+                account, wall_start, configured_chunks, _read_timeout(),
+            ):
                 frozen_chunks.append(f"account={account}, chunk={chunk}")
     return {
         "gap_summary": gap_summary,
@@ -1231,20 +1552,62 @@ ORDER BY c.account_id, c.campaign_id
     }
 
 
-def _append_linked_exit(ledger: Any, ctx: Any, report: Any, report_uri: str) -> None:
-    from pmax_pack.pipeline import exit_kwargs
+def _append_linked_exit(
+    ledger: Any, ctx: Any, report: Any, report_uri: str, *, error: str | None = None,
+) -> None:
+    """Append the exit row that carries the report link.
 
+    Readers take the latest row per run, so this row keeps what the
+    pipeline's own exit row said: a failed run names the stage it
+    reached (None before the first stage) and the handled error, or the
+    report's hard failures; a skipped run keeps "lease held".
+    """
+    from pmax_pack.pipeline import exit_kwargs
+    from pmax_pack.report import hard_failures
+
+    status = (
+        "FAILED"
+        if report.exit_code
+        else ("SKIPPED" if report.status == "SKIPPED" else "SUCCESS")
+    )
+    stage_reached: str | None = "report"
+    exit_error: str | None = None
+    if status == "SKIPPED":
+        stage_reached = None
+        source = getattr(report, "source", None)
+        exit_error = getattr(source, "skipped_reason", None) or "lease held"
+    elif status == "FAILED":
+        stage_reached = getattr(ctx, "stage_reached", None)
+        exit_error = error
+        source = getattr(report, "source", None)
+        if exit_error is None and source is not None:
+            exit_error = "; ".join(hard_failures(source)) or None
     ledger.run_exited(
-        status=(
-            "FAILED"
-            if report.exit_code
-            else ("SKIPPED" if report.status == "SKIPPED" else "SUCCESS")
-        ),
-        stage_reached="report",
-        error=None,
+        status=status,
+        stage_reached=stage_reached,
+        error=exit_error,
         report_uri=report_uri,
         **exit_kwargs(ctx, datetime.now(timezone.utc)),
     )
+
+
+def _emit_daily_success(ctx: Any) -> None:
+    """Write the one structured success line the missed-night alert counts.
+
+    A bare JSON object on its own stdout line, so Cloud Run parses it into
+    jsonPayload. Written with sys.stdout directly: it never passes through the
+    logging handlers or the redaction layer, which could wrap or alter it.
+    """
+    line = json.dumps({
+        "severity": "INFO",
+        "event": "pmax_daily_run_success",
+        "mode": "run",
+        "as_of": ctx.as_of.isoformat(),
+        "run_id": ctx.run_id,
+        "message": "pmax daily run succeeded",
+    })
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
 
 
 def _report_source(
@@ -1351,14 +1714,28 @@ def _budget_snapshot(
         "tail_seconds": max(0.0, end - stage_end) if stage_end is not None else None,
         "total_seconds": max(0.0, end - state.process_started),
         "snapshot_complete": snapshot_complete,
+        # Billed bytes and child jobs for every stage that submitted.
+        "stage_billing": {
+            name: {
+                key: by_stage[name].get(key, 0)
+                for key in ("bytes_billed", "child_jobs", "measured_jobs")
+            }
+            for name in dict.fromkeys(["startup", *stage_seconds, "tail", *by_stage])
+            if name in by_stage
+        },
         **counts,
     }
 
 
 def _refresh_report_budget(
     state: _ExecutionState, ctx: Any, config: Any, storage_client: Any,
+    *, update_latest: bool = True,
 ) -> None:
-    """Replace the preliminary body after stage and exit accounting settles."""
+    """Replace the preliminary body after stage and exit accounting settles.
+
+    ``update_latest`` matches the first write: a report that never touched
+    latest.md does not read or replace it on the refresh either.
+    """
     from pmax_pack.report import build_report, write_report
 
     if state.report_source is None or state.report.status == "SKIPPED":
@@ -1370,7 +1747,7 @@ def _refresh_report_budget(
     try:
         uri = write_report(
             storage_client, config.buckets.report_bucket, report,
-            previous_markdown=state.report.markdown,
+            previous_markdown=state.report.markdown, update_latest=update_latest,
         )
     except Exception as exc:
         logging.getLogger(__name__).warning(
@@ -1394,10 +1771,20 @@ def _write_runtime_report(
     lease: Any,
     handled_error: str | None = None,
     skipped_reason: str | None = None,
+    collect: bool = True,
+    update_latest: bool = True,
 ) -> Any:
+    """Build and publish the run report.
+
+    ``collect=False`` runs no BigQuery collector: a run that failed before its
+    lease, lost it, or was terminated writes only what it already knows, and
+    with ``update_latest=False`` only its own per-run object.
+    """
     from pmax_pack.report import (
-        CheckResult, build_report, retention_check, retention_metadata_check, write_report,
+        CheckResult, build_report, retention_check, retention_history_loss_check,
+        retention_metadata_check, write_report,
     )
+    from pmax_pack.ledger import LeaseLost
 
     checks: list[Any] = []
     tables: list[Any] = []
@@ -1409,64 +1796,81 @@ def _write_runtime_report(
     details: dict[str, list[Any]] = {}
     collection_errors: list[str] = []
     dry_run_collectors_skipped = bool(getattr(ctx, "dry_run", False))
-    if skipped_reason is None and not dry_run_collectors_skipped:
-        collectors = (
-            ("assertions", lambda: _assertion_checks(bq_client, config, ctx)),
-            ("table metrics", lambda: _table_metrics(bq_client, config, ctx)),
-            ("cohort metrics", lambda: _cohort_metrics(bq_client, config, ctx)),
-            (
-                "asset participation",
-                lambda: _asset_participation_ratios(bq_client, config, ctx),
-            ),
-            ("parity", lambda: _latest_parity(bq_client, config, ctx)),
-            (
-                "retention",
-                lambda: _retention_drift(
-                    bq_client, state.retention_config or config, ctx.run_id,
+    holder = getattr(lease, "holder", None) or {}
+    _READ_DEADLINE["lease_expires_at"] = (
+        datetime.fromisoformat(holder["expires_at"])
+        if getattr(lease, "generation", None) is not None and holder.get("expires_at")
+        else None
+    )
+    try:
+        if collect and skipped_reason is None and not dry_run_collectors_skipped:
+            collectors = (
+                ("assertions", lambda: _assertion_checks(bq_client, config, ctx)),
+                ("table metrics", lambda: _table_metrics(bq_client, config, ctx)),
+                ("cohort metrics", lambda: _cohort_metrics(bq_client, config, ctx)),
+                (
+                    "asset participation",
+                    lambda: _asset_participation_ratios(bq_client, config, ctx),
                 ),
-            ),
-            (
-                "report details",
-                lambda: _report_details(bq_client, config, ctx, ledger),
-            ),
-        )
-        with execution_pool(serial=state.serial, executor=state.executor) as pool:
-            submissions = (
-                (label, pool.submit(collector)) for label, collector in collectors
+                ("parity", lambda: _latest_parity(bq_client, config, ctx)),
+                (
+                    "retention",
+                    lambda: _retention_drift(
+                        bq_client, state.retention_config or config, ctx.run_id,
+                    ),
+                ),
+                (
+                    "report details",
+                    lambda: _report_details(bq_client, config, ctx, ledger),
+                ),
             )
-            # In serial mode submission itself waits for the preceding result,
-            # including when a caller lends a pool with more than one worker.
-            futures = submissions if state.serial else list(submissions)
-            for label, future in futures:
-                try:
-                    value = future.result()
-                    if label == "assertions":
-                        checks = value
-                    elif label == "table metrics":
-                        tables = value
-                    else:
-                        if label == "cohort metrics":
-                            unknown_lag, coverage, assumed_current = value
-                        elif label == "asset participation":
-                            asset_participation = value
-                        elif label == "report details":
-                            details = value
-                        elif label == "retention":
-                            drift, metadata = value
-                            for check in (
-                                retention_check(drift), retention_metadata_check(metadata),
-                            ):
-                                if check is not None:
-                                    checks.append(check)
+            with execution_pool(serial=state.serial, executor=state.executor) as pool:
+                submissions = (
+                    (label, pool.submit(collector)) for label, collector in collectors
+                )
+                # In serial mode submission itself waits for the preceding result,
+                # including when a caller lends a pool with more than one worker.
+                futures = submissions if state.serial else list(submissions)
+                for label, future in futures:
+                    try:
+                        value = future.result()
+                        if label == "assertions":
+                            checks = value
+                        elif label == "table metrics":
+                            tables = value
                         else:
-                            parity = value
-                except Exception as exc:
-                    if label == "retention":
-                        checks.append(retention_metadata_check([
-                            "retention audit: " + str(exc),
-                        ]))
-                    else:
-                        collection_errors.append(f"{label}: {redact(str(exc))}")
+                            if label == "cohort metrics":
+                                unknown_lag, coverage, assumed_current = value
+                            elif label == "asset participation":
+                                asset_participation = value
+                            elif label == "report details":
+                                details = value
+                            elif label == "retention":
+                                drift, history_loss, metadata = value
+                                for check in (
+                                    retention_check(drift),
+                                    retention_history_loss_check(history_loss),
+                                    retention_metadata_check(metadata),
+                                ):
+                                    if check is not None:
+                                        checks.append(check)
+                            else:
+                                parity = value
+                    except Exception as exc:
+                        if isinstance(exc, LeaseLost):
+                            # Not a collection error: the run may no longer
+                            # read or publish; it fails as LeaseLost and its
+                            # report skips latest.md.
+                            raise
+                        if label == "retention":
+                            checks.append(retention_metadata_check([
+                                "retention audit: " + str(exc),
+                            ]))
+                        else:
+                            collection_errors.append(f"{label}: {redact(str(exc))}")
+    finally:
+        # Cleared on every way out, RunTerminated included.
+        _READ_DEADLINE["lease_expires_at"] = None
     if dry_run_collectors_skipped:
         checks.append(
             CheckResult(
@@ -1503,12 +1907,29 @@ def _write_runtime_report(
                 ),
             )
         )
-        for action in state.window.forfeited_actions:
+        grouped: dict[str, list[str]] = {}
+        for consequence, action in state.window.forfeited_actions:
+            grouped.setdefault(consequence, []).append(action)
+        for consequence, actions in grouped.items():
+            # One warning per consequence, naming every ENABLED action.
             checks.append(CheckResult(
                 name="forfeited_action", severity="SOFT", passed=False,
                 observed=state.window.window_days,
                 expected="full action window and margin",
-                detail=action,
+                detail=f"{len(actions)} enabled action(s), {consequence}: "
+                + "; ".join(actions),
+            ))
+        if state.window.inactive_forfeited:
+            # Hidden and removed actions are counted, not warned.
+            checks.append(CheckResult(
+                name="forfeited_action_inactive", severity="INFO", passed=True,
+                observed=state.window.inactive_forfeited,
+                expected="not warned",
+                detail=(
+                    f"{state.window.inactive_forfeited} hidden or removed "
+                    "action(s) with a window beyond the reporting window "
+                    "and margin; not listed"
+                ),
             ))
         if state.window.observation_source == "config_fallback":
             details.setdefault("anomalies", []).append(
@@ -1518,6 +1939,16 @@ def _write_runtime_report(
                     or "family D unavailable or incomplete"
                 )
             )
+    if state.rejected_rows is not None:
+        # Rows the load refused are counted, never dropped silently.
+        rejected = sum(state.rejected_rows.values())
+        checks.append(CheckResult(
+            name="load_rejected_rows", severity="SOFT", passed=rejected == 0,
+            observed=rejected, expected=0,
+            detail="; ".join(
+                f"{table}: {count}" for table, count in sorted(state.rejected_rows.items())
+            ) or "no row outside the requested window or without a date",
+        ))
     if state.assertion_failure is not None:
         failed_names = {
             item.assertion for item in state.assertion_failure.failures
@@ -1537,7 +1968,11 @@ def _write_runtime_report(
     crashed = []
     crashed_row = getattr(lease, "crashed_run", None)
     if crashed_row and crashed_row.get("run_id"):
-        crashed.append(str(crashed_row["run_id"]))
+        # A run that wrote its exit row and left a drain lease did not crash:
+        # only a taken-over run that had no exit row is listed.
+        crashed_id = str(crashed_row["run_id"])
+        if state.closed_runs is None or crashed_id in state.closed_runs:
+            crashed.append(crashed_id)
     source = _report_source(
         ctx=ctx,
         config=config,
@@ -1561,6 +1996,7 @@ def _write_runtime_report(
         storage_client,
         config.buckets.report_bucket,
         state.report,
+        update_latest=update_latest,
     )
     return state.report
 
@@ -1580,13 +2016,16 @@ class _RuntimeDependencies:
     resolved: list[str]
     plan_account: str | None = None
     bootstrap_error: str | None = None
+    # Deferred account resolution for run and backfill. It can call Google
+    # Ads (MCC expansion), so the pipeline calls it only after the lease is
+    # acquired; a skipped run resolves nothing. None: lists are final.
+    resolve: Callable[[], Any] | None = None
 
 
 def _load_runtime_dependencies(
     args: argparse.Namespace,
     run_day: date,
 ) -> _RuntimeDependencies:
-    from gaarf.report_fetcher import AdsReportFetcher
     from google.cloud import bigquery, storage
 
     from pmax_pack.ads_client import (
@@ -1620,6 +2059,7 @@ def _load_runtime_dependencies(
             ),
         )
     bq_client = bigquery.Client(project=config.deployment.project)
+    _widen_http_pool(bq_client)
     storage_client = storage.Client(project=config.deployment.project)
     fetcher = None
     fingerprint = "not-used"
@@ -1627,6 +2067,7 @@ def _load_runtime_dependencies(
     resolved = list(config.accounts)
     plan_account: str | None = None
     bootstrap_error: str | None = None
+    resolve: Callable[[], Any] | None = None
     # Every execution that can see the mounted credential records its
     # fingerprint, including rebuild, so the upgrade ladder can bind the ledger row to
     # the pinned secret version; "not-used" only when no credential file exists.
@@ -1634,25 +2075,38 @@ def _load_runtime_dependencies(
     if os.path.isfile(secret_file):
         fingerprint = credential_fingerprint(secret_file)
     if args.command in {"run", "backfill", "checkpoint"}:
+        # Import gaarf only where Google Ads is called; rebuild never loads it.
+        from gaarf.report_fetcher import AdsReportFetcher
+
         try:
             credential_path = secret_file
             if fingerprint == "not-used":
                 fingerprint = credential_fingerprint(credential_path)
             ads_api = build_client(credential_path, config.api_version)
             fetcher = AdsReportFetcher(api_client=ads_api)
-            resolution = resolve_accounts(config, fetcher)
-            configured = resolution.configured
-            resolved = resolution.resolved
+
+            def resolve(fetcher: Any = fetcher) -> Any:
+                resolution = resolve_accounts(config, fetcher)
+                if args.command in {"backfill", "checkpoint"}:
+                    if args.account not in resolution.resolved:
+                        raise ValueError(
+                            f"{args.command}: --account is not in the resolved "
+                            f"account set: {args.account}"
+                        )
+                return resolution
+
             if args.command in {"backfill", "checkpoint"}:
-                if args.account not in resolved:
-                    raise ValueError(
-                        f"{args.command}: --account is not in the resolved account set: "
-                        f"{args.account}"
-                    )
                 plan_account = args.account
+            if args.command == "checkpoint":
+                # The reset verb checks its account before its own lease.
+                resolution = resolve()
+                configured = resolution.configured
+                resolved = resolution.resolved
+                resolve = None
         except Exception as exc:
             bootstrap_error = redact(str(exc))
             resolved = []
+            resolve = None
     return _RuntimeDependencies(
         config=config,
         original_marts=original_marts,
@@ -1665,6 +2119,7 @@ def _load_runtime_dependencies(
         resolved=resolved,
         plan_account=plan_account,
         bootstrap_error=bootstrap_error,
+        resolve=resolve,
     )
 
 
@@ -1679,7 +2134,7 @@ def _run_environment_pipeline_with_pool(
 ) -> int:
     """Construct one local or scheduled runtime from the same image and config."""
     from pmax_pack.extract import all_query_texts, backfill_plan
-    from pmax_pack.ledger import Ledger, Lease
+    from pmax_pack.ledger import Ledger, Lease, live_lease_holder
     from pmax_pack.pipeline import (
         RunContext,
         Stage,
@@ -1687,6 +2142,7 @@ def _run_environment_pipeline_with_pool(
         bind_extract_stage,
         bind_load_stage,
         bind_observe_stage,
+        close_unfinished_runs,
         compute_checkpoint_hash,
         run_mode,
     )
@@ -1697,6 +2153,9 @@ def _run_environment_pipeline_with_pool(
     )
 
     run_day = _run_day(args)
+    # The date a run takes when no date is given; the success line compares
+    # against it.
+    default_day = datetime.now(timezone.utc).date()
     run_id = _run_id(args, run_day)
     dry_run = bool(getattr(args, "dry_run", False))
     pre_lease_started = monotonic()
@@ -1729,7 +2188,17 @@ def _run_environment_pipeline_with_pool(
         bq_client, config.deployment.project, config.datasets.ops,
         env=config.env, run_id=run_id,
     )
-    lease = Lease(storage_client, config.buckets.report_bucket, "lease.json")
+    # A rebuild into both verification datasets never touches the live lease;
+    # it holds one keyed by its destination, so two cannot write it at once.
+    verify_rebuild = (
+        args.command == "rebuild"
+        and config.datasets.marts != original_marts
+        and config.datasets.reporting != dependencies.original_reporting
+    )
+    lease = Lease(
+        storage_client, config.buckets.report_bucket,
+        _verify_lease_name(config.datasets.marts) if verify_rebuild else "lease.json",
+    )
     state = _ExecutionState(
         executor=executor, serial=bool(getattr(args, "serial", False)),
         pre_lease_started=pre_lease_started,
@@ -1750,29 +2219,11 @@ def _run_environment_pipeline_with_pool(
 
     window_error: str | None = None
     if dry_run:
-        window = _config_window_contract(
+        state.window = _config_window_contract(
             config=config, as_of=run_day,
             reason="dry-run observation estimate without a billed derivation query",
         )
-    else:
-        try:
-            window = _window_contract(
-                bq_client,
-                project=config.deployment.project,
-                raw_dataset=config.datasets.raw,
-                ops_dataset=config.datasets.ops,
-                accounts=resolved,
-                as_of=run_day,
-                cohort_days=list(config.cohort_days),
-                restatement_margin_days=config.restatement_margin_days,
-                run_id=run_id,
-                config=config,
-            )
-        except Exception as exc:
-            window_error = redact(str(exc))
-            window = _config_window_contract(
-                config=config, as_of=run_day, reason="window derivation failed",
-            )
+    # Otherwise the window is derived in prepare(), after the lease.
     transform_start = run_day - timedelta(days=config.reporting_window_days)
     try:
         transform_start = _transform_window_start(
@@ -1784,7 +2235,6 @@ def _run_environment_pipeline_with_pool(
     else:
         if args.command == "rebuild" and getattr(args, "window_start", None) is not None:
             state.rebuild_window_start = transform_start
-    state.window = window
     checkpoint_hash = compute_checkpoint_hash(
         all_query_texts(), config.api_version
     )
@@ -1804,7 +2254,7 @@ def _run_environment_pipeline_with_pool(
         accounting=accounting,
     )
 
-    def _abort(error: str) -> int:
+    def _write_failure_report(error: str, *, collect: bool = True) -> None:
         _write_runtime_report(
             state=state,
             ctx=ctx,
@@ -1814,12 +2264,30 @@ def _run_environment_pipeline_with_pool(
             ledger=ledger,
             lease=lease,
             handled_error=error,
+            collect=collect,
+            update_latest=collect,
         )
+
+    def _finish_failure(
+        error: str, *, refresh: bool = True, update_latest: bool = True,
+    ) -> int:
         if state.report is not None and state.report_uri is not None:
-            _append_linked_exit(ledger, ctx, state.report, state.report_uri)
-            _refresh_report_budget(state, ctx, config, storage_client)
+            _append_linked_exit(
+                ledger, ctx, state.report, state.report_uri, error=error,
+            )
+            if refresh:
+                _refresh_report_budget(
+                    state, ctx, config, storage_client, update_latest=update_latest,
+                )
             print(state.report_uri)
         return 1
+
+    def _abort(error: str, *, terminated: bool = False) -> int:
+        # Without the lease (before it, after losing it, or after its
+        # settlement on SIGTERM): no collector reads live tables on this run's
+        # behalf and latest.md is left to the run that holds the lease.
+        _write_failure_report(error, collect=False)
+        return _finish_failure(error, refresh=not terminated, update_latest=False)
 
     if window_error is not None:
         return _abort(window_error)
@@ -1833,23 +2301,97 @@ def _run_environment_pipeline_with_pool(
     except Exception as exc:
         return _abort(redact(str(exc)))
 
-    selected_backfill_plan = None
-    plan_accounts = (
-        [dependencies.plan_account]
-        if dependencies.plan_account is not None
-        else list(resolved)
-    )
-    if fetcher is not None and args.command in {"run", "backfill"}:
-        try:
-            selected_backfill_plan = backfill_plan(
-                config,
-                run_day,
-                ledger,
-                accounts=plan_accounts,
-                checkpoint_hash=checkpoint_hash,
+    plans_backfill = fetcher is not None and args.command in {"run", "backfill"}
+    # The ladder's first-run executions take the first_run budget directly,
+    # whatever the plan holds, so every execution resolves accounts and reads
+    # checkpoints in prepare(), after the lease, and a skipped one queries
+    # nothing.
+    first_run_marker = os.environ.get("PMAX_LEASE_MODE") == "first_run"
+    prepared: dict[str, Any] = {"plan": None, "planned": False}
+    if fetcher is not None:
+        state.rejected_rows = {}
+
+    def plan_accounts() -> list[str]:
+        if dependencies.plan_account is not None:
+            return [dependencies.plan_account]
+        return list(ctx.accounts_resolved)
+
+    def compute_backfill_plan() -> None:
+        prepared["plan"] = backfill_plan(
+            config,
+            run_day,
+            ledger,
+            accounts=plan_accounts(),
+            checkpoint_hash=checkpoint_hash,
+        )
+        prepared["planned"] = True
+        prepared["backfill"] = bind_backfill_stage(
+            config=config,
+            ledger=ledger,
+            fetcher=fetcher,
+            bq_client=bq_client,
+            loaded_at_fn=_utc_now,
+            plan_accounts=plan_accounts(),
+            plan=prepared["plan"],
+            lease=lease,
+            now_fn=_utc_now,
+            rejected_rows=state.rejected_rows,
+        )
+
+    def resolve_accounts_once(run_ctx: Any) -> None:
+        if dependencies.resolve is not None and not prepared.get("resolved"):
+            resolution = dependencies.resolve()
+            run_ctx.accounts_configured = list(resolution.configured)
+            run_ctx.accounts_resolved = list(resolution.resolved)
+        prepared["resolved"] = True
+
+    def prepare(run_ctx: Any) -> None:
+        """Work that queries, run only once this execution holds the lease."""
+        if not dry_run:
+            # A verification rebuild owns only its own lease: it closes only
+            # the run it took that lease from. A live run also closes stale
+            # runs that hold no lease, the verification lease included.
+            holders: list[str] = []
+            if not verify_rebuild:
+                try:
+                    holder = live_lease_holder(
+                        storage_client, config.buckets.report_bucket,
+                        _verify_lease_name(config.datasets.marts_verify), _utc_now(),
+                    )
+                except Exception:
+                    holder = None
+                    sweep = False
+                else:
+                    sweep = True
+                holders = [holder] if holder else []
+            else:
+                sweep = False
+            state.closed_runs = close_unfinished_runs(
+                ledger, run_ctx, lease, _utc_now,
+                sweep_stale=sweep, other_lease_holders=holders,
             )
-        except Exception as exc:
-            return _abort(redact(str(exc)))
+        resolve_accounts_once(run_ctx)
+        if not dry_run:
+            try:
+                state.window = _window_contract(
+                    bq_client,
+                    project=config.deployment.project,
+                    raw_dataset=config.datasets.raw,
+                    ops_dataset=config.datasets.ops,
+                    accounts=list(run_ctx.accounts_resolved),
+                    as_of=run_day,
+                    cohort_days=list(config.cohort_days),
+                    restatement_margin_days=config.restatement_margin_days,
+                    run_id=run_id,
+                    config=config,
+                )
+            except Exception:
+                state.window = _config_window_contract(
+                    config=config, as_of=run_day, reason="window derivation failed",
+                )
+                raise
+        if plans_backfill and not prepared["planned"]:
+            compute_backfill_plan()
 
     staging: dict[tuple[str, date], list[dict[str, Any]]] = {}
     stages: dict[str, Any] = {}
@@ -1871,6 +2413,9 @@ def _run_environment_pipeline_with_pool(
             maximum_bytes_billed=DEFAULT_MAXIMUM_BYTES_BILLED,
             timeout_seconds=DEFAULT_LOAD_TIMEOUT_SECONDS,
             now_fn=_utc_now,
+            location=config.deployment.bigquery_location,
+            lease=lease,
+            rejected_rows=state.rejected_rows,
         )
 
         def observe_stage(run_ctx: Any) -> Any:
@@ -1893,23 +2438,17 @@ def _run_environment_pipeline_with_pool(
                 report_bucket=config.buckets.report_bucket,
                 observed_date_by_account=dates,
                 snapshot_date=run_ctx.as_of,
-                observation_days=window.observation_days,
+                observation_days=state.window.observation_days,
                 env=config.env,
             )
             return bound.fn(run_ctx)
 
         stages["observe"] = Stage("observe", observe_stage)
-        stages["backfill"] = bind_backfill_stage(
-            config=config,
-            ledger=ledger,
-            fetcher=fetcher,
-            bq_client=bq_client,
-            loaded_at_fn=_utc_now,
-            plan_accounts=plan_accounts,
-            plan=selected_backfill_plan,
-            lease=lease,
-            now_fn=_utc_now,
-        )
+
+        def backfill_stage(run_ctx: Any) -> Any:
+            return prepared["backfill"].fn(run_ctx)
+
+        stages["backfill"] = Stage("backfill", backfill_stage)
 
     publish_decision = {
         "decision": (
@@ -1929,7 +2468,12 @@ def _run_environment_pipeline_with_pool(
         )
         return {"older_as_of": publish_decision}
 
-    for stage_name in ("score", "lag", "cohort", "publish"):
+    def renew_lease() -> None:
+        # A stage of many steps renews as they complete, so a 24 h rebuild
+        # never outlives its 7 h lease while it makes progress.
+        lease.renew(_utc_now())
+
+    for stage_name in ("build", "publish"):
         selected_manifest = stage_manifests[stage_name]
 
         def transform(
@@ -1954,6 +2498,7 @@ def _run_environment_pipeline_with_pool(
                     dry_run=run_ctx.dry_run,
                     serial=state.serial,
                     executor=state.executor,
+                    renew_lease=renew_lease,
                 )
             except Exception as exc:
                 if decision is not None:
@@ -1982,6 +2527,7 @@ def _run_environment_pipeline_with_pool(
                 dry_run=run_ctx.dry_run,
                 serial=state.serial,
                 executor=state.executor,
+                renew_lease=renew_lease,
             )
         except AssertionFailure as exc:
             state.assertion_failure = exc
@@ -2008,11 +2554,13 @@ def _run_environment_pipeline_with_pool(
 
     stages["report"] = Stage("report", report_stage)
 
-    acquire_lease = not (
-        args.command == "rebuild"
-        and config.datasets.marts != original_marts
-        and config.datasets.reporting != dependencies.original_reporting
-    )
+    failure_report: dict[str, bool] = {"written": False}
+
+    def on_failure(exc: BaseException) -> None:
+        # Write the failure report while this run still holds the lease.
+        _write_failure_report(redact(str(exc)))
+        failure_report["written"] = True
+
     try:
         status = run_mode(
             args.command,
@@ -2020,20 +2568,26 @@ def _run_environment_pipeline_with_pool(
             ctx,
             ledger,
             lease,
-            acquire_lease=acquire_lease,
             preflight=(
                 Stage("preflight", preflight)
                 if ctx.mode == "rebuild" and not ctx.dry_run else None
             ),
             now_fn=_utc_now,
             monotonic_fn=monotonic,
-            has_pending_backfill=bool(
-                selected_backfill_plan and selected_backfill_plan.pending
-            )
-            and os.environ.get("PMAX_LEASE_MODE") == "first_run",
+            has_pending_backfill=first_run_marker,
+            prepare=prepare,
+            on_failure=on_failure,
         )
-    except Exception as exc:
-        return _abort(redact(str(exc)))
+    except (Exception, RunTerminated) as exc:
+        error = redact(str(exc))
+        terminated = isinstance(exc, RunTerminated) or TERMINATION.stopping
+        if terminated:
+            logging.getLogger(__name__).error(
+                "SIGTERM received: run %s failed, lease settled", run_id,
+            )
+        if failure_report["written"] and not terminated:
+            return _finish_failure(error)
+        return _abort(error, terminated=terminated)
 
     if status == "SKIPPED":
         _write_runtime_report(
@@ -2051,22 +2605,50 @@ def _run_environment_pipeline_with_pool(
     _append_linked_exit(ledger, ctx, state.report, state.report_uri)
     _refresh_report_budget(state, ctx, config, storage_client)
     print(state.report_uri)
+    if (
+        status == "SUCCESS"
+        and args.command == "run"
+        and not ctx.dry_run
+        and run_day == default_day
+        and state.report.exit_code == 0
+        and state.report.status == "PASS"
+    ):
+        # Only after the linked SUCCESS row with its report link is in
+        # the ledger; never on a skip, a failure, a rebuild, a dry run or a
+        # run for an explicitly given older date.
+        _emit_daily_success(ctx)
     return state.report.exit_code
 
 
 def _retention_drift(
     client: Any, config: Any, run_id: str,
-) -> tuple[list[str], list[str]]:
-    """Audit options during reporting, after the daily load's orphan sweep."""
+) -> tuple[list[str], list[str], list[str]]:
+    """Audit options during reporting, after the daily load's orphan sweep.
+
+    Returns the drift that keeps more than the contract, the drift that
+    deletes history (including dataset default expirations read through
+    free metadata calls), and the unavailable readers.
+    """
     from pmax_pack.retention import (
-        drift_messages, metadata_messages, read_table_options,
+        drift_messages, history_loss_messages, metadata_messages,
+        read_dataset_defaults, read_table_options,
     )
     from pmax_pack.runner import load_manifest
 
-    live = read_table_options(client, config, run_id, best_effort=True)
+    manifest = load_manifest(_MANIFEST_PATH)
+    live = read_table_options(
+        client, config, run_id, best_effort=True, read_timeout=_read_timeout,
+    )
+    unavailable = metadata_messages(live)
+    try:
+        defaults: dict[str, Any] | None = read_dataset_defaults(client, config)
+    except Exception as exc:
+        defaults = None
+        unavailable.append("dataset defaults: " + redact(str(exc)))
     return (
-        drift_messages(config, load_manifest(_MANIFEST_PATH), live),
-        metadata_messages(live),
+        drift_messages(config, manifest, live, include_history_loss=False),
+        history_loss_messages(config, manifest, live, defaults),
+        unavailable,
     )
 
 
@@ -2087,8 +2669,10 @@ def _retention(args: argparse.Namespace) -> int:
         return 0
     if args.apply and (args.record is None or not args.digest):
         raise ValueError("retention --apply requires --record and --digest")
-    if args.apply and not args.phase_88_record:
-        raise ValueError("retention --apply requires --phase-88-record")
+    if args.apply and not (args.phase_88_record or args.clearing_migration_record):
+        raise ValueError(
+            "retention --apply requires --phase-88-record or --clearing-migration-record"
+        )
     run_day = _run_day(args)
     dependencies = _load_runtime_dependencies(args, run_day)
     config = dependencies.config
@@ -2127,12 +2711,19 @@ def _retention(args: argparse.Namespace) -> int:
             confirmed=args.confirmed, record_path=args.record, digest=args.digest,
             phase_88_record=args.phase_88_record, run_id=run_id,
             target_dataset=target, show_plan=show_plan,
+            review_record=args.review_record,
+            clearing_migration_record=args.clearing_migration_record,
+            storage_client=dependencies.storage_client,
+            anchor_required=(
+                None if args.anchor_rehearsal_required is None
+                else args.anchor_rehearsal_required == "1"
+            ),
         )
         for message in rollback_deadline_messages(record):
             print(message)
     else:
         live = read_table_options(dependencies.bq_client, config, run_id, target_dataset=target)
-        datasets = read_dataset_options(dependencies.bq_client, config, run_id, target_dataset=target)
+        datasets = read_dataset_options(dependencies.bq_client, config, target_dataset=target)
         changes = retention_changes(config, manifest, live, target_dataset=target)
         show_plan(live, datasets, changes)
     return 0
@@ -2152,8 +2743,15 @@ def _checkpoint(args: argparse.Namespace) -> int:
         raise ValueError("checkpoint: --account is not in the resolved account set")
     config = dependencies.config
     run_id = _run_id(args, run_day)
+    from pmax_pack.runner import InstrumentedClient, JobAccounting
+
+    # The reset script goes through the tracked client, so a SIGTERM cancels
+    # it and the lease drains instead of being released under it.
+    accounting = JobAccounting(run_id=run_id, env=config.env)
+    accounting.set_stage("checkpoint")
     ledger = Ledger(
-        dependencies.bq_client, config.deployment.project, config.datasets.ops,
+        InstrumentedClient(dependencies.bq_client, accounting),
+        config.deployment.project, config.datasets.ops,
         env=config.env, run_id=run_id,
     )
     lease = Lease(
@@ -2220,6 +2818,64 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
 }
 
 
+@contextmanager
+def _sigterm_raises() -> Iterator[None]:
+    """Turn the first SIGTERM into RunTerminated in the main thread.
+
+    Cloud Run sends SIGTERM on cancel and at the task timeout, then SIGKILL
+    after about 10 s. The handler only sets flags (``termination.on_sigterm``:
+    no I/O, no logging); inside a critical section the exception waits until
+    the section ends. A second SIGTERM, or one after the run's settlement
+    began, is ignored. Outside the main thread no handler can be installed.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    TERMINATION.reset()
+
+    def handler(signum: int, frame: Any) -> None:
+        on_sigterm()
+
+    previous = signal.signal(signal.SIGTERM, handler)
+    TERMINATION.installed = True
+    try:
+        yield
+    finally:
+        TERMINATION.installed = False
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _flush_outputs() -> None:
+    """Flush the streams and every logger's handlers before ``os._exit``."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    loggers = [logging.getLogger()] + [
+        item for item in list(logging.Logger.manager.loggerDict.values())
+        if isinstance(item, logging.Logger)
+    ]
+    for logger in loggers:
+        for log_handler in logger.handlers:
+            try:
+                log_handler.flush()
+            except Exception:
+                pass
+
+
+def _exit_now(code: int) -> None:
+    """Leave without joining worker threads.
+
+    After SIGTERM, pool workers may still sit in a BigQuery or Google Ads
+    wait. Interpreter shutdown joins every executor thread (the
+    concurrent.futures atexit hook), which would run past the 10 s SIGKILL
+    grace. By now the exit row is written and the lease is released or set to
+    drain, so ``os._exit`` is the intended way out.
+    """
+    os._exit(code)
+
+
 def main(argv: list[str] | None = None) -> int:
     install_redaction()
     parser = _build_parser()
@@ -2230,11 +2886,20 @@ def main(argv: list[str] | None = None) -> int:
     log = logging.getLogger("pmax_pack.cli")
     try:
         handler = HANDLERS[args.command]
-        return handler(args)
-    except Exception as exc:
+        with _sigterm_raises():
+            code = handler(args)
+    except (Exception, RunTerminated) as exc:
         log.error(redact(str(exc)))
         log.debug(redact(traceback.format_exc()))
-        return 1
+        code = 1
+    if TERMINATION.stopping:
+        code = code or 1
+        _flush_outputs()
+        _exit_now(code)
+    # Returning instead (no SIGTERM, or a test's stand-in for the hard exit):
+    # an in-process caller never inherits a set stop flag or job registry.
+    TERMINATION.reset()
+    return code
 
 
 if __name__ == "__main__":

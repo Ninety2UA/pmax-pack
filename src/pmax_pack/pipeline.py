@@ -1,8 +1,9 @@
 """Stage list, run context, checkpoint hash, and stage runner.
 
 STAGES_BY_MODE is the single ordered table every entry point resolves.
-The shared stages cover extraction, loading, observation, scoring, lag,
-cohorts, validation, publishing, and reporting. Monthly backfill follows daily
+The shared stages cover extraction, loading, observation, the mart build
+(scores, lag and cohorts in one manifest call), validation, publishing, and
+reporting. Monthly backfill follows daily
 observation; parity has its own CLI mode. Probe and report write no ledger events.
 """
 from __future__ import annotations
@@ -16,8 +17,21 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from pmax_pack.ledger import LeaseLost
 from pmax_pack.redact import redact
-from pmax_pack.runner import DEFAULT_MAXIMUM_BYTES_BILLED, JobAccounting
+from pmax_pack.runner import (
+    DEFAULT_MAXIMUM_BYTES_BILLED,
+    JobAccounting,
+    RunTerminated,
+)
+from pmax_pack.termination import (
+    STATE,
+    cancel_tracked,
+    critical,
+    drain_seconds,
+    enter_settlement,
+    must_drain,
+)
 
 log = logging.getLogger(__name__)
 
@@ -28,26 +42,20 @@ STAGES_BY_MODE: dict[str, tuple[str, ...]] = {
         "load",
         "observe",
         "backfill",
-        "score",
-        "lag",
-        "cohort",
+        "build",
         "validate",
         "publish",
         "report",
     ),
     "backfill": (
         "backfill",
-        "score",
-        "lag",
-        "cohort",
+        "build",
         "validate",
         "publish",
         "report",
     ),
     "rebuild": (
-        "score",
-        "lag",
-        "cohort",
+        "build",
         "validate",
         "publish",
         "report",
@@ -76,6 +84,8 @@ class RunContext:
     dry_run: bool
     accounting: JobAccounting | None = None
     timings: dict[str, Any] = field(default_factory=dict)
+    # The stage run_stages entered last; None before the first stage.
+    stage_reached: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,13 +114,15 @@ def run_mode(
     has_pending_backfill: bool = False,
     monotonic_fn: Callable[[], float] | None = None,
     preflight: Stage | None = None,
+    prepare: Callable[[RunContext], None] | None = None,
+    on_failure: Callable[[BaseException], None] | None = None,
 ) -> str:
     """Resolve one mode through STAGES_BY_MODE and run the selected stages.
 
     An optional preflight runs under the same lease before the mode's stages.
-    Verification-dataset rebuilds set ``acquire_lease`` false. They still use
-    the same ordered stage registry but cannot touch the live lease object.
-    Their run-id report remains the execution record.
+    ``prepare`` and ``on_failure`` are passed through to ``run_stages``.
+    Verification-dataset rebuilds pass a lease keyed by their destination, so
+    they never touch the live lease object and two cannot run at once.
     """
     selected: list[Stage] = []
     for name in stages_for_mode(mode):
@@ -132,6 +144,8 @@ def run_mode(
         lease_mode=lease_mode,
         acquire_lease=acquire_lease,
         monotonic_fn=monotonic_fn,
+        prepare=prepare,
+        on_failure=on_failure,
     )
 
 
@@ -159,6 +173,13 @@ def compute_checkpoint_hash(
 
 def _default_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Treat a naive timestamp as UTC, as every ledger timestamp is."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def _lease_mode(pipeline_mode: str) -> str:
@@ -217,8 +238,20 @@ def run_stages(
     lease_mode: str | None = None,
     acquire_lease: bool = True,
     monotonic_fn: Callable[[], float] | None = None,
+    prepare: Callable[[RunContext], None] | None = None,
+    on_failure: Callable[[BaseException], None] | None = None,
 ) -> str:
     """Run an ordered stage list with guarded ledger and optional lease events.
+
+    ``prepare`` runs after the lease is acquired and before ``run_started``,
+    so work that queries (account resolution, window derivation, the backfill
+    plan) never runs for a skipped execution. ``on_failure`` runs after
+    the FAILED rows and before the lease is released, so a failure report is
+    written while this run still owns the lease; its own errors are
+    logged and never replace the original exception. It is skipped after
+    SIGTERM, so the lease is settled inside the grace. Writing the exit row
+    and settling the lease is the run's final settlement: from there on
+    SIGTERM is ignored, so a run that wrote SUCCESS stays SUCCESS.
 
     now_fn is sampled fresh at every event write and every lease
     renewal. On a held lease: write only a SKIPPED exit event and a
@@ -236,25 +269,10 @@ def run_stages(
         return "SUCCESS"
 
     ctx.timings["lease_started"] = monotonic()
-    if acquire_lease:
-        acquired = lease.acquire(
-            ctx.run_id, lease_mode or _lease_mode(ctx.mode), clock()
-        )
-        if not acquired:
-            ledger.run_exited(
-                status="SKIPPED",
-                stage_reached=None,
-                error="lease held",
-                report_uri=None,
-                **exit_kwargs(ctx, clock()),
-            )
-            _emit_lease_event(
-                ledger, lease, run_id=ctx.run_id, event="SKIPPED", now=clock()
-            )
-            return "SKIPPED"
 
     reached: str | None = None
     stage_started: float | None = None
+    ctx.stage_reached = None
 
     def finish_detail(result: Any) -> str:
         """Merge timing and counters with returned or failure-specific detail."""
@@ -290,28 +308,50 @@ def run_stages(
 
     try:
         if acquire_lease:
-            if lease.crashed_run is not None:
+            # Inside the try: a SIGTERM right after the acquiring write still
+            # reaches the release in ``finally``.
+            try:
+                acquired = lease.acquire(
+                    ctx.run_id, lease_mode or _lease_mode(ctx.mode), clock()
+                )
+            except (Exception, RunTerminated) as exc:
+                # No failure hook: whether this run holds the lease is unknown.
+                _record_failure(ledger, ctx, None, exc, clock, None)
+                raise
+            if not acquired:
+                ledger.run_exited(
+                    status="SKIPPED",
+                    stage_reached=None,
+                    error="lease held",
+                    report_uri=None,
+                    **exit_kwargs(ctx, clock()),
+                )
+                _emit_lease_event(
+                    ledger, lease, run_id=ctx.run_id, event="SKIPPED", now=clock()
+                )
+                return "SKIPPED"
+        try:
+            if acquire_lease:
+                crashed = lease.crashed_run
                 _emit_lease_event(
                     ledger,
                     lease,
                     run_id=ctx.run_id,
-                    event="TAKEOVER",
+                    event="TAKEOVER" if crashed is not None else "ACQUIRED",
                     now=clock(),
-                    prior_run_id=lease.crashed_run.get("run_id"),
+                    prior_run_id=crashed.get("run_id") if crashed is not None else None,
                 )
-            else:
-                _emit_lease_event(
-                    ledger,
-                    lease,
-                    run_id=ctx.run_id,
-                    event="ACQUIRED",
-                    now=clock(),
-                )
-        ctx.timings["run_started"] = monotonic()
-        ledger.run_started(**exit_kwargs(ctx, clock()))
+            if prepare is not None:
+                prepare(ctx)
+            ctx.timings["run_started"] = monotonic()
+            ledger.run_started(**exit_kwargs(ctx, clock()))
+        except (Exception, RunTerminated) as exc:
+            _record_failure(ledger, ctx, None, exc, clock, on_failure)
+            raise
         try:
             for stage in stages:
                 reached = stage.name
+                ctx.stage_reached = reached
                 if ctx.accounting is not None:
                     ctx.accounting.set_stage(stage.name)
                 stage_started = monotonic()
@@ -341,6 +381,7 @@ def run_stages(
             # This stage-level SUCCESS exit carries no report URI; the CLI
             # appends the linked exit event WITH the URI right after the
             # report publishes, and latest-per-key readers prefer that row.
+            enter_settlement()
             finish_span()
             ledger.run_exited(
                 status="SUCCESS",
@@ -350,64 +391,216 @@ def run_stages(
                 **exit_kwargs(ctx, clock()),
             )
             return "SUCCESS"
-        except Exception as exc:
-            err = redact(str(exc))
-            if reached is not None:
-                try:
-                    ledger.stage_finished(
-                        ctx.run_id,
-                        reached,
-                        "FAILED",
-                        account_id=None,
-                        detail=finish_detail(getattr(exc, "stage_detail", None)),
-                        error=err,
-                        now=clock(),
-                    )
-                except Exception as write_exc:
-                    log.warning(
-                        "failed to write FAILED stage event: %s",
-                        redact(str(write_exc)),
-                    )
-            finish_span()
-            try:
-                ledger.run_exited(
-                    status="FAILED",
-                    stage_reached=reached,
-                    error=err,
-                    report_uri=None,
-                    **exit_kwargs(ctx, clock()),
-                )
-            except Exception as write_exc:
-                log.warning(
-                    "failed to write FAILED run exit: %s",
-                    redact(str(write_exc)),
-                )
+        except (Exception, RunTerminated) as exc:
+            # SIGTERM waits until both FAILED rows are written.
+            with critical():
+                if reached is not None:
+                    try:
+                        ledger.stage_finished(
+                            ctx.run_id,
+                            reached,
+                            "FAILED",
+                            account_id=None,
+                            detail=finish_detail(getattr(exc, "stage_detail", None)),
+                            error=redact(str(exc)),
+                            now=clock(),
+                        )
+                    except Exception as write_exc:
+                        log.warning(
+                            "failed to write FAILED stage event: %s",
+                            redact(str(write_exc)),
+                        )
+                finish_span()
+                _write_failed_exit(ledger, ctx, reached, exc, clock)
+            _run_failure_hook(on_failure, exc)
             raise
     finally:
+        enter_settlement()
         finish_span()
-        try:
-            if acquire_lease and lease.generation is not None:
-                snapshot_holder = dict(lease.holder or {})
-                snapshot_gen = lease.generation
-                lease.release()
-                try:
-                    ledger.lease_event(
-                        run_id=ctx.run_id,
-                        event="RELEASED",
-                        holder=snapshot_holder.get("holder"),
-                        mode=snapshot_holder.get("mode"),
-                        expires_at=snapshot_holder.get("expires_at"),
-                        generation=snapshot_gen,
-                        prior_run_id=None,
-                        now=clock(),
-                    )
-                except Exception as write_exc:
-                    log.warning(
-                        "failed to write RELEASED lease event: %s",
-                        redact(str(write_exc)),
-                    )
-        except Exception as rel_exc:
-            log.warning("lease release failed: %s", redact(str(rel_exc)))
+        if acquire_lease:
+            settle_lease(ledger, lease, ctx.run_id, clock)
+
+
+def settle_lease(
+    ledger: Any, lease: Any, run_id: str, clock: Callable[[], datetime],
+) -> None:
+    """Release the lease, or keep it for a drain.
+
+    The one settlement for every command that holds a lease. After SIGTERM
+    every registered BigQuery job gets a best-effort cancel and the lease is
+    always rewritten under this run's id, never deleted, for
+    ``drain_seconds()``: 120 s when every open job got its cancel call, else
+    the longest job timeout that may still run plus 60 s, so no other run
+    starts while a job of this run can still change tables. Outside SIGTERM
+    the lease drains the same way when a table-changing job or submission is
+    not known to be over (a client timeout whose cancel may not have reached
+    it, a submission whose answer was lost), and is released otherwise.
+    """
+    if lease.generation is None:
+        return
+    stopping = STATE.stopping
+    if stopping:
+        cancel_tracked()
+    seconds = drain_seconds()
+    drain = stopping or must_drain()
+    holder = dict(lease.holder or {})
+    generation = lease.generation
+    try:
+        if drain:
+            lease.drain(clock(), seconds)
+            event, holder = "RENEWED", dict(lease.holder or {})
+            generation = lease.generation
+        else:
+            lease.release()
+            event = "RELEASED"
+    except Exception as exc:
+        log.warning("lease settlement failed: %s", redact(str(exc)))
+        return
+    try:
+        ledger.lease_event(
+            run_id=run_id,
+            event=event,
+            holder=holder.get("holder"),
+            mode=holder.get("mode"),
+            expires_at=holder.get("expires_at"),
+            generation=generation,
+            prior_run_id=None,
+            now=clock(),
+        )
+    except Exception as write_exc:
+        log.warning(
+            "failed to write %s lease event: %s", event, redact(str(write_exc)),
+        )
+    if drain:
+        log.warning(
+            "lease kept until %s: a BigQuery job of this run may still be "
+            "running%s", holder.get("expires_at"),
+            " (SIGTERM)" if stopping else "",
+        )
+
+
+def _write_failed_exit(
+    ledger: Any,
+    ctx: RunContext,
+    reached: str | None,
+    exc: BaseException,
+    clock: Callable[[], datetime],
+) -> None:
+    try:
+        ledger.run_exited(
+            status="FAILED",
+            stage_reached=reached,
+            error=redact(str(exc)),
+            report_uri=None,
+            **exit_kwargs(ctx, clock()),
+        )
+    except Exception as write_exc:
+        log.warning(
+            "failed to write FAILED run exit: %s",
+            redact(str(write_exc)),
+        )
+
+
+def _run_failure_hook(
+    on_failure: Callable[[BaseException], None] | None, exc: BaseException,
+) -> None:
+    """Run the failure hook under the lease; never after SIGTERM or LeaseLost."""
+    if (
+        on_failure is None
+        or STATE.stopping
+        or isinstance(exc, (RunTerminated, LeaseLost))
+    ):
+        # A terminated run has seconds before SIGKILL, and a run that lost
+        # its lease may not read or publish on its behalf.
+        return
+    try:
+        on_failure(exc)
+    except Exception as hook_exc:
+        log.warning("failure hook failed: %s", redact(str(hook_exc)))
+
+
+def _record_failure(
+    ledger: Any,
+    ctx: RunContext,
+    reached: str | None,
+    exc: BaseException,
+    clock: Callable[[], datetime],
+    on_failure: Callable[[BaseException], None] | None,
+) -> None:
+    """Write the FAILED run exit, then run the failure hook under the lease."""
+    with critical():
+        _write_failed_exit(ledger, ctx, reached, exc, clock)
+    _run_failure_hook(on_failure, exc)
+
+
+def close_unfinished_runs(
+    ledger: Any,
+    ctx: RunContext,
+    lease: Any,
+    now_fn: Callable[[], datetime] | None = None,
+    *,
+    sweep_stale: bool = True,
+    other_lease_holders: Sequence[str] = (),
+) -> list[str]:
+    """Write the missing exit row for runs that ended without one.
+
+    Called under the lease, and only for runs that cannot still be alive: the
+    run whose expired lease this run just took over, and, when
+    ``sweep_stale``, a run older than the longest lease budget that holds no
+    lease (``other_lease_holders`` names the live holders of the other lease
+    objects). A verification rebuild passes ``sweep_stale=False``: it owns
+    only its own lease, so it closes only the run it took that lease from.
+    Best effort: a failure here is logged and never fails this run.
+    """
+    from pmax_pack.ledger import LEASE_BUDGET
+
+    clock = now_fn or _default_now
+    crashed = (getattr(lease, "crashed_run", None) or {}).get("run_id")
+    cutoff = _as_utc(clock()) - max(LEASE_BUDGET.values())
+    holders = set(other_lease_holders)
+    closed: list[str] = []
+    try:
+        for row in ledger.unfinished_runs():
+            run_id = row.get("run_id")
+            if not run_id or run_id == ctx.run_id:
+                continue
+            last = row.get("event_ts")
+            if isinstance(last, str):
+                last = datetime.fromisoformat(last)
+            stale = (
+                sweep_stale
+                and isinstance(last, datetime)
+                and _as_utc(last) < cutoff
+                and run_id not in holders
+            )
+            if run_id != crashed and not stale:
+                continue
+            ledger.run_exited(
+                run_id=run_id,
+                mode=row.get("mode"),
+                status="FAILED",
+                as_of_date=row.get("as_of_date"),
+                accounts_configured=row.get("accounts_configured") or [],
+                accounts_resolved=row.get("accounts_resolved") or [],
+                window_start=row.get("window_start"),
+                window_end=row.get("window_end"),
+                image_digest=row.get("image_digest"),
+                credential_fingerprint=row.get("credential_fingerprint"),
+                checkpoint_hash=row.get("checkpoint_hash"),
+                stage_reached=None,
+                error=f"ended without an exit row; closed by run {ctx.run_id}",
+                report_uri=None,
+                now=clock(),
+            )
+            closed.append(run_id)
+    except Exception as exc:
+        log.warning("closing unfinished runs failed: %s", redact(str(exc)))
+    if closed:
+        log.warning(
+            "closed %d run(s) that ended without an exit row: %s",
+            len(closed), ", ".join(closed),
+        )
+    return closed
 
 
 def bind_extract_stage(
@@ -447,14 +640,23 @@ def bind_load_stage(
     maximum_bytes_billed: int = DEFAULT_MAXIMUM_BYTES_BILLED,
     timeout_seconds: float = 300,
     now_fn: Callable[[], datetime] | None = None,
+    location: str = "EU",
+    lease: Any | None = None,
+    rejected_rows: dict[str, int] | None = None,
 ) -> Stage:
-    """Sweep orphan landings, flush all tables, and record load-path jobs."""
+    """Sweep orphan landings, flush all tables, and record load-path jobs.
+
+    With a lease, every raw replacement first renews it, so a run whose lease
+    was taken over replaces nothing.
+    """
 
     def _fn(ctx: RunContext) -> dict[str, int]:
         from pmax_pack.extract import close_staging
         from pmax_pack.loader import flush_staged, sweep_landing_tables
         from pmax_pack.schema import RAW_TABLES
 
+        clock = now_fn or _default_now
+        rejected: dict[str, int] = {}
         try:
             sweep_landing_tables(
                 bq_client, project=project, dataset=dataset, run_id=ctx.run_id,
@@ -465,6 +667,7 @@ def bind_load_stage(
                 project=project,
                 dataset=dataset,
                 window_start=ctx.window_start,
+                window_end=ctx.window_end,
                 specs=RAW_TABLES,
                 run_id=ctx.run_id,
                 as_of=ctx.as_of,
@@ -472,11 +675,25 @@ def bind_load_stage(
                 storage=storage,
                 maximum_bytes_billed=maximum_bytes_billed,
                 timeout_seconds=timeout_seconds,
-                now_fn=now_fn or _default_now,
+                now_fn=clock,
+                before_swap=(
+                    (lambda: lease.renew(clock())) if lease is not None else None
+                ),
+                location=location,
+                rejected=rejected,
             )
-            return {"load_path_jobs": n}
+            return {"load_path_jobs": n, "rejected_rows": rejected}
         finally:
-            close_staging(staging)
+            # Counts of tables that loaded before a later table failed stay
+            # in the report.
+            if rejected_rows is not None:
+                for table, count in rejected.items():
+                    rejected_rows[table] = rejected_rows.get(table, 0) + count
+            if not STATE.stopping:
+                close_staging(staging)
+            # else: abandoned load workers may still read the borrowed spools;
+            # the temporary files are unlinked already and go with the
+            # process.
 
     return Stage("load", _fn)
 
@@ -561,6 +778,7 @@ def bind_backfill_stage(
     plan_accounts: list[str] | None = None,
     plan: Any | None = None,
     now_fn: Callable[[], datetime] | None = None,
+    rejected_rows: dict[str, int] | None = None,
 ) -> Stage:
     """Thin backfill stage: pending monthly chunks, then checkpoints."""
 
@@ -577,22 +795,30 @@ def bind_backfill_stage(
             checkpoint_hash=ctx.checkpoint_hash,
         )
         pending_before = len(selected_plan.pending)
-        n = run_backfill(
-            config=config,
-            run_date=ctx.as_of,
-            ledger=ledger,
-            fetcher=fetcher,
-            bq_client=bq_client,
-            accounts=list(ctx.accounts_resolved),
-            plan_accounts=plan_accounts,
-            run_id=ctx.run_id,
-            loaded_at=loaded_at_fn(),
-            checkpoint_hash=ctx.checkpoint_hash,
-            plan=selected_plan,
-            lease=lease,
-            now_fn=now_fn,
-            include_entities=ctx.mode == "backfill",
-        )
+        rejected: dict[str, int] = {}
+        try:
+            n = run_backfill(
+                config=config,
+                run_date=ctx.as_of,
+                ledger=ledger,
+                fetcher=fetcher,
+                bq_client=bq_client,
+                accounts=list(ctx.accounts_resolved),
+                plan_accounts=plan_accounts,
+                run_id=ctx.run_id,
+                loaded_at=loaded_at_fn(),
+                checkpoint_hash=ctx.checkpoint_hash,
+                plan=selected_plan,
+                lease=lease,
+                now_fn=now_fn,
+                include_entities=ctx.mode == "backfill",
+                rejected=rejected,
+            )
+        finally:
+            # Chunks that loaded before a later one failed keep their counts.
+            if rejected_rows is not None:
+                for table, count in rejected.items():
+                    rejected_rows[table] = rejected_rows.get(table, 0) + count
         after = backfill_plan(
             config, ctx.as_of, ledger, accounts=selected_plan_accounts,
             checkpoint_hash=ctx.checkpoint_hash,
@@ -602,6 +828,7 @@ def bind_backfill_stage(
             "plan_accounts": selected_plan_accounts,
             "pending_before": pending_before,
             "pending_after": len(after.pending),
+            "rejected_rows": rejected,
         }
 
     return Stage("backfill", _fn)

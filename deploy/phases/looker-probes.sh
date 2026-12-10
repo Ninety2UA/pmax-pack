@@ -28,7 +28,8 @@ if reporting not in datasets or any(not re.fullmatch(r"[A-Za-z0-9_]{1,1024}", d)
 principal = f"pmax-looker@{project}.iam.gserviceaccount.com"
 started_at = datetime.now(timezone.utc).isoformat()
 request_reason = f"pmax-looker-{mode}-{uuid.uuid4().hex}"
-base = ["bq", f"--project_id={project}", "--location=EU", "--format=json",
+base = ["bq", "--headless=true", f"--project_id={project}",
+        "--location=" + os.environ["BIGQUERY_LOCATION"], "--format=json",
         "--use_gcloud_config=true", "--use_gcloud_config_cache=false", "--quiet",
         f"--request_reason={request_reason}"]
 evidence: dict = {"principal": principal, "image_ref": image,
@@ -217,8 +218,12 @@ else:
 if mode == "precheck":
     sys.exit(0)
 
-# Two results suffice to disprove 'exactly one'; --all includes hidden datasets.
-listing = ["ls", "--datasets", "--all", "--max_results=2", f"{project}:"]
+# --all includes hidden datasets. BigQuery keeps the reader's own cached query
+# results in hidden anonymous datasets (names starting with an underscore,
+# live 2026-10-12 after the first Data Studio reads); those are not grants, so
+# they are counted and ignored. The listing is wide enough that a leaked
+# dataset still shows up beside them.
+listing = ["ls", "--datasets", "--all", "--max_results=20", f"{project}:"]
 if plan:
     preview(listing)
 else:
@@ -226,13 +231,33 @@ else:
     if response.returncode:
         fail("datasets.list failed")
     try:
-        visible = [row["datasetReference"]["datasetId"] for row in json.loads(response.stdout)]
+        listed = [row["datasetReference"]["datasetId"] for row in json.loads(response.stdout)]
     except (ValueError, TypeError, KeyError):
         fail("datasets.list returned invalid data")
+    if len(listed) >= 20:
+        fail("datasets.list page is full; cannot prove exactly the reporting dataset")
+    hidden = [name for name in listed if name.startswith("_")]
+    visible = [name for name in listed if not name.startswith("_")]
     if visible != [reporting]:
         fail("datasets.list must return exactly the reporting dataset")
+    # A hidden name is set aside only when it is the reader's own anonymous
+    # dataset: described as the reader, it carries exactly one access entry,
+    # OWNER = the reader (live shape 2026-10-12). Any other hidden dataset is a
+    # grant and fails the probe.
+    for name in hidden:
+        shown = invoke(["show", "--dataset", f"{project}:{name}"])
+        if shown.returncode:
+            fail(f"hidden dataset describe failed: {name}")
+        try:
+            access = json.loads(shown.stdout).get("access")
+        except (ValueError, AttributeError):
+            fail(f"hidden dataset describe returned invalid data: {name}")
+        if access != [{"role": "OWNER", "userByEmail": principal}]:
+            fail(f"hidden dataset {name} is not the reader's anonymous dataset")
     # datasets.list is the API operation; visibility is gated by datasets.get.
-    note("datasets.list", reporting, "ALLOWED_ONLY_REPORTING")
+    note("datasets.list", reporting, "ALLOWED_ONLY_REPORTING",
+         hidden_anonymous_datasets=len(hidden))
+    print(f"Looker probe: datasets.list hidden_anonymous_datasets={len(hidden)}")
 
 queries: list[tuple[str, str, str]] = []
 for dataset in datasets:
@@ -254,7 +279,9 @@ for dataset in datasets:
     queries.append((dataset, table, route))
 
 # Exercise query-shaped permissions separately from the metadata and row APIs.
-query_flags = ["query", "--use_legacy_sql=false", "--maximum_bytes_billed=1048576"]
+# The cap is BigQuery's 10 MiB floor for the one table a SELECT probe names:
+# a smaller cap is refused for its bytes, which proves no permission.
+query_flags = ["query", "--use_legacy_sql=false", "--maximum_bytes_billed=10485760"]
 for dataset, table, route in queries:
     if route == "synthetic":
         note("tables.getData.query", dataset, "NOT_PROVABLE_EMPTY_DATASET",

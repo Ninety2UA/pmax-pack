@@ -20,6 +20,7 @@ tests/
 docs/
 plans/
 learnings/
+status-history/
 deployments/
 .github/
 AGENTS.md

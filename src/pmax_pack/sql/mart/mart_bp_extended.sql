@@ -1,28 +1,8 @@
-CREATE TABLE IF NOT EXISTS `{{ project }}.{{ marts_dataset }}.mart_bp_extended` (
-  snapshot_date DATE,
-  account_id INT64,
-  campaign_id INT64,
-  asset_group_id INT64,
-  google_parity_score FLOAT64,
-  ad_strength_action_item_count INT64,
-  action_item_clear_score FLOAT64,
-  asset_primary_status_reason_count INT64,
-  primary_status_clear_score FLOAT64,
-  covered_feed_type_count INT64,
-  feed_type_coverage_score FLOAT64,
-  text_guidelines_present BOOL,
-  text_guidelines_present_score FLOAT64,
-  extended_score FLOAT64,
-  run_id STRING
-)
-PARTITION BY snapshot_date
-CLUSTER BY account_id, campaign_id, asset_group_id;
-
-BEGIN TRANSACTION;
-DELETE FROM `{{ project }}.{{ marts_dataset }}.mart_bp_extended`
-WHERE snapshot_date = @as_of;
-
-INSERT INTO `{{ project }}.{{ marts_dataset }}.mart_bp_extended`
+-- One atomic statement replaces the run day's partition: MERGE with a
+-- constant false condition inserts every source row and deletes the
+-- target rows of @as_of, scanning only that partition.
+MERGE `{{ project }}.{{ marts_dataset }}.mart_bp_extended` AS T
+USING (
 WITH
 asset_detail AS (
   SELECT snapshot_date, account_id, campaign_id, asset_group_id,
@@ -77,6 +57,7 @@ components AS (
   LEFT JOIN asset_detail AS a
     USING (snapshot_date, account_id, campaign_id, asset_group_id)
   WHERE b.snapshot_date = @as_of
+    AND g.snapshot_date = @as_of
 )
 SELECT snapshot_date, account_id, campaign_id, asset_group_id,
   google_parity_score, ad_strength_action_item_count,
@@ -92,6 +73,9 @@ SELECT snapshot_date, account_id, campaign_id, asset_group_id,
     ),
     2
   ) AS extended_score,
-  @run_id
-FROM components;
-COMMIT TRANSACTION;
+  @run_id AS run_id
+FROM components
+) AS S
+ON FALSE
+WHEN NOT MATCHED THEN INSERT ROW
+WHEN NOT MATCHED BY SOURCE AND T.snapshot_date = @as_of THEN DELETE;

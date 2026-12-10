@@ -1,6 +1,7 @@
 """CLI skeleton tests: HANDLERS registry, redaction at dispatch, boot contract."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 from argparse import Namespace
@@ -104,7 +105,7 @@ def test_backfill_help_describes_plan_scope_and_union_write(capsys):
     assert "10-digit customer id that scopes the chunk plan" in out
 
 
-def test_c2_python3_v_boot_does_not_import_pmax_pack():
+def test_c2_python3_boot_does_not_import_pmax_pack():
     env = os.environ.copy()
     env.pop("VIRTUAL_ENV", None)
     env.pop("PYTHONPATH", None)
@@ -116,18 +117,35 @@ def test_c2_python3_v_boot_does_not_import_pmax_pack():
     env["PATH"] = os.pathsep.join(path_parts)
     py = shutil.which("python3", path=env["PATH"])
     assert py is not None
-    result = subprocess.run(
-        [py, "-v", "src/main.py"],
-        cwd=str(PRODUCT),
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
+    # The boot runs as `python3 src/main.py` would (src first on the path),
+    # then the driver prints the package modules the boot left loaded.
+    driver = (
+        "import runpy, sys\n"
+        "sys.argv = ['src/main.py', *sys.argv[1:]]\n"
+        "sys.path.insert(0, 'src')\n"
+        "code = 0\n"
+        "try:\n"
+        "    runpy.run_path('src/main.py', run_name='__main__')\n"
+        "except SystemExit as stop:\n"
+        "    code = stop.code\n"
+        "loaded = sorted(n for n in sys.modules if n.split('.')[0] == 'pmax_pack')\n"
+        "print('loaded modules: ' + ','.join(loaded))\n"
+        "sys.exit(code)\n"
     )
-    assert result.returncode == 0
+
+    def boot(*lines: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [py, "-c", "\n".join(lines) + "\n" + driver],
+            cwd=str(PRODUCT), capture_output=True, text=True, check=False, env=env,
+        )
+
+    result = boot()
+    assert result.returncode == 0, result.stderr
     assert "pMax Performance Pack" in result.stdout
-    blob = result.stdout + result.stderr
-    assert "pmax_pack" not in blob
+    assert result.stdout.splitlines()[-1] == "loaded modules: "
+    # The same probe sees the package once something imports it.
+    control = boot("import sys", "sys.path.insert(0, 'src')", "import pmax_pack")
+    assert control.stdout.splitlines()[-1] == "loaded modules: pmax_pack"
 
 
 def test_operator_run_id_is_a_sortable_correlation_suffix(monkeypatch):
@@ -235,10 +253,10 @@ def test_reporting_freshness_matches_manifest_ddl_order() -> None:
 @pytest.mark.parametrize(
     ("cohort_days", "asset_delay", "google_delay"),
     [
-        pytest.param([0, 1, 3, 5, 7, 14, 30], 1, 1, id="default"),
-        pytest.param([3, 5], 4, 3, id="starts-at-three"),
-        pytest.param([0, 3, 5], 1, 3, id="zero-and-three"),
-        pytest.param([0], 1, None, id="zero-only"),
+        # A Google lag rung is complete one day after its horizon opens.
+        pytest.param([0, 1, 3, 5, 7, 14, 30], 1, 2, id="default"),
+        pytest.param([3, 5], 4, 4, id="starts-at-three"),
+        pytest.param([0, 3, 5], 1, 4, id="zero-and-three"),
     ],
 )
 @pytest.mark.parametrize("late_days", [0, 1, None], ids=["fresh", "late", "missing"])
@@ -246,7 +264,7 @@ def test_table_metrics_freshness_uses_each_grains_counting(
     monkeypatch: pytest.MonkeyPatch,
     cohort_days: list[int],
     asset_delay: int,
-    google_delay: int | None,
+    google_delay: int,
     late_days: int | None,
 ) -> None:
     as_of = date(2026, 8, 27)
@@ -264,16 +282,13 @@ def test_table_metrics_freshness_uses_each_grains_counting(
     expected = {table: as_of for table, _ in cli._TABLE_FRESHNESS}
     expected["mart_cohort_asset"] = as_of - timedelta(days=asset_delay)
     for table in ("mart_cohort_campaign", "mart_cohort_asset_group"):
-        expected[table] = (
-            as_of - timedelta(days=google_delay)
-            if google_delay is not None else None
-        )
+        expected[table] = as_of - timedelta(days=google_delay)
     rows = [
         {
             "table_name": table,
             "row_count": 2,
             "fresh_through": (
-                (target or as_of) - timedelta(days=late_days)
+                target - timedelta(days=late_days)
                 if late_days is not None else None
             ),
         }
@@ -301,9 +316,7 @@ def test_table_metrics_freshness_uses_each_grains_counting(
     for metric, row in zip(metrics, rows, strict=True):
         assert metric.row_count == 2
         assert metric.fresh_through == row["fresh_through"]
-        assert metric.stale is (
-            late_days != 0 and expected[metric.table] is not None
-        )
+        assert metric.stale is (late_days != 0)
 
 
 @pytest.fixture
@@ -329,36 +342,6 @@ def _render_collected_report(config: Config, ctx: SimpleNamespace, **overrides):
     return build_report(cli._report_source(
         config=config, ctx=ctx, sql_files_resolved=1, **collected,
     ))
-
-
-@pytest.mark.parametrize("cohort_days", [[0], [0, 1]])
-@pytest.mark.parametrize("row_count", [0, 2])
-def test_google_freshness_report_names_missing_positive_rung(
-    monkeypatch: pytest.MonkeyPatch, collector_context,
-    cohort_days: list[int], row_count: int,
-) -> None:
-    config, ctx = collector_context
-    config.cohort_days = cohort_days
-    monkeypatch.setattr(cli, "_query_rows", lambda client, sql, *args, **kwargs: []
-                        if f".{config.datasets.reporting}." in sql else [
-        {"table_name": f"mart_cohort_{grain}", "row_count": row_count,
-         "fresh_through": date(2026, 8, 26)}
-        for grain in ("asset", "asset_group", "campaign")
-    ])
-    tables = cli._table_metrics(object(), config, ctx)
-    report = _render_collected_report(config, ctx, tables=tables)
-    note = "no configured expectation (ladder has no positive rung)"
-    for grain in ("asset_group", "campaign"):
-        line = next(line for line in report.markdown.splitlines()
-                    if line.startswith(f"| mart_cohort_{grain} |"))
-        if cohort_days == [0]:
-            assert f"| {note} | INFO |" in line
-        else:
-            assert note not in line
-            assert "| 2026-08-26 |" in line
-    asset_line = next(line for line in report.markdown.splitlines()
-                      if line.startswith("| mart_cohort_asset |"))
-    assert note not in asset_line
 
 
 @pytest.mark.parametrize("cohort_days", [[1, 3, 7, 14, 30], [0, 3, 5, 7, 14, 30]])
@@ -415,6 +398,16 @@ def test_stale_collector_excludes_unavailable_cells(
                     [ctx.as_of, day, reason, provenance],
                 )
 
+        for grain in ("campaign", "asset_group", "asset"):
+            # The grain columns the gap examples now carry.
+            for column, kind in (
+                ("field_type", "VARCHAR"), ("ad_network_type", "VARCHAR"),
+                ("conversion_action_id", "BIGINT"),
+            ):
+                connection.execute(
+                    f"ALTER TABLE mart_cohort_{grain} ADD COLUMN {column} {kind}"
+                )
+
         def query_rows(client, sql, params, **kwargs):
             if not sql.startswith("WITH cells AS"):
                 return []
@@ -452,7 +445,7 @@ def test_backfill_runtime_keeps_resolved_union_and_records_plan_account(monkeypa
         date(2026, 8, 26),
     )
     assert deps.bootstrap_error is None
-    assert deps.resolved == [account_a, account_b]
+    assert deps.resolve().resolved == [account_a, account_b]
     assert deps.plan_account == account_a
 
 
@@ -469,8 +462,10 @@ def test_backfill_runtime_rejects_unresolved_requested_account(monkeypatch):
         Namespace(command="backfill", account=missing),
         date(2026, 8, 26),
     )
-    assert deps.resolved == []
-    assert missing in str(deps.bootstrap_error)
+    # Resolution is deferred until the lease is held, then refuses.
+    assert deps.bootstrap_error is None
+    with pytest.raises(ValueError, match=missing):
+        deps.resolve()
 
 
 def test_frozen_chunks_queried_once_per_run_per_account(monkeypatch):
@@ -584,7 +579,7 @@ def _environment_pipeline_harness(
         "_manifest_stages",
         lambda manifest: {
             name: SimpleNamespace(steps=())
-            for name in ("score", "lag", "cohort", "validate", "publish")
+            for name in ("build", "validate", "publish")
         },
     )
 
@@ -614,6 +609,9 @@ def _environment_pipeline_harness(
 
     def run_mode(mode, stages, ctx, ledger, lease, **kwargs):
         run_calls.append({"lease": lease, "ctx": ctx, **kwargs})
+        # The queries that used to run before the lease run here, after it.
+        if kwargs.get("prepare") is not None:
+            kwargs["prepare"](ctx)
         stages["report"].fn(ctx)
         return "SUCCESS"
 
@@ -654,7 +652,7 @@ def test_environment_pipeline_carries_reporting_window_into_rendering(
     ctx = harness.run_calls[0]["ctx"]
     assert ctx.window_start == date(2026, 5, 29)
     manifest = load_manifest(cli._MANIFEST_PATH)
-    step = next(step for step in manifest.steps if step.name == "build_stg_volume_campaign")
+    step = next(step for step in manifest.steps if step.name == "build_int_performance_campaign")
     assert "INTERVAL 90 DAY" in render(step, harness.config, ctx)
 
 
@@ -673,7 +671,8 @@ def test_window_derivation_error_uses_handled_failure_report(monkeypatch):
     assert cli._run_environment_pipeline(Namespace(command="rebuild")) == 1
     assert harness.reports == ["window derivation failed"]
     assert harness.ledger_instances[0].exits[-1]["status"] == "FAILED"
-    assert harness.run_calls == []
+    # The derivation runs after the lease, inside the run.
+    assert len(harness.run_calls) == 1
 
     assert harness.report_states[0].window.observation_days == (
         max(harness.config.cohort_days) + 1 + harness.config.restatement_margin_days
@@ -779,6 +778,7 @@ def test_cli_observe_closure_passes_run_snapshot_date(monkeypatch):
     monkeypatch.setattr("pmax_pack.pipeline.bind_observe_stage", capture_observe)
 
     def run_mode(mode, stages, ctx, ledger, lease, **kwargs):
+        kwargs["prepare"](ctx)
         stages["observe"].fn(ctx)
         stages["report"].fn(ctx)
         return "SUCCESS"
@@ -801,7 +801,8 @@ def test_prelease_pending_read_failure_writes_fail_report_and_failed_exit(
     assert cli.main(["run"]) == 1
     assert harness.reports == ["pending read failed"]
     assert harness.ledger_instances[0].exits[-1]["status"] == "FAILED"
-    assert harness.run_calls == []
+    # The checkpoint read runs after the lease, inside the run.
+    assert len(harness.run_calls) == 1
 
 
 def test_prelease_pending_read_failure_persists_fail_report_and_linked_exit(
@@ -864,7 +865,8 @@ def test_prelease_pending_read_failure_persists_fail_report_and_linked_exit(
         (["2026-08"], "run", False),
         (["2026-08"], "1", False),
         (["2026-08"], "", False),
-        ([], "first_run", False),
+        # The marker alone selects the budget; the plan is read under it.
+        ([], "first_run", True),
     ],
 )
 def test_environment_pipeline_selects_first_run_budget_only_with_deadline_marker(
@@ -939,7 +941,7 @@ def test_environment_pipeline_scopes_backfill_plan_to_requested_account(
 
 
 def test_cli_constructs_one_lease_shared_by_run_mode_and_backfill_binder(monkeypatch):
-    """Round-2 confirmation M2: the harness's shared sentinel could not see a
+    """The harness's shared sentinel could not see a
     second Lease() handed only to the binder; a recording factory can."""
     harness = _environment_pipeline_harness(monkeypatch, pending=["2026-08"])
     instances: list[object] = []
@@ -1011,6 +1013,8 @@ def test_cli_explicit_load_and_backfill_clock_wiring(monkeypatch):
     assert captured["maximum_bytes_billed"] == DEFAULT_MAXIMUM_BYTES_BILLED
     assert captured["timeout_seconds"] == DEFAULT_LOAD_TIMEOUT_SECONDS
     assert captured["now_fn"] is clock
+    # The nightly load checks the run's own lease before replacing raw.
+    assert captured["lease"] is harness.run_calls[0]["lease"]
     assert harness.bound["now_fn"] is clock
     assert harness.bound["loaded_at_fn"] is clock
     assert harness.run_calls[0]["now_fn"] is clock
@@ -1037,7 +1041,7 @@ def test_rebuild_future_window_start_refused(monkeypatch):
 @pytest.fixture
 def checkpoint_stage_table(bq_client, monkeypatch):
     """Execute reset SQL and lifecycle stage inserts in the same local table."""
-    from test_ledger import CheckpointBQ
+    from fakes import CheckpointBQ
 
     sql_client = CheckpointBQ()
     record_insert = bq_client.insert_rows_json
@@ -1083,10 +1087,9 @@ def test_checkpoint_reset_cli_takes_lease_and_targets_one_chunk(
     monkeypatch.setattr(Ledger, "reset_checkpoint", reset_under_lease)
     assert cli.main(["checkpoint", "reset", "--account", config.accounts[0],
                      "--chunk", "2026-07"]) == 0
-    sql = next(sql for sql in bq_client.queries if "DELETE FROM" in sql)
-    assert "load_checkpoints" in sql
-    assert "checkpoint_reset" in sql
-    assert "WHERE account_id = @account_id" in sql and "chunk = @chunk" in sql
+    # The reset runs in DuckDB here (its stage row is read below); which
+    # checkpoint rows it deletes is run in
+    # test_checkpoint_reset_deletes_all_hashes_for_only_one_account_chunk.
     assert not storage_client.store.get("lease.json")
 
     cfg = next(cfg for sql, cfg in zip(bq_client.queries, bq_client.job_configs)
@@ -1246,3 +1249,192 @@ def test_runtime_ledger_receives_env_and_run_id(monkeypatch):
     assert cli.main(["run"]) == 0
     assert captured["env"] == "verify"
     assert captured["run_id"] == harness.run_calls[0]["ctx"].run_id
+
+
+
+def test_load_stage_and_loader_use_the_configured_bigquery_location(monkeypatch):
+    """The nightly load creates its dataset in the configured location."""
+    from dataclasses import replace
+
+    from pmax_pack.loader import flush_staged
+
+    config = _runtime_config(["1234567890"])
+    config = replace(
+        config, deployment=replace(config.deployment, bigquery_location="US"),
+    )
+    _environment_pipeline_harness(monkeypatch, runtime_config=config)
+    captured = {}
+
+    def bind_load(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(fn=lambda ctx: None)
+
+    monkeypatch.setattr("pmax_pack.pipeline.bind_load_stage", bind_load)
+    assert cli.main(["run"]) == 0
+    assert captured["location"] == "US"
+
+    locations = []
+    monkeypatch.setattr(
+        "pmax_pack.loader.ensure_dataset",
+        lambda client, project, dataset, location: locations.append(location)
+        or (_ for _ in ()).throw(RuntimeError("stop after the dataset")),
+    )
+    with pytest.raises(RuntimeError, match="stop after the dataset"):
+        flush_staged(
+            object(), {("volume_campaign", date(2026, 8, 26)): []},
+            project="example-project", dataset="pmax_raw",
+            window_start=date(2026, 8, 1), as_of=date(2026, 8, 26),
+            storage="window", location="US",
+        )
+    assert locations == ["US"]
+
+
+def _success_lines(text: str) -> list[dict]:
+    lines = []
+    for line in text.splitlines():
+        if line.startswith("{"):
+            payload = json.loads(line)
+            if payload.get("event") == "pmax_daily_run_success":
+                lines.append(payload)
+    return lines
+
+
+def test_daily_success_line_is_one_bare_json_line_after_the_linked_exit(
+    monkeypatch, capsys,
+):
+    """A daily run on its default date writes exactly one structured line,
+    after the linked SUCCESS row with its report link is in the ledger."""
+    import json as json_module
+
+    monkeypatch.delenv("PMAX_AS_OF", raising=False)
+    harness = _environment_pipeline_harness(monkeypatch)
+    exits_when_emitted: list[list[dict]] = []
+    original_emit = cli._emit_daily_success
+
+    def recording_emit(ctx):
+        exits_when_emitted.append(list(harness.ledger_instances[0].exits))
+        original_emit(ctx)
+
+    monkeypatch.setattr(cli, "_emit_daily_success", recording_emit)
+    assert cli.main(["run"]) == 0
+    out = capsys.readouterr().out
+    payload_lines = [line for line in out.splitlines() if "pmax_daily_run_success" in line]
+    assert len(payload_lines) == 1
+    line = payload_lines[0]
+    payload = json_module.loads(line)
+    assert line == json_module.dumps(payload)
+    ctx = harness.run_calls[0]["ctx"]
+    assert payload == {
+        "severity": "INFO",
+        "event": "pmax_daily_run_success",
+        "mode": "run",
+        "as_of": ctx.as_of.isoformat(),
+        "run_id": ctx.run_id,
+        "message": "pmax daily run succeeded",
+    }
+    (exits,) = exits_when_emitted
+    assert exits[-1]["status"] == "SUCCESS"
+    assert exits[-1]["report_uri"] == "gs://report-bucket/reports/run.md"
+
+
+def test_daily_success_line_survives_installed_redaction_untouched(monkeypatch, capfd):
+    """The line bypasses logging, so no handler or redaction wraps it."""
+    from pmax_pack.redact import install_redaction
+
+    install_redaction()
+    ctx = SimpleNamespace(as_of=date(2026, 8, 27), run_id="run-2026-08-27-x")
+    cli._emit_daily_success(ctx)
+    out, err = capfd.readouterr()
+    assert out == (
+        '{"severity": "INFO", "event": "pmax_daily_run_success", "mode": "run", '
+        '"as_of": "2026-08-27", "run_id": "run-2026-08-27-x", '
+        '"message": "pmax daily run succeeded"}\n'
+    )
+    assert "pmax_daily_run_success" not in err
+
+
+@pytest.mark.parametrize("case", ["older_date", "rebuild", "dry_run", "failed", "report_fail"])
+def test_daily_success_line_is_not_written_outside_a_successful_default_day_run(
+    monkeypatch, capsys, case,
+):
+    """Never on a failure, a rebuild, a dry run or an explicitly older date."""
+    monkeypatch.delenv("PMAX_AS_OF", raising=False)
+    if case == "older_date":
+        monkeypatch.setenv("PMAX_AS_OF", "2026-08-27")
+    harness = _environment_pipeline_harness(monkeypatch)
+    argv = ["run"]
+    if case == "rebuild":
+        argv = ["rebuild", "--as-of", datetime.now(timezone.utc).date().isoformat(),
+                "--target-dataset", "pmax_marts_verify"]
+    if case == "dry_run":
+        argv = ["rebuild", "--as-of", datetime.now(timezone.utc).date().isoformat(),
+                "--target-dataset", "pmax_marts_verify", "--dry-run"]
+    if case == "failed":
+        def failing_run_mode(mode, stages, ctx, ledger, lease, **kwargs):
+            raise RuntimeError("stage failed")
+
+        monkeypatch.setattr("pmax_pack.pipeline.run_mode", failing_run_mode)
+    if case == "report_fail":
+        def failing_report(**kwargs):
+            kwargs["state"].report = SimpleNamespace(exit_code=1, status="FAIL")
+            kwargs["state"].report_uri = "gs://report-bucket/reports/run.md"
+
+        monkeypatch.setattr(cli, "_write_runtime_report", failing_report)
+    cli.main(argv)
+    assert _success_lines(capsys.readouterr().out) == []
+    assert harness is not None
+
+
+def test_daily_success_line_is_not_written_for_a_skipped_run(
+    monkeypatch, bq_client, storage_client, capsys,
+):
+    """A run that finds the lease held exits 0 but writes no success line."""
+    from pmax_pack.ledger import Lease
+    from test_cli_modes import _runtime_harness
+
+    _runtime_harness(monkeypatch, bq_client, storage_client)
+    monkeypatch.delenv("PMAX_AS_OF", raising=False)
+    assert Lease(storage_client, "report-bucket", "lease.json").acquire(
+        "holder", "run", datetime.now(timezone.utc),
+    )
+    assert cli.main(["run"]) == 0
+    assert _success_lines(capsys.readouterr().out) == []
+
+
+def test_a_narrow_rebuild_window_is_refused_before_it_can_publish():
+    """Publish replaces the whole reporting window, so a --window-start
+    inside it would republish days it never rebuilt."""
+    config = _runtime_config(["1234567890"])
+    as_of = date(2026, 8, 27)
+    nightly = as_of - timedelta(days=config.reporting_window_days)
+    with pytest.raises(ValueError, match="publish stage replaces the whole reporting window"):
+        cli._transform_window_start(config, as_of, as_of)
+    with pytest.raises(ValueError, match=nightly.isoformat()):
+        cli._transform_window_start(config, as_of, nightly + timedelta(days=1))
+    assert cli._transform_window_start(config, as_of, nightly) == nightly
+
+
+def test_the_bigquery_client_keeps_a_connection_for_every_worker():
+    """The widest pool is 24 workers on one client; the default requests
+    adapter keeps 10 connections and would reopen the rest on every burst."""
+    from pmax_pack import cli
+    from pmax_pack.runner import DEFAULT_MAX_WORKERS
+
+    class Session:
+        def __init__(self):
+            self.mounted = {}
+
+        def mount(self, prefix, adapter):
+            self.mounted[prefix] = adapter
+
+    token_session = Session()
+    session = Session()
+    session._auth_request = type("Request", (), {"session": token_session})()
+    client = type("Client", (), {"_http": session})()
+    cli._widen_http_pool(client)
+    assert cli.BIGQUERY_HTTP_POOL_SIZE >= DEFAULT_MAX_WORKERS
+    for target in (session, token_session):
+        adapter = target.mounted["https://"]
+        assert adapter._pool_maxsize == cli.BIGQUERY_HTTP_POOL_SIZE
+        assert adapter._pool_connections == cli.BIGQUERY_HTTP_POOL_SIZE
+    cli._widen_http_pool(object())  # a client without sessions is left alone

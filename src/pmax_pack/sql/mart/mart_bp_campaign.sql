@@ -1,35 +1,8 @@
-CREATE TABLE IF NOT EXISTS `{{ project }}.{{ marts_dataset }}.mart_bp_campaign` (
-  snapshot_date DATE,
-  account_id INT64,
-  campaign_id INT64,
-  campaign_name STRING,
-  campaign_status STRING,
-  url_expansion_opt_out BOOL,
-  url_expansion_known BOOL,
-  url_expansion_score FLOAT64,
-  audience_signals_count INT64,
-  asset_group_count INT64,
-  audience_signals_score FLOAT64,
-  sitelink_count INT64,
-  missing_sitelinks INT64,
-  sitelink_score FLOAT64,
-  positive_geo_target_type STRING,
-  negative_geo_target_type STRING,
-  positive_geo_target_type_configured_good STRING,
-  negative_geo_target_type_configured_good STRING,
-  geo_target_score FLOAT64,
-  campaign_bp_score FLOAT64,
-  url_expansion_parity_mode STRING,
-  run_id STRING
-)
-PARTITION BY snapshot_date
-CLUSTER BY account_id, campaign_id;
-
-BEGIN TRANSACTION;
-DELETE FROM `{{ project }}.{{ marts_dataset }}.mart_bp_campaign`
-WHERE snapshot_date = @as_of;
-
-INSERT INTO `{{ project }}.{{ marts_dataset }}.mart_bp_campaign`
+-- One atomic statement replaces the run day's partition: MERGE with a
+-- constant false condition inserts every source row and deletes the
+-- target rows of @as_of, scanning only that partition.
+MERGE `{{ project }}.{{ marts_dataset }}.mart_bp_campaign` AS T
+USING (
 WITH
 asset_group_counts AS (
   SELECT a.account_id, a.campaign_id,
@@ -38,6 +11,7 @@ asset_group_counts AS (
   JOIN `{{ project }}.{{ marts_dataset }}.mart_entities_asset_group` AS g
     USING (snapshot_date, account_id, campaign_id, asset_group_id)
   WHERE a.snapshot_date = @as_of
+    AND g.snapshot_date = @as_of
     AND a.status = 'ENABLED'
     AND a.source = 'ADVERTISER'
     AND NOT COALESCE(a.inferred_removed, FALSE)
@@ -161,6 +135,9 @@ SELECT snapshot_date, account_id, campaign_id, campaign_name, campaign_status,
     'KNOWN',
     'PARITY_NEUTRAL_UNKNOWN'
   ) AS url_expansion_parity_mode,
-  @run_id
-FROM scored;
-COMMIT TRANSACTION;
+  @run_id AS run_id
+FROM scored
+) AS S
+ON FALSE
+WHEN NOT MATCHED THEN INSERT ROW
+WHEN NOT MATCHED BY SOURCE AND T.snapshot_date = @as_of THEN DELETE;

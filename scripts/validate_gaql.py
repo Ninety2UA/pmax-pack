@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import operator
+import re
 import sys
 from pathlib import Path
 
@@ -159,6 +160,22 @@ def validate_query(path: Path, api_version: str, client: BaseClient) -> list[str
             if first and first not in resource_attrs:
                 errors.append(
                     f"{path.name}: field {field} is not an attribute of {resource}"
+                )
+    # Fields after FROM (WHERE, ORDER BY) are checked like SELECT fields,
+    # so a mistyped or non-joinable filter field fails offline too.
+    query_text = getattr(spec, "query_text", "") or ""
+    tail = re.split(rf"\bFROM\s+{re.escape(resource)}\b", query_text, maxsplit=1,
+                    flags=re.IGNORECASE)
+    if len(tail) == 2:
+        # Quoted literals and -- comments carry no field names.
+        clause = re.sub(r"'[^']*'|\"[^\"]*\"|--[^\n]*", "''", tail[1])
+        for field in sorted(set(re.findall(r"\b[a-z_]+(?:\.[a-z_0-9]+)+\b", clause))):
+            lookup = field.replace(".type_", ".type") if field.endswith(".type_") else field
+            if not _is_field(lookup, client) and not _is_field(field, client):
+                errors.append(f"{path.name}: unknown filter field {field}")
+            elif _field_root(field) not in allowed:
+                errors.append(
+                    f"{path.name}: filter field {field} is not selectable FROM {resource}"
                 )
     field_set = {f.replace(".type_", ".type") for f in fields}
     if field_set & VOLUME_METRICS and field_set & CONV_SEGMENTS:

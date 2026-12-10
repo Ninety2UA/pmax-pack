@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 from itertools import chain, islice
+import logging
 import re
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -69,6 +70,20 @@ def retention_check(drift: Sequence[str]) -> CheckResult | None:
         return None
     return CheckResult(
         name="retention_drift", severity=SOFT, passed=False,
+        observed=len(drift), expected=0, detail="; ".join(drift),
+    )
+
+
+def retention_history_loss_check(drift: Sequence[str]) -> CheckResult | None:
+    """Drift that deletes history, as its own check.
+
+    SOFT, as KTD5 settles for every runtime retention check; making it HARD
+    or letting apply clear it needs a ruling on KTD5.
+    """
+    if not drift:
+        return None
+    return CheckResult(
+        name="retention_history_loss", severity=SOFT, passed=False,
         observed=len(drift), expected=0, detail="; ".join(drift),
     )
 
@@ -142,7 +157,9 @@ class AssetParticipationRatio:
 
 @dataclass(frozen=True)
 class ParityRun:
-    run_date: date
+    """Latest recorded parity outcome; result is PASS, FAIL or UNREADABLE."""
+
+    run_date: date | None
     result: str
     image_digest: str
     query_hash: str
@@ -261,8 +278,12 @@ def _decision(source: ReportInput) -> tuple[str, list[str], list[str]]:
 
     if source.parity is None:
         warnings.append("no parity result is recorded; parity status is stale")
-    elif _parity_stale(source):
-        warnings.append("most recent parity result is stale")
+    else:
+        if _parity_stale(source):
+            warnings.append("most recent parity result is stale")
+        if source.parity.result != "PASS":
+            # A FAIL (or unreadable) parity result warns even when current.
+            warnings.append(f"most recent parity result is {source.parity.result}")
     status = "FAIL" if hard else "PASS"
     return status, hard, warnings
 
@@ -313,6 +334,10 @@ def _budget_lines(budget: Mapping[str, Any] | None) -> list[str]:
         f"- Load-path jobs: {_count(values.get('load_path_jobs'))}",
         f"- Total jobs: {_count(values.get('total_jobs'))} (submissions)",
         f"- Rows loaded: {_count(values.get('rows_loaded'))}",
+        f"- Bytes billed: {_count(values.get('bytes_billed'))} "
+        f"(from {_count(values.get('measured_jobs'))} finished query jobs)",
+        f"- Child jobs: {_count(values.get('child_jobs'))} "
+        "(statements of multi-statement jobs; not in Total jobs)",
         _BODY_LINE_COUNT + " (informational target: <2,000 lines)",
         "",
         "| Stage | Seconds | Jobs |",
@@ -323,6 +348,23 @@ def _budget_lines(budget: Mapping[str, Any] | None) -> list[str]:
             for stage in dict.fromkeys(chain(seconds, jobs))
         ),
         *([] if seconds or jobs else ["| unavailable | unavailable | unavailable |"]),
+        *_billing_lines(values.get("stage_billing")),
+    ]
+
+
+def _billing_lines(billing: Mapping[str, Any] | None) -> list[str]:
+    """Billed bytes and child jobs per stage, after the stage table."""
+    rows = billing or {}
+    return [
+        "",
+        "| Stage | Bytes billed | Child jobs | Measured jobs |",
+        "|---|---:|---:|---:|",
+        *(
+            f"| {_inline(stage)} | {_count(item.get('bytes_billed'))} | "
+            f"{_count(item.get('child_jobs'))} | {_count(item.get('measured_jobs'))} |"
+            for stage, item in rows.items()
+        ),
+        *([] if rows else ["| unavailable | unavailable | unavailable | unavailable |"]),
     ]
 
 
@@ -497,7 +539,7 @@ def _render(
         parity_status = "STALE" if _parity_stale(source) else "CURRENT"
         lines.extend(
             [
-                f"- Date: {source.parity.run_date.isoformat()}",
+                f"- Date: {_text(source.parity.run_date)}",
                 f"- Result: {_inline(source.parity.result)}",
                 f"- Binding: {parity_status}",
             ]
@@ -532,6 +574,52 @@ def build_report(source: ReportInput) -> ValidationReport:
     )
 
 
+def hard_failures(source: ReportInput) -> list[str]:
+    """The hard-failure lines the report renders, for the linked ledger row."""
+    return _decision(source)[1]
+
+
+_RUN_ID_LINE = re.compile(r"^- Run ID: `([^`]*)`", re.MULTILINE)
+
+
+def _publish_latest(latest: Any, report: ValidationReport) -> None:
+    """Replace latest.md unless a later run already owns it.
+
+    The write carries the generation read just before it, so a concurrent
+    writer makes it fail instead of being overwritten, and the run-order
+    check keeps a slower, older run from replacing a newer run's report.
+    """
+    from google.api_core.exceptions import NotFound, PreconditionFailed
+
+    for _attempt in range(3):
+        try:
+            latest.reload()
+            generation = latest.generation
+            # Read the body of exactly that generation; metadata and data
+            # are separate requests and could otherwise diverge.
+            current = latest.download_as_text(if_generation_match=generation)
+        except NotFound:
+            generation, current = 0, None
+        except PreconditionFailed:
+            continue
+        if current is not None:
+            match = _RUN_ID_LINE.search(current)
+            if match is not None and match.group(1) > report.run_id:
+                return
+        try:
+            latest.upload_from_string(
+                report.markdown, content_type="text/markdown",
+                if_generation_match=generation,
+            )
+            return
+        except PreconditionFailed:
+            continue
+    logging.getLogger(__name__).warning(
+        "latest.md not replaced for run %s: it changed under every attempt",
+        report.run_id,
+    )
+
+
 def checks_from_rows(rows: Iterable[Mapping[str, Any]]) -> list[CheckResult]:
     """Convert ledger assertion query rows into report checks."""
     return [CheckResult.from_row(row) for row in rows]
@@ -539,27 +627,31 @@ def checks_from_rows(rows: Iterable[Mapping[str, Any]]) -> list[CheckResult]:
 
 def write_report(
     storage_client: Any, bucket: str, report: ValidationReport,
-    *, previous_markdown: str | None = None,
+    *, previous_markdown: str | None = None, update_latest: bool = True,
 ) -> str:
     """Publish a run, or refresh its budget without replacing a newer latest.
 
-    Initial publication runs under the lease. A post-lease budget refresh
+    Initial publication replaces latest only when no later run owns it and
+    the generation it read is still current. A post-lease budget refresh
     replaces latest only when its previous body and storage generation match.
+    ``update_latest=False`` uploads only the per-run object: a run that never
+    held the lease, lost it or was terminated does not speak for the day.
     """
     from google.api_core.exceptions import NotFound, PreconditionFailed
 
     primary = storage_client.bucket(bucket).blob(report.object_name)
     primary.upload_from_string(report.markdown, content_type="text/markdown")
-    if report.mode == "run" and report.status != "SKIPPED":
+    if update_latest and report.mode == "run" and report.status != "SKIPPED":
         latest_name = f"reports/{report.deployment}/latest.md"
         latest = storage_client.bucket(bucket).blob(latest_name)
         if previous_markdown is None:
-            latest.upload_from_string(report.markdown, content_type="text/markdown")
+            _publish_latest(latest, report)
         else:
             try:
                 latest.reload()
                 generation = latest.generation
-                if latest.download_as_text() == previous_markdown:
+                current = latest.download_as_text(if_generation_match=generation)
+                if current == previous_markdown:
                     latest.upload_from_string(
                         report.markdown, content_type="text/markdown",
                         if_generation_match=generation,

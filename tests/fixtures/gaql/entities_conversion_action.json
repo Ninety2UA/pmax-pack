@@ -8,6 +8,7 @@
     "conversion_action_type": "WEBPAGE",
     "counting_type": "ONE_PER_CLICK",
     "include_in_conversions_metric": true,
+    "primary_for_goal": true,
     "status": "ENABLED",
     "view_through_lookback_window_days": 1
   }

@@ -12,16 +12,18 @@ the complete partition and clustering contract.
 | Layer | Dataset | Reader and purpose |
 |---|---|---|
 | Landed facts and snapshots | `pmax_raw` | Runtime and operator; source records, extraction lineage, and append-only observations. |
-| Staging and intermediate tables | `pmax_marts` | Runtime and operator; deduplication, as-of entity joins, windows, and cohort cells. |
+| Intermediate tables | `pmax_marts` | Runtime and operator; latest-row reads of raw, as-of entity joins, windows, and cohort cells. |
 | Additive marts | `pmax_marts` | Runtime and operator; performance, best-practice scores, and cohorts. |
 | Published tables | `pmax_reporting` | Dedicated Looker reader; eight tables containing the last validated reporting window. |
 | Run evidence | `pmax_ops` | Runtime and operator; runs, stages, checkpoints, and checks. |
 
 These are the default dataset identifiers; a deployment can override them.
 Marts do not require a partition filter. Runtime query jobs carry a bytes cap.
-The rendered-manifest partition lint is advisory for its documented warnings,
-and it does not inspect SQL embedded in Python, so a query outside that
-manifest needs its own review of partition predicates.
+The partition lint is advisory for its documented warnings. It reads the
+rendered manifest and the SQL that the Python modules build, and only a lower
+bound on the partition column counts: `<= @as_of` alone still reads every
+older partition. Each known unbounded read is listed with its reason, and a
+new one fails the warning pin.
 
 Use the [Looker guide](looker.md) to connect a report and the
 [storage guide](storage.md) to choose retention. The schema and ratio contracts
@@ -31,7 +33,7 @@ below explain what those readers may safely aggregate.
 
 ## Query families
 
-The [extractor's query catalog](../src/pmax_pack/extract.py) groups the 17
+The [extractor's query catalog](../src/pmax_pack/extract.py) groups the 16
 Google Ads Query Language (GAQL) queries into four families. The filenames
 below are in the shipped [queries directory](../src/pmax_pack/queries/).
 
@@ -40,7 +42,7 @@ below are in the shipped [queries directory](../src/pmax_pack/queries/).
 | A | Volume facts by click date and network at campaign, asset-group and asset-link grain: impressions, clicks, cost, and aggregate conversion counts and values. | `volume_campaign.sql`, `volume_asset_group.sql`, `volume_asset.sql` |
 | B | Conversion counts and values split by conversion action, click date and network at campaign, asset-group and asset-link grain. These queries do not select cost, clicks or impressions. | `conv_campaign.sql`, `conv_asset_group.sql`, `conv_asset.sql` |
 | C | Conversion counts and values split by conversion action and lag bucket, click date and network at campaign and asset-group grain. | `lag_campaign.sql`, `lag_asset_group.sql` |
-| D | Entity and configuration snapshots: campaigns, asset groups and links, asset details, signals, campaign/customer asset links, conversion actions and customer settings. | `entities_campaign.sql`, `entities_asset_group.sql`, `entities_asset_group_asset.sql`, `entities_asset.sql`, `entities_asset_group_signal.sql`, `entities_campaign_asset.sql`, `entities_customer_asset.sql`, `entities_conversion_action.sql`, `entities_customer.sql` |
+| D | Entity and configuration snapshots: campaigns, asset groups and links, asset details, signals, campaign/customer asset links, conversion actions and customer settings. | `entities_campaign.sql`, `entities_asset_group.sql`, `entities_asset_group_asset.sql` (feeds both `entities_asset_group_asset` and `entities_asset`), `entities_asset_group_signal.sql`, `entities_campaign_asset.sql`, `entities_customer_asset.sql`, `entities_conversion_action.sql`, `entities_customer.sql` |
 
 Families A, B and C query a date range. Family D reads current entity settings
 for the run's snapshot rather than backdating them into historical chunks.
@@ -50,9 +52,11 @@ for the run's snapshot rather than backdating them into historical chunks.
 - A click-keyed step replaces the inclusive window from
   `@as_of - window_days` through `@as_of` in one transaction per manifest
   step (usually one table). Entity snapshot steps replace only the
-  `snapshot_date = @as_of` partition. Views
+  `snapshot_date = @as_of` partition, with one `MERGE ... ON FALSE` statement
+  that deletes that partition's rows and inserts the new ones atomically, so
+  a reader never sees the day half replaced. Views
   and DDL remain unparameterized.
-- Raw and staging money remains `INT64` micros. Published `network_cost` and
+- Raw and intermediate money remains `INT64` micros. Published `network_cost` and
   `budget_amount` are `NUMERIC` currency amounts derived by dividing micros by
   1,000,000. `currency_code` states the account currency.
 - Performance marts use `metric_basis`. `NETWORK` rows populate only the
@@ -67,7 +71,10 @@ for the run's snapshot rather than backdating them into historical chunks.
 - Entity attributes join to a click day using the most recent complete
   snapshot on or before that day. Click days before the first complete
   snapshot use the first snapshot and set `attribute_provenance` to
-  `assumed-current`.
+  `assumed-current`. Conversion-action settings (window, inclusion flag,
+  type) skip tombstones and snapshots taken after the run's `as_of`: a removed
+  action keeps its last observed settings, and a rebuild never reads a later
+  snapshot.
 - Per-day `int_entities_*` tables store observed rows and inferred tombstones.
   Their seen-bound columns stay null. Seven internal helper views in
   `pmax_marts`, the derived current-value views named `v_int_entities_*`,
@@ -86,8 +93,12 @@ for the run's snapshot rather than backdating them into historical chunks.
   The schema retains the field as a nullable boolean; the production model
   does not derive a replacement value.
 - The pack never sums asset rows to campaign totals. For dashboard campaign
-  totals use `pmax_reporting.campaign_truth`, which is sourced from
-  `mart_campaign_truth`.
+  totals use `pmax_reporting.campaign_truth`, which publishes the `NETWORK`
+  rows of `mart_performance_campaign`. `pmax_reporting.asset_performance`
+  publishes from `mart_performance_asset`. The two former copy marts,
+  `mart_campaign_truth` and `mart_asset_performance`, held the same rows and
+  are no longer built since v2.2.0; an existing table stays in `pmax_marts`
+  until the operator removes it.
 
 Changing a partition or clustering specification requires a migration that
 drops and recreates the affected `pmax_marts` table, because the runtime's
@@ -97,7 +108,7 @@ BigQuery sets a table's partitioning strategy when the table is created
 Do not use `CREATE OR REPLACE` to change either specification.
 
 The manifest records per-step clustering metadata as a scheduling and review
-simplification. A step that creates several physical staging or intermediate
+simplification. A step that creates several physical intermediate
 tables declares the shared leading keys there, while each table's SQL DDL
 states its complete clustering list.
 
@@ -115,10 +126,17 @@ The pack extracts no goal resources, so it cannot tell whether a
 custom goal or a standard goal switched off caused an observed membership.
 
 Keep this definition separate from the window resolver. To size the PRIMARY
-ladder, `int_lookback_windows` accepts a true legacy flag or nonzero family B/C
-Conversions as evidence that an action may contribute, then selects the
-longest contributing window. It does not use that flag to rewrite Google's
-conversion values. Performance `NETWORK` rows hold Google's aggregate
+ladder, `int_lookback_windows` accepts a true legacy flag or a nonzero family
+B/C count or value (at campaign grain, or at asset-group grain where the
+campaign tables hold no row of the action) as evidence that an action may
+contribute, then selects the
+longest contributing window. On a click date without a contributing action it
+reads the settings snapshot instead: actions `ENABLED` on that snapshot with
+the legacy flag, `primary_for_goal`
+([goals overview](https://developers.google.com/google-ads/api/docs/conversions/goals/overview)),
+or a primary count or value seen in the rebuilt window. The evidence part stays
+because custom conversion goals ignore `primary_for_goal`. The resolver does
+not use either flag to rewrite Google's conversion values. Performance `NETWORK` rows hold Google's aggregate
 Conversions; `CONVERSION_ACTION` rows hold their action decomposition. Cohort
 `PRIMARY` is a conversion basis, while performance `NETWORK` names the metric
 family that also carries cost, clicks, and impressions.
@@ -129,7 +147,10 @@ click date, entity, and network, provided every contributing action has that
 rung. The [cohort fixture test](../tests/sql/test_cohort_fixture.py) pins this
 relation with different action values and windows.
 It does not extend the relation to an uncapped non-boundary final rung, which
-reads independently refreshed family A/B totals. Cohort cost repeats on every
+reads independently refreshed family A/B totals, or to an action's final rung
+that holds a conversion Google reported in a lag bucket at or beyond the
+action's window: the action's final rung holds it, and an aggregate rung of
+that age holds it once the bucket has ended. Cohort cost repeats on every
 action row; do not sum it across actions to compare with PRIMARY cost.
 
 ## Retention by partition column
@@ -149,39 +170,46 @@ readings survive in both modes.
 | Reporting and ops: any column | Never | Never |
 
 The inventory comes from the raw and ops table specs and the manifest's
-partition metadata. Every rendered script contributes its physical CREATE
-targets, including both `int_lag_prefix_*` tables. A comment-aware tokenizer
-refuses unrecognized CREATE statements or unreadable targets, and the test
-suite compares its inventory with SQLGlot across the full manifest. Views and
-temporary tables do not enter the inventory. CREATE discovery does not support
-scripting control-flow blocks, so the manifest inventory test rejects them
-before comparison. Discovery examines statement starts, ignores expression
-path components and parameters, and skips temporary non-table objects such as
-functions. Dataset names follow the configuration rule, including digit-leading
+partition metadata. Every `ddl` step creates the table named after the step,
+both `int_lag_prefix_*` tables included. A `table` step whose SQL creates a
+permanent table must list it under the manifest key `creates`; no step of the
+shipped manifest does. Retention
+reads the manifest and parses no SQL; the test suite renders every step and
+checks with SQLGlot that the CREATE targets equal the declared tables. Views
+and temporary tables do not enter the inventory, and the manifest inventory
+test rejects scripting control-flow blocks before comparison. Dataset names follow the configuration rule, including digit-leading
 names. Table names follow BigQuery's
 [Unicode character categories and 1,024-byte limit](https://docs.cloud.google.com/bigquery/docs/tables#table_naming);
 emitted SQL identifiers remain backtick-quoted.
 
 The ladder applies expiration per table. The raw, marts, reporting, and ops
 datasets must have no default partition or table expiration. The verify twin
-keeps its separate seven-day table default. BigQuery exposes table expiration
-defaults as `default_table_expiration_days` in
-[`SCHEMATA_OPTIONS`](https://docs.cloud.google.com/bigquery/docs/information-schema-datasets-schemata-options);
-the guard also recognizes the API-style `default_table_expiration_ms` name.
-The operator command checks dataset defaults through project-scoped metadata
-in EU, which matches the deployment ladder's dataset location and is
-independent of the Cloud Run region. Runtime jobs require only dataset-scoped
-table metadata.
+keeps its separate seven-day table default. Both the operator command and the
+nightly check read each dataset's
+[resource](https://docs.cloud.google.com/bigquery/docs/reference/rest/v2/datasets#Dataset)
+with one metadata call (`get_dataset`): `defaultPartitionExpirationMs`,
+`defaultTableExpirationMs` and `maxTimeTravelHours`. The call submits no query
+job, bills nothing and needs only `bigquery.datasets.get` on that dataset. The
+two defaults arrive in milliseconds and are compared in days as
+`default_partition_expiration_days` and `default_table_expiration_days`; the
+guard also recognizes the API-style `default_table_expiration_ms` name. Runtime
+jobs require only dataset-scoped table metadata.
 
 The nightly report compares the expected map with
 [`TABLE_OPTIONS`](https://docs.cloud.google.com/bigquery/docs/information-schema-table-options)
 in each configured raw, marts, ops, and reporting dataset after the load
 stage drops marked, expiring `_pmax_landing_` tables left by other runs (the
 orphan sweep). A missing or NULL partition-expiration option means
-never. The audit excludes `_pmax_landing_` tables and emits one SOFT
-`retention_drift` check naming differing tables. It also reports any non-NULL
-`expiration_timestamp`, including on click-day tables, and any expiring table
-outside the inventory in all four datasets. Clearing a dataset default does
+never. The audit excludes `_pmax_landing_` tables and splits what it finds
+into two SOFT checks. `retention_history_loss` names drift that deletes
+history: a partition expiration on a table the contract keeps forever, a
+partition expiration shorter than the contract, any non-NULL
+`expiration_timestamp` (including on click-day tables and on expiring tables
+outside the inventory), and any default partition or table expiration on the
+raw, marts, ops or reporting dataset. `retention_drift` names the rest, for
+example a click-day table whose retention has not been applied yet. Both stay
+SOFT, as the retention decision (KTD5) settles; the runtime never changes an
+option. Clearing a dataset default does
 not remove an existing table expiration. Equal settings produce no drift line.
 The report names an unreadable table-option row as drift by table name while
 the other rows from that dataset remain available. If a dataset reader fails,
@@ -189,8 +217,9 @@ completed comparisons remain in `retention_drift`; tables from the failed
 dataset contribute no inferred mismatches. A separate SOFT
 `retention_metadata` check names the failed reader and carries a redacted,
 single-line error message with markdown pipes escaped. Its availability count
-is separate from the mismatch count. The runtime never queries
-project-scoped dataset defaults or changes retention. Changing the configured
+is separate from the mismatch count. The runtime reads the dataset defaults
+through the same per-dataset metadata calls, which submit no query job; it
+never changes retention. Changing the configured
 window therefore requires another ladder run; until then the report warns.
 
 ### Operator command used by the ladder
@@ -210,11 +239,28 @@ continuing the ladder.
 The human-run ladder is the sole caller of `retention --apply`. It supplies
 `--confirmed <days>` equal to `reporting_window_days + 1`, or `--confirmed never`
 in incremental mode. `PMAX_RETENTION_CONFIRMED` supplies the same value when
-the flag is absent. Apply also requires `--digest <image-digest>` (or
-`PMAX_IMAGE_DIGEST`), `--record <retention-record-path>`, and
-`--phase-88-record <rehearsal-record-path>` in both storage modes. The ladder
-owns signature validation, rehearsal, and refusal while a lease or execution
-remains live.
+the flag is absent. Apply also requires `--digest <image-reference>` (or
+`PMAX_IMAGE_DIGEST`) and `--record <retention-record-path>`. A live apply
+checks its own gates before any read or ALTER: the digest is an image
+reference ending in `@sha256:` and 64 hex characters; phase 89 names
+`--phase-88-record <rehearsal-record-path>`, a passed rehearsal of this digest,
+value and verify twin, and `--review-record <validation-record-path>`, phase
+85's validated GO for this digest, plus `--anchor-rehearsal-required 0|1`;
+phase 68 instead names `--clearing-migration-record <migration-record-path>`,
+the reviewed migration record of this digest, and may only clear expirations;
+the Application Default Credentials are a verified user credential, never a
+service account and never impersonated, checked through tokeninfo; with that
+credential, the Cloud Scheduler job `pmax-pack-daily` is PAUSED and every
+execution of the Cloud Run job `pmax-pack-daily` has a completion time (the
+Cloud Scheduler v1 and Cloud Run Admin v2 REST reads, every page, with the
+deployment project as the quota project); and no live pipeline lease, read
+with the pack's own lease reader. A failed or malformed read refuses. The
+attempt records the verified principal (`operator_principal`), the Scheduler
+state and the number of completed executions. The ladder runs its own idle
+check before the command and compares the principal with the gcloud CLI
+account. Phase 85's review stays a record check: its comparison of the signed
+YAML with the run records, the preflight operator identity and the ledger row
+runs in the phase, so the command checks the validation record it writes.
 
 For phase 88, add `--target-dataset <configured-marts-verify>` to preview or
 apply. Only that configured twin is accepted. Reads and changes then cover
@@ -225,15 +271,10 @@ path for rehearsal evidence; live and twin scopes cannot share a record.
 
 Apply acquires a nonblocking record lock before it reads live metadata,
 computes differences, checks guards, and submits ALTERs. A concurrent apply
-for the same record fails with `already in progress`. Lock files live in
-`pmax-retention-locks/` beside the resolved, operator-chosen record file; the
-directory must belong to the current user and have mode 0700. After
-acquisition, apply refuses a foreign-owned lock descriptor, and the descriptor
-must still match the path's inode. Acquisition makes at most three attempts,
-including at most two retries for stale handles, before any metadata read.
-The owner removes the matching lock file while still holding its lock,
-immediately before release, so no lock files remain after completion and an
-old descriptor cannot bypass a replacement lock.
+for the same record fails with `already in progress`. The lock is one
+`flock` on `<record>.lock` beside the resolved, operator-chosen record file,
+created with mode 0600 and kept after completion so every apply locks the same
+file. A lock path that is a symlink is refused before any metadata read.
 
 Only differing options generate ALTERs, with marts first and raw last.
 Incremental mode generates NULL-setting ALTERs for exactly the click-day
@@ -303,47 +344,60 @@ appendix's per-table recovery procedure within the recorded deadline.
 | `primary_status` | Google Ads eligibility status. It is the asset eligibility source. |
 | `primary_status_reasons` | Repeated Google Ads eligibility reasons. |
 
-## Staging tables
+## Latest raw rows
 
-Each click-keyed staging table selects the latest `(loaded_at, run_id)` for its
-stated key inside the effective re-pull window. Entity staging selects the
-single `@as_of` snapshot. Staging retains raw metric types, except campaign
-start and end strings become nullable `DATETIME` through safe parsing.
+The intermediate tables read `pmax_raw` directly. A raw table can hold an
+earlier and a corrected row for one key, so every read goes through
+`raw_latest(table, scope)` (`src/pmax_pack/runner.py`), which keeps the latest
+`(loaded_at, run_id)` per key, selects every raw column and renames `run_id` to
+`source_run_id`. The keys live in `RAW_LATEST_KEYS` beside the raw schema
+(`src/pmax_pack/schema.py`). The scope names the partition range read:
+`window` (click-keyed facts inside the effective re-pull window), `as_of` (the
+night's entity snapshot) or `history` (every entity snapshot up to the night,
+for seen bounds and tombstones). Raw metric types pass through unchanged;
+`int_entities_campaign` turns the campaign start and end strings into nullable
+`DATETIME` through safe parsing. Until v2.2.0 these reads
+were 17 `stg_*` tables in `pmax_marts`; the latest-row rule, the read ranges
+and every output are unchanged.
 
-| Table | Grain and columns |
+| Raw table | Latest-row key |
 |---|---|
-| `stg_volume_campaign` | Key: `date, account_id, campaign_id, ad_network_type`. Columns: shared lineage, `campaign_name`, `impressions`, `clicks`, `cost_micros`, `conversions`, `conversions_value`, `all_conversions`, `all_conversions_value`. |
-| `stg_volume_asset_group` | Campaign volume key plus `asset_group_id`; adds `asset_group_name` and the same volume columns. |
-| `stg_volume_asset` | Asset-group volume key plus `asset_id, field_type`; carries the same volume columns. |
-| `stg_conv_campaign` | Key: date, account, campaign, network, `conversion_action`; carries action name and the four conversion measures. |
-| `stg_conv_asset_group` | Campaign conversion key plus asset group and name. |
-| `stg_conv_asset` | Asset-group conversion key plus `asset_id, field_type`. |
-| `stg_lag_campaign` | Campaign conversion key plus `conversion_lag_bucket`; carries conversions and conversion value for the lag-prefix intermediates. |
-| `stg_lag_asset_group` | Campaign lag key plus asset group and name for the lag-prefix intermediates. |
-| `stg_entities_campaign` | Key: snapshot, account, campaign. Columns: names and statuses, reasons, channel type, repeated automation settings, geo settings, safely parsed start/end datetimes, budget fields, nullable URL expansion opt-out. |
-| `stg_entities_asset_group` | Key: snapshot, account, campaign, asset group. Columns: names and statuses, reasons, ad strength, repeated ad-strength action items, final URLs. |
-| `stg_entities_asset_group_asset` | Key: snapshot, account, campaign, asset group, asset, field type. Columns: status, primary status and reasons, source. |
-| `stg_entities_asset` | Same asset key. Columns: name, type, orientation, text, image URL and dimensions, string `video_id`, video title. |
-| `stg_entities_asset_group_signal` | Key includes signal resource name. Columns: approval status, audience, search theme. |
-| `stg_entities_campaign_asset` | Key includes asset resource name and field type. Columns: nullable asset ID, status, primary status and reasons. |
-| `stg_entities_conversion_action` | Key: snapshot, account, conversion action. Columns: name, category, counting type, status, click/view-through windows, inclusion flag, type. |
-| `stg_entities_customer` | Key: snapshot and account. Columns: descriptive name, currency, timezone, status, manager flag. A row marks that account's entity family complete. |
+| `volume_campaign` | `date, account_id, campaign_id, ad_network_type` |
+| `volume_asset_group` | Campaign volume key plus `asset_group_id` |
+| `volume_asset` | Asset-group volume key plus `asset_id, field_type` |
+| `conv_campaign` | Campaign volume key plus `conversion_action` |
+| `conv_asset_group` | Campaign conversion key plus `asset_group_id` |
+| `conv_asset` | Asset-group conversion key plus `asset_id, field_type` |
+| `lag_campaign` | Campaign conversion key plus `conversion_lag_bucket` |
+| `lag_asset_group` | Asset-group conversion key plus `conversion_lag_bucket` |
+| `entities_campaign` | `snapshot_date, account_id, campaign_id` |
+| `entities_asset_group` | Campaign entity key plus `asset_group_id` |
+| `entities_asset_group_asset` | Asset-group entity key plus `asset_id, field_type` |
+| `entities_asset` | Asset-group entity key plus `asset_id` |
+| `entities_asset_group_signal` | Asset-group entity key plus `signal_resource_name` |
+| `entities_campaign_asset` | Campaign entity key plus `asset_resource_name, field_type` |
+| `entities_customer_asset` | `snapshot_date, account_id, asset_resource_name, field_type` |
+| `entities_conversion_action` | `snapshot_date, account_id, conversion_action_id` |
+| `entities_customer` | `snapshot_date, account_id`; a row marks that account's entity family complete |
 
 ## Intermediate tables
 
 | Table | Grain and columns |
 |---|---|
-| `int_complete_snapshot_days` | One row per complete account and snapshot day; carries source and build run IDs. It is the only completeness spine used for removal inference. |
+| `int_complete_snapshot_days` | One row per complete account and snapshot day; carries source and build run IDs. A day is complete when the latest customer row and at least one latest campaign row come from the same load run, so a load that failed part way cannot mark it complete. It is the only completeness spine used for removal inference. |
 | `int_entities_campaign` | Campaign observations and tombstones with null stored bounds, removal flag, provenance, and lineage. `v_int_entities_campaign` supplies current seen bounds. |
 | `int_entities_asset_group` | Asset-group observations and tombstones; `v_int_entities_asset_group` derives current seen bounds. |
 | `int_entities_asset` | One asset-link observation or tombstone per field type, with media/text and eligibility attributes; `v_int_entities_asset` derives current seen bounds. |
 | `int_entities_asset_group_signal` | Signal observations and tombstones; its `v_int_` view derives current seen bounds. |
 | `int_entities_campaign_asset` | Campaign-asset observations and tombstones; its `v_int_` view derives current seen bounds. |
-| `int_entities_conversion_action` | Conversion-action observations and tombstones with both windows; its `v_int_` view derives current seen bounds. |
+| `int_entities_conversion_action` | Conversion-action observations and tombstones with both windows and `primary_for_goal` (NULL for snapshots loaded before the field was extracted); its `v_int_` view derives current seen bounds. |
 | `int_entities_customer` | Account observations; `v_int_entities_customer` derives current seen bounds. Customer rows are not synthetically removed. |
 | `int_performance_campaign` | Campaign fact grain by metric basis, network, and optional action. Carries additive groups, campaign status as of click day, customer attributes, action windows, provenance, lineage. |
 | `int_performance_asset_group` | Campaign fact grain plus asset group. Carries asset-group status, primary status/reasons, ad strength, customer/action attributes, provenance, lineage. |
 | `int_performance_asset` | Campaign fact grain plus asset group, asset, and field type. Carries the full action resource name, asset eligibility and reasons, source, text/image/video attributes, customer/action attributes, provenance, lineage. |
+| `int_lookback_windows` | One window per click date, account, and basis (`PRIMARY`, `ALL_CONVERSIONS`) or named action. An action's window for a click day follows settings changed after the click ([cohorts](cohorts.md)); the click date's settings row decides the provenance, the source snapshot and run, and whether the window is known, and a click day's window can change on a later night when the setting changes. `window_source` is `converting actions` for windows taken from that day's actions and `settings snapshot` for a day without one. A day without converting actions whose snapshot has no `ENABLED` action (every action removed, for example) has no aggregate row: its window is unknown. One whose snapshot holds an `ENABLED` action of the basis without a window has a row with a NULL window, `unavailable`. Converting actions and spend days are read at campaign grain and, where the campaign tables lack them, at asset-group grain (spend days at asset grain too). |
+| `int_lag_prefix_campaign`, `int_lag_prefix_asset_group` | Google lag cells: one row per bucket key and rung, plus the `PRIMARY` and `ALL_CONVERSIONS` rows of every family A key with cost and no bucket on that basis (a measured zero where the family A row reports count 0 and value 0, otherwise `unavailable` with `no lag row for reported conversions`; window unknown when no window exists). A key whose lag rows on that basis sum to count 0 and value 0 while its family A row reports a count or a value other than zero, or no number, gets the same `unavailable` reason at every age, whatever its cost; a key with lag rows and no family A row keeps its lag rows' prefixes. A cell whose lag rows include one without a count or a value is `unavailable` with `lag row without a number`. A window rung that reads the click-day total and finds no total row is `unavailable` with `no total row for the conversion window`. An action row is named by its `int_lookback_windows` row, so a renamed action keeps one row per rung. |
+| `int_observation_cells` | Asset and asset-group calendar cells from the observation log; spending asset keys keep their aggregate cells on a day without a window from converting actions, keep every rung due by the run day, `unavailable` with `no observation yet` where the reading falls after the account's last successful observation, and keep their due rungs as `unavailable` (`gap exceeded`, or `first snapshot unknown` at D0) in an account without a successful observation. A reading without a count or a value is `unavailable` with `observation without a number`. The account time zone is read from the asset and asset-group performance tables. |
 
 ## Marts
 
@@ -352,8 +406,6 @@ start and end strings become nullable `DATETIME` through safe parsing.
 | `mart_performance_campaign` | One row per date, account, campaign, metric basis, network, and optional conversion action resource name. Columns are all shared performance columns plus campaign name/status/primary status/reasons, currency, timezone, action windows/settings, provenance, run ID. |
 | `mart_performance_asset_group` | Campaign performance grain plus asset group. Adds asset-group name/status/primary status/reasons and ad strength. |
 | `mart_performance_asset` | One row per date, network/basis, account, campaign, asset group, asset, field type, and optional conversion action resource name. Adds status, primary status/reasons, source, and text/image/video attributes. |
-| `mart_asset_performance` | Asset-detail copy at `(date, network/basis, account_id, campaign_id, asset_group_id, asset_id, field_type, optional conversion_action_resource_name)`. Eligibility is resolved per asset link from primary status and reasons. No constant performance label exists. |
-| `mart_campaign_truth` | One row per date, account, campaign, and network from the campaign report. Columns: campaign name/status, impressions, clicks, cost, conversions and values, all conversions and values, currency, provenance, run ID. |
 | `mart_entities_campaign` | Campaign snapshot contract. `budget_amount` is account currency; automation settings and status reasons remain repeated; URL expansion opt-out remains nullable. |
 | `mart_entities_asset_group` | Asset-group snapshot contract with status, eligibility, reasons, ad strength, action items, URLs, seen bounds, removal, provenance. |
 | `mart_entities_asset` | Asset-link snapshot with type, field type, text, image URL/dimensions, alphanumeric video ID/title, eligibility, reasons, seen bounds, removal, provenance. |
@@ -366,7 +418,10 @@ start and end strings become nullable `DATETIME` through safe parsing.
 
 Dashboards read only the eight materialized tables in `pmax_reporting` (or
 the configured reporting dataset); no view sits in the reporting path. Publication follows successful validation and
-replaces all eight tables together in one transaction. A HARD validation
+replaces all eight tables together in one transaction. Each table is
+truncated and refilled with its mart rows as they are, with no regrouping:
+the HARD uniqueness checks have already proved one row per published key over
+the whole published window. A HARD validation
 failure or a failed publish retains the previous reporting generation; the
 marts can already contain newer work. The visible click days run from
 `as_of - reporting_window_days` through `as_of - 1`; the partial run day stays
@@ -395,7 +450,17 @@ view SQL.
 `arp_calendar` for asset rows and `google_lag` for campaign and asset-group
 rows written or restated by v2.1.0. Legacy rows may retain NULL. Publication
 keeps the configured ladder and current window rung and excludes cells whose
-`click_day_cost` is NULL.
+`click_day_cost` is NULL. Every family A key with cost has its `PRIMARY` and
+`ALL_CONVERSIONS` rows, also on a day with no conversion and on a day whose
+reported conversions have no lag row (those cells are `unavailable` with
+`unavailable_reason = 'no lag row for reported conversions'`; a cell whose
+lag rows include one without a count or a value is `unavailable` with
+`lag row without a number`), and every
+spending asset key has its rows on both bases also when the observations
+stopped before the run day (the rungs read after the last observation are
+`unavailable` with `no observation yet`); a row whose window
+is unknown has `window_days` NULL, `window_provenance = 'unavailable'`, and no
+window rung.
 
 The seven `v_int_entities_*` helper views stay in `pmax_marts`, where the
 transforms that build the marts read them for current seen bounds. They are

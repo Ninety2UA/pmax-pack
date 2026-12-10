@@ -12,9 +12,21 @@ import pytest
 PRODUCT = Path(__file__).resolve().parents[2]
 PUBLISH = PRODUCT / "scripts" / "publish.sh"
 EXCLUDE = PRODUCT / "scripts" / "publish-exclude.txt"
+INCLUDE = PRODUCT / "scripts" / "publish-include.txt"
 SCRUB = PRODUCT / "scripts" / "scrub_check.py"
 FILTER = PRODUCT / "scripts" / "publish_filter.py"
 REDACT = PRODUCT / "src" / "pmax_pack" / "redact.py"
+PRIVATE_TERMS = PRODUCT / "deployments" / "scrub-terms.txt"
+
+# Stand-in gate targets for the mini product: the passing one reports where it
+# ran and leaves a file behind, so a test can prove the gates ran in a copy of
+# the export and that nothing they write reaches the push.
+PASSING_GATES = (
+    "gates:\n"
+    '\t@echo "GATES_RAN_IN=$$(pwd)"\n'
+    "\t@echo gate output >gate-artifact.txt\n"
+)
+FAILING_GATES = 'gates:\n\t@echo "GATES_RAN_IN=$$(pwd)"\n\t@exit 3\n'
 
 
 def _chmod_exec(path: Path) -> None:
@@ -37,6 +49,7 @@ def _mini_product(tmp_path: Path) -> Path:
     shutil.copy(PUBLISH, scripts / "publish.sh")
     shutil.copy(SCRUB, scripts / "scrub_check.py")
     shutil.copy(EXCLUDE, scripts / "publish-exclude.txt")
+    shutil.copy(INCLUDE, scripts / "publish-include.txt")
     if FILTER.is_file():
         shutil.copy(FILTER, scripts / "publish_filter.py")
     pack = root / "src" / "pmax_pack"
@@ -68,9 +81,12 @@ def _mini_product(tmp_path: Path) -> Path:
     (root / "plans" / "INDEX.md").write_text("plans\n", encoding="utf-8")
     (root / "learnings").mkdir()
     (root / "learnings" / "INDEX.md").write_text("learnings\n", encoding="utf-8")
+    (root / "status-history").mkdir()
+    (root / "status-history" / "2026-08.md").write_text("moved status\n", encoding="utf-8")
     (root / "docs").mkdir()
     (root / "docs" / "INDEX.md").write_text("docs index should publish\n", encoding="utf-8")
     (root / ".gitignore").write_text("ignored.dat\n.env\n", encoding="utf-8")
+    (root / "Makefile").write_text(PASSING_GATES, encoding="utf-8")
     subprocess.run(
         ["git", "init", "-q", "--initial-branch=main", str(root)],
         check=True,
@@ -148,6 +164,29 @@ def _seed_bare(tmp_path: Path) -> Path:
     return bare
 
 
+def test_tracked_path_under_no_published_root_fails_the_export(tmp_path: Path):
+    root = _mini_product(tmp_path)
+    (root / "handover").mkdir()
+    (root / "handover" / "notes.md").write_text("private handover\n", encoding="utf-8")
+    (root / "audit-2027-01.md").write_text("private audit\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.email=pmax-pack@ninety2.example", "-c", "user.name=pmax-pack publish",
+         "commit", "-q", "-m", "private files")
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    result = _run_publish(
+        root,
+        ["--target", str(tmp_path / "target.git"), "--mode", "release", "--version", "v0.0.0",
+         "--terms", str(terms), "--dry-run"],
+    )
+    blob = result.stdout + result.stderr
+    assert result.returncode != 0, blob
+    assert "handover/notes.md" in blob
+    assert "EXPORT_TREE:" not in blob
+    # The deny list still skips a known private root without failing.
+    assert "audit-2027-01.md" not in blob
+
+
 def test_dry_run_excludes_os_anatomy_deployments_plans_learnings(tmp_path: Path):
     root = _mini_product(tmp_path)
     (root / "stray.txt").write_text("untracked stray\n", encoding="utf-8")
@@ -160,7 +199,7 @@ def test_dry_run_excludes_os_anatomy_deployments_plans_learnings(tmp_path: Path)
             "--target",
             str(target),
             "--mode",
-            "skeleton",
+            "release",
             "--version",
             "v0.0.0",
             "--terms",
@@ -181,6 +220,7 @@ def test_dry_run_excludes_os_anatomy_deployments_plans_learnings(tmp_path: Path)
     assert "deployments" not in tree
     assert "./plans/" not in tree and "plans/INDEX.md" not in tree
     assert "./learnings/" not in tree and "learnings/INDEX.md" not in tree
+    assert "status-history" not in tree
     assert "README.md" in tree
     assert "LICENSE" in tree
     assert "example.yaml" in tree
@@ -214,7 +254,7 @@ def test_planted_term_fails_publish(tmp_path: Path):
             "--target",
             str(target),
             "--mode",
-            "skeleton",
+            "release",
             "--version",
             "v0.0.0",
             "--terms",
@@ -227,19 +267,18 @@ def test_planted_term_fails_publish(tmp_path: Path):
     assert planted not in blob
 
 
-def test_skeleton_push_to_local_bare_repo(tmp_path: Path):
+def test_release_push_carries_only_the_published_tree(tmp_path: Path):
     root = _mini_product(tmp_path)
     terms = tmp_path / "terms.txt"
     terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
-    bare = tmp_path / "target.git"
-    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    bare = _seed_bare(tmp_path)
     result = _run_publish(
         root,
         [
             "--target",
             str(bare),
             "--mode",
-            "skeleton",
+            "release",
             "--version",
             "v0.1.0",
             "--terms",
@@ -249,7 +288,7 @@ def test_skeleton_push_to_local_bare_repo(tmp_path: Path):
     assert result.returncode == 0, result.stdout + result.stderr
     clone = tmp_path / "clone"
     subprocess.run(
-        ["git", "clone", "--branch", "main", str(bare), str(clone)],
+        ["git", "clone", "--branch", "release/v0.1.0", str(bare), str(clone)],
         check=True,
         capture_output=True,
     )
@@ -258,13 +297,7 @@ def test_skeleton_push_to_local_bare_repo(tmp_path: Path):
     assert "LICENSE" in names
     assert "AGENTS.md" not in names
     assert "deployments" not in names
-    head = subprocess.run(
-        ["git", "-C", str(clone), "rev-parse", "--abbrev-ref", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert head.stdout.strip() == "main"
+    assert "plans" not in names
 
 
 def test_e1_untracked_env_never_exported(tmp_path: Path):
@@ -280,7 +313,7 @@ def test_e1_untracked_env_never_exported(tmp_path: Path):
             "--target",
             str(tmp_path / "t.git"),
             "--mode",
-            "skeleton",
+            "release",
             "--version",
             "v0.0.0",
             "--terms",
@@ -305,7 +338,7 @@ def test_e1_tracked_env_never_exported(tmp_path: Path):
             "--target",
             str(tmp_path / "t.git"),
             "--mode",
-            "skeleton",
+            "release",
             "--version",
             "v0.0.0",
             "--terms",
@@ -329,7 +362,7 @@ def test_e1_ignored_file_never_exported(tmp_path: Path):
             "--target",
             str(tmp_path / "t.git"),
             "--mode",
-            "skeleton",
+            "release",
             "--version",
             "v0.0.0",
             "--terms",
@@ -355,7 +388,7 @@ def test_e1_dirty_tree_refuses_without_dry_run(tmp_path: Path):
             "--target",
             str(bare),
             "--mode",
-            "skeleton",
+            "release",
             "--version",
             "v0.0.0",
             "--terms",
@@ -384,7 +417,7 @@ def test_a4_publish_empty_terms_exits_1_before_git(tmp_path: Path):
             "--target",
             str(bare),
             "--mode",
-            "skeleton",
+            "release",
             "--version",
             "v0.0.0",
             "--terms",
@@ -399,47 +432,6 @@ def test_a4_publish_empty_terms_exits_1_before_git(tmp_path: Path):
         check=True,
     ).stdout.strip()
     assert after == before
-
-
-def test_e2_skeleton_replaces_main_with_orphan(tmp_path: Path):
-    root = _mini_product(tmp_path)
-    terms = tmp_path / "terms.txt"
-    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
-    bare = _seed_bare(tmp_path)
-    old = subprocess.run(
-        ["git", "--git-dir", str(bare), "rev-parse", "main"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    result = _run_publish(
-        root,
-        [
-            "--target",
-            str(bare),
-            "--mode",
-            "skeleton",
-            "--version",
-            "v0.1.0",
-            "--terms",
-            str(terms),
-        ],
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    new = subprocess.run(
-        ["git", "--git-dir", str(bare), "rev-parse", "main"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    assert new != old
-    parents = subprocess.run(
-        ["git", "--git-dir", str(bare), "rev-list", "--parents", "-n", "1", "main"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip().split()
-    assert len(parents) == 1
 
 
 def test_e2_release_leaves_main_creates_branch(tmp_path: Path):
@@ -506,6 +498,43 @@ def test_e2_bogus_mode_exits_2(tmp_path: Path):
     assert result.returncode == 2
 
 
+def _refs(bare: Path) -> str:
+    return subprocess.run(
+        ["git", "--git-dir", str(bare), "for-each-ref", "--format=%(refname) %(objectname)"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def test_skeleton_mode_is_refused_and_nothing_is_pushed(tmp_path: Path):
+    """The orphan replace of the public main is gone: only a release publishes."""
+    root = _mini_product(tmp_path)
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    before = _refs(bare)
+    result = _run_publish(root, _push_args(bare, terms, "skeleton"))
+    blob = result.stdout + result.stderr
+    assert result.returncode == 2, blob
+    assert "usage: publish.sh" in result.stderr
+    assert "GATES_RAN_IN=" not in blob
+    assert _refs(bare) == before
+
+
+def test_mode_defaults_to_release(tmp_path: Path):
+    root = _mini_product(tmp_path)
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    main_before = _rev(bare, "refs/heads/main").stdout.strip()
+    args = [arg for arg in _push_args(bare, terms, "release") if arg not in ("--mode", "release")]
+    result = _run_publish(root, args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _rev(bare, "refs/heads/main").stdout.strip() == main_before
+    assert _rev(bare, "refs/heads/release/v0.1.0").returncode == 0
+
+
 def test_e4_dry_run_over_real_product_folder(tmp_path: Path):
     listed = subprocess.run(
         ["git", "-C", str(PRODUCT), "ls-files", "--", "."],
@@ -517,7 +546,7 @@ def test_e4_dry_run_over_real_product_folder(tmp_path: Path):
     if not tracked:
         pytest.skip(
             "product folder has zero tracked files in this checkout; "
-            "E4 dry-run expects git ls-files output"
+            "the export dry run expects git ls-files output"
         )
     terms = tmp_path / "e4-terms.txt"
     # Assembled at runtime: this file is part of the export the term scan runs
@@ -530,7 +559,7 @@ def test_e4_dry_run_over_real_product_folder(tmp_path: Path):
             "--target",
             "/tmp/pmax-pack-e4.git",
             "--mode",
-            "skeleton",
+            "release",
             "--version",
             "v0.0.0",
             "--terms",
@@ -556,6 +585,7 @@ def test_e4_dry_run_over_real_product_folder(tmp_path: Path):
         "deployments",
         "plans/",
         "learnings/",
+        "status-history/",
     ):
         if name.endswith("/"):
             assert name not in tree
@@ -576,3 +606,193 @@ def test_e4_dry_run_over_real_product_folder(tmp_path: Path):
         "scripts/mint_refresh_token.py",
     ):
         assert name in tree
+
+
+def _rev(bare: Path, ref: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "--git-dir", str(bare), "rev-parse", "--verify", "--quiet", ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _commit_all(root: Path, message: str) -> None:
+    _git(root, "add", "-A")
+    _git(
+        root,
+        "-c",
+        "user.email=pmax-pack@ninety2.example",
+        "-c",
+        "user.name=pmax-pack publish",
+        "commit",
+        "-q",
+        "-m",
+        message,
+    )
+
+
+def _push_args(bare: Path, terms: Path, mode: str) -> list[str]:
+    return [
+        "--target",
+        str(bare),
+        "--mode",
+        mode,
+        "--version",
+        "v0.1.0",
+        "--terms",
+        str(terms),
+    ]
+
+
+def test_dry_run_never_runs_gates(tmp_path: Path):
+    root = _mini_product(tmp_path)
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    result = _run_publish(root, [*_push_args(bare, terms, "release"), "--dry-run"])
+    blob = result.stdout + result.stderr
+    assert result.returncode == 0, blob
+    assert "GATES_RAN_IN=" not in blob
+    assert _rev(bare, "refs/heads/release/v0.1.0").returncode != 0
+
+
+def test_release_push_runs_gates_in_a_copy_of_the_export(tmp_path: Path):
+    root = _mini_product(tmp_path)
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    result = _run_publish(root, _push_args(bare, terms, "release"))
+    blob = result.stdout + result.stderr
+    assert result.returncode == 0, blob
+    ran_in = [
+        ln.split("=", 1)[1] for ln in blob.splitlines() if ln.startswith("GATES_RAN_IN=")
+    ]
+    assert len(ran_in) == 1, blob
+    gates_dir = Path(ran_in[0])
+    assert gates_dir.resolve() != root.resolve()
+    # The throwaway copy is removed once the publish ends.
+    assert not gates_dir.exists()
+    pushed = subprocess.run(
+        ["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", "release/v0.1.0"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert "Makefile" in pushed
+    assert "README.md" in pushed
+    assert "gate-artifact.txt" not in pushed
+    assert "AGENTS.md" not in pushed
+
+
+def test_failing_gates_block_the_push(tmp_path: Path):
+    root = _mini_product(tmp_path)
+    (root / "Makefile").write_text(FAILING_GATES, encoding="utf-8")
+    _commit_all(root, "gates fail")
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    main_before = _rev(bare, "refs/heads/main").stdout.strip()
+    result = _run_publish(root, _push_args(bare, terms, "release"))
+    blob = result.stdout + result.stderr
+    assert result.returncode == 1, blob
+    assert "GATES_RAN_IN=" in blob
+    assert "make gates failed" in blob
+    assert _rev(bare, "refs/heads/main").stdout.strip() == main_before
+    assert _rev(bare, "refs/heads/release/v0.1.0").returncode != 0
+
+
+def test_missing_gates_target_blocks_the_push(tmp_path: Path):
+    root = _mini_product(tmp_path)
+    (root / "Makefile").unlink()
+    _commit_all(root, "no makefile")
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    result = _run_publish(root, _push_args(bare, terms, "release"))
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert _rev(bare, "refs/heads/release/v0.1.0").returncode != 0
+
+
+def test_dry_run_export_passes_the_private_term_list(tmp_path: Path):
+    """Run the real export against the private term list, so a term that would
+    leak shows up at the next test run rather than at release. The list is
+    private and excluded from the export, so the public tree skips."""
+    if not PRIVATE_TERMS.is_file():
+        pytest.skip("deployments/scrub-terms.txt absent (public export)")
+    listed = subprocess.run(
+        ["git", "-C", str(PRODUCT), "ls-files", "--", "."],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if not [ln for ln in listed.stdout.splitlines() if ln]:
+        pytest.skip("product folder has zero tracked files in this checkout")
+    target = tmp_path / "never-pushed.git"
+    result = subprocess.run(
+        [
+            "bash",
+            str(PUBLISH),
+            *_push_args(target, PRIVATE_TERMS, "release"),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(PRODUCT),
+    )
+    # scrub_check names files and line numbers, never the matched term.
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "EXPORT_TREE:" in result.stdout
+    assert "GATES_RAN_IN=" not in result.stdout + result.stderr
+    assert not target.exists()
+
+
+def test_make_publish_dry_run_lists_the_release_export_and_pushes_nothing(tmp_path: Path):
+    """The Makefile target is the release dry run: no tag, branch or push is needed or made."""
+    if shutil.which("make") is None:
+        pytest.skip("make is not installed")
+    listed = subprocess.run(
+        ["git", "-C", str(PRODUCT), "ls-files", "--", "."],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if not [ln for ln in listed.stdout.splitlines() if ln]:
+        pytest.skip("product folder has zero tracked files in this checkout")
+    terms = tmp_path / "terms.txt"
+    # Assembled at runtime for the same reason as the real-folder dry run above.
+    terms.write_text("Invented" + "MakeDryRun" + "TermQ7\n", encoding="utf-8")
+    target = tmp_path / "never-pushed.git"
+    result = subprocess.run(
+        ["make", "-s", "publish-dry-run", f"TARGET={target}", f"TERMS={terms}"],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(PRODUCT),
+    )
+    blob = result.stdout + result.stderr
+    assert result.returncode == 0, blob
+    assert "EXPORT_TREE:" in result.stdout
+    assert "GATES_RAN_IN=" not in blob and "running make gates" not in blob
+    assert not target.exists()
+
+
+def test_filter_classifies_every_path_before_copying_any(tmp_path: Path):
+    src = tmp_path / "src"
+    (src / "src").mkdir(parents=True)
+    (src / "src" / "kept.py").write_text("x = 1\n", encoding="utf-8")
+    (src / "handover.md").write_text("private\n", encoding="utf-8")
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    command = ["python3", str(FILTER), "--exclude", str(EXCLUDE), "--include", str(INCLUDE),
+               "--src", str(src), "--dst", str(dst)]
+    # The unknown path comes last, after a published one.
+    result = subprocess.run(command, input=b"src/kept.py\0handover.md\0",
+                            capture_output=True, check=False)
+    assert result.returncode == 1, result.stderr
+    assert b"handover.md" in result.stderr
+    assert list(dst.rglob("*")) == []
+    clean = subprocess.run(command, input=b"src/kept.py\0", capture_output=True, check=False)
+    assert clean.returncode == 0, clean.stderr
+    assert (dst / "src" / "kept.py").is_file()

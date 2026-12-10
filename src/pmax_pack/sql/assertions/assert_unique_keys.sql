@@ -1,38 +1,34 @@
+-- Performance marts are checked over the rebuilt and the published window,
+-- whichever is longer: publish copies their rows without grouping.
 WITH duplicate_groups AS (
   SELECT COUNT(*) AS row_count
   FROM `{{ project }}.{{ marts_dataset }}.mart_performance_campaign`
-  WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ window_days }} DAY) AND @as_of
+  WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ [window_days, reporting_window_days] | max }} DAY) AND @as_of
   GROUP BY date, account_id, campaign_id, metric_basis, ad_network_type,
     conversion_action_id, conversion_action_resource_name
   HAVING COUNT(*) > 1
   UNION ALL
+  -- campaign_truth publishes the NETWORK rows without a conversion action key.
+  SELECT COUNT(*)
+  FROM `{{ project }}.{{ marts_dataset }}.mart_performance_campaign`
+  WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ [window_days, reporting_window_days] | max }} DAY) AND @as_of
+    AND metric_basis = 'NETWORK'
+  GROUP BY date, account_id, campaign_id, ad_network_type
+  HAVING COUNT(*) > 1
+  UNION ALL
   SELECT COUNT(*)
   FROM `{{ project }}.{{ marts_dataset }}.mart_performance_asset_group`
-  WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ window_days }} DAY) AND @as_of
+  WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ [window_days, reporting_window_days] | max }} DAY) AND @as_of
   GROUP BY date, account_id, campaign_id, asset_group_id, metric_basis,
     ad_network_type, conversion_action_id, conversion_action_resource_name
   HAVING COUNT(*) > 1
   UNION ALL
   SELECT COUNT(*)
   FROM `{{ project }}.{{ marts_dataset }}.mart_performance_asset`
-  WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ window_days }} DAY) AND @as_of
+  WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ [window_days, reporting_window_days] | max }} DAY) AND @as_of
   GROUP BY date, account_id, campaign_id, asset_group_id, asset_id,
     field_type, metric_basis, ad_network_type, conversion_action_id,
     conversion_action_resource_name
-  HAVING COUNT(*) > 1
-  UNION ALL
-  SELECT COUNT(*)
-  FROM `{{ project }}.{{ marts_dataset }}.mart_asset_performance`
-  WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ window_days }} DAY) AND @as_of
-  GROUP BY date, account_id, campaign_id, asset_group_id, asset_id,
-    field_type, metric_basis, ad_network_type, conversion_action_id,
-    conversion_action_resource_name
-  HAVING COUNT(*) > 1
-  UNION ALL
-  SELECT COUNT(*)
-  FROM `{{ project }}.{{ marts_dataset }}.mart_campaign_truth`
-  WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ window_days }} DAY) AND @as_of
-  GROUP BY date, account_id, campaign_id, ad_network_type
   HAVING COUNT(*) > 1
   UNION ALL
   SELECT COUNT(*)

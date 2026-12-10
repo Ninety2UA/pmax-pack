@@ -6,8 +6,8 @@ block collapsing, bearer tokens, URL userinfo, and credential assignment
 lines. Masked form is <redacted:label>.
 
 install_redaction() installs a logging.setLogRecordFactory wrapper that
-redacts msg and every string arg at record creation (this covers child
-loggers and later dictConfig handlers). The root-logger filter covers
+formats each message once at record creation, redacts the result and drops
+the arguments (this covers child loggers and later dictConfig handlers). The root-logger filter covers
 records logged on the root logger itself; handler filters are the second
 layer for exc_text and stack_info. The redaction tests may leave the
 factory installed (idempotent install).
@@ -32,7 +32,7 @@ _CONTENT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?<![A-Za-z0-9+/])1//[0-9A-Za-z_\-]{30,}"), "refresh_token"),
     (re.compile(r"GOCSPX-[0-9A-Za-z_\-]{20,}"), "client_secret"),
     (re.compile(r'"private_key"\s*:\s*"-----BEGIN'), "service_account_private_key"),
-    (re.compile(r"\b[spr]k_(?:live|test)_[0-9A-Za-z]{16,}"), "stripe_api_key"),
+    (re.compile(r"\b[spr]k_(?:live|test)_[0-9A-Za-z]{16,}"), "stripe_or_orgo_api_key"),
     (
         re.compile(
             r"\beyJ[0-9A-Za-z_\-]{20,}\.eyJ[0-9A-Za-z_\-]{20,}"
@@ -49,6 +49,46 @@ _CONTENT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     ),
     (re.compile(r"\bwhsec_[0-9A-Za-z]{16,}"), "stripe_webhook_signing_secret"),
     (re.compile(r"\bsk-or-v1-[0-9A-Za-z]{32,}"), "openrouter_api_key"),
+    # Three-machine shapes (R25).
+    (re.compile(r"\bsk-ant-[0-9A-Za-z_\-]{20,}"), "anthropic_key"),
+    (re.compile(r"\btskey-[0-9A-Za-z_\-]{20,}"), "tailscale_key"),
+    (re.compile(r"\bgithub_pat_[0-9A-Za-z_]{40,}"), "github_fine_grained_token"),
+    (re.compile(r"\borgo_mcp_[0-9A-Za-z_\-]{16,}"), "orgo_mcp_token"),
+    (re.compile(r"\bhch-[0-9A-Za-z_\-]{40,}"), "honcho_key"),
+    (
+        re.compile(
+            r"(?<![0-9A-Za-z_\-])(?:bot)?[0-9]{6,10}:[0-9A-Za-z_\-]{35}"
+            r"(?![0-9A-Za-z_\-])"
+        ),
+        "telegram_bot_token",
+    ),
+    # Linear's documented prefixes (lin_api_, lin_oauth_).
+    (re.compile(r"\blin_(?:api|oauth)_[0-9A-Za-z]{30,}"), "linear_api_key_or_oauth_token"),
+    # Vendor shapes of the Creative Radar build: fal.ai (fal_sk_, and the
+    # older key id and secret pair), Apify, Supabase secret keys, and the
+    # unprefixed ScrapeCreators, Higgsfield, kie.ai and Krea keys as field
+    # name plus a real-length value.
+    (re.compile(r"\bfal_sk_[0-9A-Za-z]{24,}(?::[0-9A-Za-z_\-]{16,})?"), "fal_api_key"),
+    (
+        re.compile(
+            r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+            r":[0-9A-Za-z_\-]{24,}"
+        ),
+        "key_id_and_secret_pair",
+    ),
+    (re.compile(r"\bapify_api_[0-9A-Za-z]{30,}"), "apify_api_token"),
+    (re.compile(r"\bsb_secret_[0-9A-Za-z_\-]{20,}"), "supabase_secret_key"),
+    (
+        re.compile(
+            r"(?i)\b(?:scrape[_-]?creators|higgsfield|kie(?:[_-]?ai)?|krea)"
+            r"[_-]?(?:api[_-]?)?(?:key|secret|token)(?:[_-]?id)?"
+            r"['\"]?\s*[:=]\s*['\"]?"
+            r"(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+            r"(?::[0-9A-Za-z_\-]{16,})?"
+            r"|(?=[0-9A-Za-z_]*[0-9])(?:[A-Za-z]{2,6}_){0,2}[0-9A-Za-z]{20,})"
+        ),
+        "vendor_api_key",
+    ),
 ]
 
 # YAML / ads-config / gRPC field shapes. Keep the key and separator,
@@ -105,7 +145,8 @@ URL_CRED_RE = re.compile(
     r"\b([A-Za-z][0-9A-Za-z+.\-]*)://(?!<redacted:)[^/\s:@]+:(?:[^\s@]+@)+"
 )
 
-# Same name set as scrub_check A2. Keep the key and the separator.
+# Same name set as scrub_check's assignment check, which imports this pattern.
+# Keep the key and the separator.
 ASSIGNMENT_LABEL = "credential_assignment"
 ASSIGNMENT_RE = re.compile(
     r"(?i)\b((?:[A-Za-z0-9]+[_.\-])*"
@@ -160,27 +201,20 @@ def redact_line(text: object) -> str:
     return redact(" ".join(str(text).split()))
 
 
-def _redact_args(args: object) -> object:
-    if args is None:
-        return args
-    if isinstance(args, dict):
-        return {
-            k: redact(v) if isinstance(v, str) else v for k, v in args.items()
-        }
-    if isinstance(args, tuple):
-        return tuple(redact(a) if isinstance(a, str) else a for a in args)
-    if isinstance(args, list):
-        return [redact(a) if isinstance(a, str) else a for a in args]
-    if isinstance(args, str):
-        return (redact(args),)
-    return args
-
-
 def _redacting_factory(*args: object, **kwargs: object) -> logging.LogRecord:
+    """Format the message once, redact it, and drop the arguments.
+
+    Redacting only string arguments let an exception, a dict or any object
+    whose text holds a credential reach a handler added after install, which
+    has no RedactionFilter. The formatted text is the only thing kept.
+    """
     record = _saved_factory(*args, **kwargs)
-    if isinstance(record.msg, str):
-        record.msg = redact(record.msg)
-    record.args = _redact_args(record.args)
+    try:
+        message = record.getMessage()
+    except Exception:
+        message = str(record.msg)
+    record.msg = redact(message)
+    record.args = ()
     if record.exc_info and record.exc_info[0] is not None:
         record.exc_text = redact(
             logging.Formatter().formatException(record.exc_info)

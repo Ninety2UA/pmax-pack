@@ -86,7 +86,29 @@ def test_canary_refresh_token_absent_from_captured_logs():
         root.setLevel(prev_level)
 
 
-def test_b1_child_logger_added_after_install_emits_redacted_text():
+def test_non_string_log_arguments_are_redacted_on_a_handler_added_later():
+    """An exception or a dict argument is formatted once and redacted, so
+    a handler without a RedactionFilter never sees the raw value."""
+    install_redaction()
+    buf = io.StringIO()
+    handler = logging.StreamHandler(buf)
+    child = logging.getLogger("pmax_pack.install_time_child")
+    child.handlers.clear()
+    child.filters.clear()
+    child.propagate = False
+    child.addHandler(handler)
+    child.setLevel(logging.DEBUG)
+    canary = "1/" + "/0" + "x" * 34
+    child.warning("upload failed: %s", RuntimeError(f"denied for {canary}"))
+    child.warning("payload %s", {"value": canary})
+    child.warning("%(field)s", {"field": canary})
+    handler.flush()
+    captured = buf.getvalue()
+    assert canary not in captured
+    assert captured.count("<redacted:refresh_token>") == 3
+
+
+def test_child_logger_added_after_install_emits_redacted_text():
     install_redaction()
     buf = io.StringIO()
     handler = logging.StreamHandler(buf)

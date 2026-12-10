@@ -1,12 +1,11 @@
 """Rendered production SQL value proofs for pMax best-practice rules."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
 
-from pmax_pack.parity import build_fixture_connection, run_fixture_parity_bq
+from parity_fixture_harness import build_fixture_connection
 from pmax_pack.runner import load_manifest
 
 PRODUCT_ROOT = Path(__file__).parents[2]
@@ -103,26 +102,68 @@ def test_extended_components_do_not_change_google_parity_score(
 def test_manifest_orders_all_three_score_marts() -> None:
     manifest = load_manifest(PRODUCT_ROOT / "src" / "pmax_pack" / "manifest.yaml")
     by_name = {step.name: step for step in manifest.steps}
-    assert by_name["mart_bp_campaign"].partition_field == "snapshot_date"
-    assert "build_int_entities_customer_asset" in by_name["mart_bp_campaign"].depends_on
-    assert by_name["mart_bp_extended"].depends_on == (
-        "mart_bp_asset_group",
+    for table in ("mart_bp_campaign", "mart_bp_asset_group", "mart_bp_extended"):
+        # The table comes from its ddl step; the build script holds no DDL.
+        assert by_name[table].kind == "ddl"
+        assert by_name[table].partition_field == "snapshot_date"
+        assert by_name[f"build_{table}"].kind == "table"
+        assert by_name[f"build_{table}"].depends_on[0] == table
+    assert "build_int_entities_customer_asset" in by_name["build_mart_bp_campaign"].depends_on
+    assert by_name["build_mart_bp_extended"].depends_on == (
+        "mart_bp_extended",
+        "build_mart_bp_asset_group",
         "build_mart_entities_asset_group",
         "build_mart_entities_asset",
     )
 
 
-@pytest.mark.bq_scratch
-@pytest.mark.skipif(
-    not os.getenv("PMAX_CI_SCRATCH_PROJECT"),
-    reason="requires PMAX_CI_SCRATCH_PROJECT and trusted CI credentials",
-)
-def test_fixture_parity_runs_both_chains_in_trusted_bq_scratch() -> None:
-    from google.cloud import bigquery
+def test_search_theme_rows_are_not_audience_signals() -> None:
+    """The API returns a search theme as its own signal row with an unset
+    (empty) audience. Like Google's reference query, which reads only rows with
+    an audience, such a row is no audience signal, at either grain."""
+    import duckdb
+    from sqlglot import exp, parse
 
-    project = os.environ["PMAX_CI_SCRATCH_PROJECT"]
-    result = run_fixture_parity_bq(
-        bq_client=bigquery.Client(project=project),
-        project=project,
+    from pmax_pack.runner import render
+
+    from test_data_model_fixture import _duckdb_sql
+    from test_no_wall_clock import _inputs
+
+    config, ctx = _inputs()
+    manifest = load_manifest(PRODUCT_ROOT / "src" / "pmax_pack" / "manifest.yaml")
+    by_name = {step.name: step for step in manifest.steps}
+    connection = duckdb.connect()
+    connection.execute(
+        "CREATE TABLE mart_entities_asset_group_signal (snapshot_date DATE, "
+        "account_id BIGINT, campaign_id BIGINT, asset_group_id BIGINT, "
+        "signal_resource_name VARCHAR, audience VARCHAR, search_theme VARCHAR, "
+        "inferred_removed BOOLEAN)"
     )
-    assert result.passed, result.to_dict()
+    connection.execute(
+        "INSERT INTO mart_entities_asset_group_signal VALUES "
+        "(DATE '2026-08-25', 1, 7, 70, 's/1', 'customers/1/audiences/9', '', FALSE), "
+        "(DATE '2026-08-25', 1, 7, 70, 's/2', '', 'running shoes', FALSE), "
+        "(DATE '2026-08-25', 1, 7, 71, 's/3', '', 'trail shoes', FALSE), "
+        "(DATE '2026-08-25', 2, 8, 80, 's/4', '', 'hiking', FALSE)"
+    )
+    for step, cte, key, expected in (
+        ("build_mart_bp_asset_group", "audience_signals", "asset_group_id",
+         {70: 1}),
+        ("build_mart_bp_campaign", "audience_counts", "campaign_id", {7: 1}),
+    ):
+        merge = next(
+            statement
+            for statement in parse(render(by_name[step], config, ctx), read="bigquery")
+            if isinstance(statement, exp.Merge)
+        )
+        body = next(
+            item.this for item in merge.args["using"].find_all(exp.CTE)
+            if item.alias_or_name == cte
+        )
+        sql = _duckdb_sql(body.sql(dialect="bigquery"), as_of=ctx.as_of)
+        cursor = connection.execute(sql)
+        names = [column[0] for column in cursor.description]
+        counted = {
+            row[names.index(key)]: row[-1] for row in cursor.fetchall()
+        }
+        assert counted == expected, step

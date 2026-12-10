@@ -18,13 +18,11 @@ refresh prove different things, so keep both before hand-over.
 
 Replace every placeholder below with the reviewed deployment value before
 running the ladder preview or a live pass. Keep member identities private.
-These inputs are consumed by phases 30, 40 and 45:
+These inputs are consumed by phases 30 and 40:
 
 ```bash
 export PMAX_DEPLOYER_MEMBER='user:deployer@example.invalid'
 export PMAX_OPERATOR_MEMBER='user:operator@example.invalid'
-export PMAX_GITHUB_REPOSITORY_ID='<github-repository-numeric-id>'
-export PMAX_GITHUB_OWNER_ID='<github-owner-numeric-id>'
 export PMAX_OAUTH_PUBLISHING_STATUS='<production-or-internal>'
 ```
 
@@ -32,20 +30,27 @@ export PMAX_OAUTH_PUBLISHING_STATUS='<production-or-internal>'
 |---|---|
 | `PMAX_DEPLOYER_MEMBER` | IAM member for deployment permissions in phase 40, including runtime `actAs` and secret version addition. |
 | `PMAX_OPERATOR_MEMBER` | Named operator IAM member for runtime token minting, secret access and the time-bound Looker probe grant in phase 40. |
-| `PMAX_GITHUB_REPOSITORY_ID` | Numeric GitHub repository ID used by phase 45's WIF repository condition and principal-set binding. |
-| `PMAX_GITHUB_OWNER_ID` | Numeric GitHub repository-owner ID used by phase 45's WIF owner condition; this is not the Google Cloud organization ID. |
 | `PMAX_OAUTH_PUBLISHING_STATUS` | How the OAuth client's consent screen is set up, as shown on the Google Auth Platform Audience page: `production` for user type External with publishing status In production, or `internal` for user type Internal, which has no publishing status. Phase 30 requires a value and refuses `Testing`, because a refresh token minted while an External app is in Testing expires after seven days. See the [credential guide](../docs/credentials.md). |
 
 Phase 40 falls back to the CLI operator identity when either member input is
-unset; set both explicitly to make the reviewed role split clear. Phase 45
-still requires the two GitHub IDs for its retained WIF resources even though
-public CI has no bound workflow. The measured daily query allowance is
+unset; set both explicitly to make the reviewed role split clear. Since
+v2.2.0 phase 45 no longer provisions the retained WIF resources, so it needs
+no GitHub IDs; the live pool stays until its owner removes it (below). The measured daily query allowance is
 documented under [query quota](#measure-and-prove-the-query-quota).
 `PMAX_NOTIFICATION_CHANNEL`, required by phases 40, 45 and 90 and by phase 00
 on the signed pass, is the alert channel's resource name,
 `projects/<project>/notificationChannels/<id>`; its readback is under
 [audit alerts](#audit-and-alert-contract). The Looker probe expiry is
 under [reader credentials](#looker-service-account-credentials-and-probe-window).
+
+`PMAX_CONFIRMED_PHASES` is the operator's written list of confirmations for a
+run without a TTY: the human-run phases it names (never `85-review`), and one
+step inside phase 20, `20-build-lifecycle`, which switches on the 30-day
+delete rule for `source/` in the Cloud Build bucket `<project>_cloudbuild`.
+That rule deletes build archives, so it needs the operator's entry in every
+mode; the ladder never supplies it and a TTY answer does not replace it.
+Without the entry, phase 20 prints the command it left out and how to confirm
+it, and the ladder goes on. The report bucket's rule needs no entry.
 
 ## Role matrix
 
@@ -192,7 +197,8 @@ ladder never removes bindings or renews a probe window automatically.
 
 ## WIF boundary
 
-The provider maps `sub`, `repository_id`, `repository_owner_id`, `ref`, and
+This section describes the live pool that earlier releases provisioned. The
+ladder no longer creates or updates it. The provider maps `sub`, `repository_id`, `repository_owner_id`, `ref`, and
 `workflow_ref`. Its attribute condition requires all of these facts:
 
 - repository id equals the recorded numeric id for `Ninety2UA/pmax-pack`;
@@ -258,8 +264,11 @@ the remaining items name their own phase or quota procedure.
    Neither this `tables.getData` probe nor list and describe calls creates
    a query job. Operator resolution explicitly clears
    `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` for that invocation.
-8. Phase 88 uses `bq ls --datasets --all --max_results=2` as `pmax-looker` and
-   requires exactly the configured reporting dataset. `datasets.list` names
+8. Phase 88 uses `bq ls --datasets --all --max_results=20` as `pmax-looker` and
+   requires exactly the configured reporting dataset once BigQuery's hidden
+   anonymous datasets are set aside: the reader's own cached query results live
+   in datasets whose names start with an underscore, which are not grants; the
+   probe records how many it saw. `datasets.list` names
    the API operation; BigQuery gates dataset visibility with `datasets.get`.
    For every other dataset exported from phase 00's config, the operator
    resolves one table with `bq ls --max_results=1`. As the reader,
@@ -283,7 +292,8 @@ the remaining items name their own phase or quota procedure.
    an empty dataset gains its first table.
 9. Phase 88 separately submits a `SELECT` on that same name in each denied
    dataset and a `CREATE TABLE` statement in reporting, with
-   `--maximum_bytes_billed=1048576`. Each must fail on data access or table
+   `--maximum_bytes_billed=10485760`, the 10 MiB BigQuery bills at least for
+   the one table a `SELECT` names. Each must fail on data access or table
    creation. A `bigquery.jobs.create` failure does not prove these denials
    and fails the phase. The CREATE target has a unique machine suffix and
    one-hour expiry to bound an unexpected privilege inversion; if it
@@ -333,8 +343,10 @@ independently proves the service-agent route. See [BigQuery audit logging](https
 [dataset visibility](https://docs.cloud.google.com/bigquery/docs/listing-datasets),
 and [tabledata.list permission](https://docs.cloud.google.com/bigquery/docs/reference/rest/v2/tabledata/list).
 
-Phase 80 adds `resource_labels` to the parity record: every configured dataset,
-both buckets, and the job, with observation time. It checks `app=pmax` and
+Phase 80 adds `resource_labels` to the parity record: every dataset the ladder
+creates, both buckets, and the job, with observation time. The ladder creates
+every configured dataset except `ci_scratch` and `ci_scratch_bq`, which no
+ladder phase creates, labels or checks. It checks `app=pmax` and
 `env` against config and retains only `app`, `env`, and `other_label_count`.
 The evidence excludes foreign label names and values. Dataset and bucket updates
 merge these two labels on every ladder run; the job deploy carries both too.
@@ -501,9 +513,19 @@ these samples do not assert a live result.
 ## Audit and alert contract
 
 Data Access audit logs are enabled for BigQuery and Secret Manager. The log
-metric `pmax_unexpected_secret_access` matches `AccessSecretVersion` by every
-principal except `pmax-runtime` and the named operator. The human-run phase
-40 creates or updates that log metric and the enabled `pMax pack unexpected
+metric `pmax_unexpected_secret_access` matches `AccessSecretVersion` calls of
+`secretmanager.googleapis.com` on the pack secret's versions only (resource
+name `^projects/<project number>/secrets/<secret name>/versions/[^/]+$`; audit
+entries carry the project number) by every principal except `pmax-runtime`
+and the operator member (`PMAX_OPERATOR_MEMBER` without its `user:` or `serviceAccount:` prefix;
+phase 40 refuses any other member type, since a group has no single address to exclude). Those entries carry the resource type
+`audited_resource`, which Monitoring defines and does not remap to `global`.
+Until the alert drill's test series shows which type carries the data, the
+policy has two conditions under OR, the same metric and threshold on
+`resource.type="audited_resource"` and on `resource.type="global"`, so it
+cannot miss silently. Its `autoClose` is 1800 seconds, so an open alert closes
+about 45 minutes after its data stops (the count starts 15 minutes after the
+last point). The human-run phase 40 creates or updates that log metric and the enabled `pMax pack unexpected
 secret access` alert policy, routed to `PMAX_NOTIFICATION_CHANNEL`, before the
 first live run. The operator supplies and verifies that channel in the phase
 inputs; no separate metric or policy creation is required.
@@ -514,7 +536,21 @@ that form ([notification channels](https://docs.cloud.google.com/monitoring/aler
 The failed-job policy in `alert-policy.json` uses
 `run.googleapis.com/job/completed_execution_count` with `result=failed`; it
 does not use log severity. Prove it once with Scheduler paused and prove a
-SKIPPED execution (a run refused by the lease) stays silent.
+SKIPPED execution (a run refused by the lease) stays silent. Phase 90 also
+maintains the log-based counter `pmax_daily_run_success` on the job's
+success line and the `pMax pack missed daily run` policy, a PromQL
+`absent_over_time` condition over 25 hours on that counter. It covers a
+failed, skipped, paused or never-started night alike and is relied on only
+after the alert drill has seeded and exercised it. Phase 60 creates or
+updates the Scheduler job with no retries and pauses it; phase 95 sets the
+three retries only after it has read this policy back as enabled, then
+resumes the job. The three threshold
+policies (failed job, secret access, BigQuery daily query quota) carry an `autoClose` of 1800
+seconds and close an open alert about 45 minutes after its data stops. The PromQL missed-run policy carries no
+`autoClose`, which Google documents PromQL alerts ignore: its alert closes 600
+seconds (the larger of 270 seconds and twice its 300-second evaluation
+interval) after the condition was last met. All four are managed through the GA
+`gcloud monitoring policies` group.
 
 Follow [Measure and prove the query quota](#measure-and-prove-the-query-quota)
 to set the allowance from one fixture run and prove an over-cap rejection. The
@@ -539,13 +575,16 @@ This is an operator-only live measurement using synthetic fixtures. Public CI
 runs offline and supplies no BigQuery usage measurement. Refresh and verify
 the operator ADC identity using the [migration identity check](../docs/migrations/v2.1.0.md#guard-resource-scope).
 Approve the isolated `pmax_ci_scratch` and `pmax_ci_scratch_bq` datasets and
-settle all other fixture users first: this function replaces fixture tables,
+settle all other fixture users first. The deploy ladder does not create or
+label these two; the function creates either one that is missing, and an
+existing pair from an earlier ladder is used as it is. This function replaces fixture tables,
 adjusts their scratch dataset expiry, and cleans up the tables it created.
 Do not use live datasets or run another fixture invocation concurrently.
 
 Run one complete fixture suite from the product root with the configured
-`PROJECT` and private `EVIDENCE` directory exported. This invokes the shipped
-`run_fixture_parity_bq`; it uses the committed synthetic inputs and ADC:
+`PROJECT` and private `EVIDENCE` directory exported. This invokes
+`run_fixture_parity_bq` from the test harness `tests/parity_fixture_harness.py`
+(it does not ship in the wheel); it uses the committed synthetic inputs and ADC:
 
 ```bash
 export PROJECT EVIDENCE
@@ -553,9 +592,11 @@ uv run python - <<'PY_FIXTURE_QUOTA'
 from datetime import datetime, timezone
 import json
 import os
+import sys
 from pathlib import Path
 from google.cloud import bigquery
-from pmax_pack.parity import run_fixture_parity_bq
+sys.path.insert(0, 'tests')
+from parity_fixture_harness import run_fixture_parity_bq
 
 started = datetime.now(timezone.utc).isoformat()
 passed = False

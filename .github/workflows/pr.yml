@@ -41,20 +41,19 @@ jobs:
       - name: Sync locked dependencies
         run: uv sync --locked
 
-      - name: Unit tests
-        run: uv run pytest -q
+      # -j4 runs the unit tests, the four deploy harnesses, the lints and
+      # the scrub side by side; each harness works in its own temporary directory.
+      - name: Gates (the same make target as a local run and a release push)
+        run: make -j4 gates
 
-      - name: Deploy harness
-        run: make deploy-test
-
-      - name: Validate GAQL fields offline
-        run: uv run python scripts/validate_gaql.py --api-version v25
-
-      - name: Lint SQL dataset references
-        run: uv run python scripts/lint_dataset_refs.py
-
-      - name: Render SQL templates and parse with sqlglot
-        run: uv run python scripts/parse_sql_templates.py
-
-      - name: Shape-only secret scrub
-        run: uv run python scripts/scrub_check.py .
+      # Audits the exact locked versions, every dependency group included, against
+      # the PyPI advisory feed. The auditor itself comes from the locked, hashed
+      # `audit` group in uv.lock. Only package names and versions leave the runner.
+      # Any export or service failure ends the step red, as a finding does.
+      - name: Dependency audit (locked versions)
+        run: |
+          set -euo pipefail
+          requirements="$RUNNER_TEMP/locked-requirements.txt"
+          uv export --locked --all-groups --no-emit-project --format requirements.txt --output-file "$requirements"
+          grep -q '==' "$requirements" || { echo "dependency audit: the lockfile export is empty" >&2; exit 1; }
+          uv run --locked --only-group audit pip-audit --requirement "$requirements" --require-hashes --disable-pip --progress-spinner off

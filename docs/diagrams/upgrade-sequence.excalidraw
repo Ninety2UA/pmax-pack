@@ -336,7 +336,7 @@
       "updated": 1,
       "version": 1,
       "versionNonce": 1307585103,
-      "width": 288,
+      "width": 228,
       "x": 750,
       "y": 450
     },
@@ -618,21 +618,21 @@
       "link": null,
       "locked": false,
       "opacity": 100,
-      "originalText": "Anchor runs\nreporting stays at\nlast candidate as_of",
+      "originalText": "Anchor runs\nrepublishes the\nrecorded as_of",
       "roughness": 1,
       "roundness": null,
       "seed": 1313249899,
       "strokeColor": "#52525B",
       "strokeStyle": "solid",
       "strokeWidth": 1,
-      "text": "Anchor runs\nreporting stays at\nlast candidate as_of",
+      "text": "Anchor runs\nrepublishes the\nrecorded as_of",
       "textAlign": "center",
       "type": "text",
       "updated": 1,
       "version": 1,
       "versionNonce": 28135009,
       "verticalAlign": "middle",
-      "width": 240.0,
+      "width": 180.0,
       "x": 774.0,
       "y": 470.5
     },
@@ -651,7 +651,7 @@
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
-      "height": 2.842170943040401e-14,
+      "height": 0.0,
       "id": "edge-0-prepare-pass1",
       "index": "aG",
       "isDeleted": false,
@@ -666,7 +666,7 @@
         ],
         [
           48,
-          2.842170943040401e-14
+          0
         ]
       ],
       "roughness": 1,
@@ -705,7 +705,7 @@
       "fillStyle": "solid",
       "frameId": null,
       "groupIds": [],
-      "height": 2.842170943040401e-14,
+      "height": 0.0,
       "id": "edge-1-pass1-review",
       "index": "aH",
       "isDeleted": false,
@@ -720,7 +720,7 @@
         ],
         [
           60,
-          2.842170943040401e-14
+          0
         ]
       ],
       "roughness": 1,

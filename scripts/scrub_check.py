@@ -6,17 +6,34 @@ Pattern lists are imported from src/pmax_pack/redact.py (one source of
 truth). Scans every text file under a path plus a filename denylist.
 Output names file, line, and the pattern class, never the matched value.
 
+A file that is not valid UTF-8 (an image, an archive, a file with one stray
+byte) gets the same secret, credential, field, assignment and private-term
+checks on a lossy UTF-8 decode, plus a private-term search in UTF-16 LE and
+UTF-16 BE at both byte alignments. A PNG also has its tEXt, zTXt and iTXt
+text chunks decoded (zTXt and compressed iTXt inflated) and checked like
+text. What the scrub still cannot see: text drawn into pixels (IDAT image
+data, WebP and JPEG pictures), text inside other compressed containers
+(zip, gzip, compressed PDF streams, WebP or JPEG metadata blocks), base64 or
+otherwise encoded payloads, and encodings other than UTF-8 and UTF-16.
+Published images therefore still need an eye on what they show.
+
 Usage:
     python3 scripts/scrub_check.py PATH
     python3 scripts/scrub_check.py PATH --terms PATH
     python3 scripts/scrub_check.py PATH --require-terms --terms PATH
+
+A term matches as a case-folded substring. A term that is a figure, such as
+1,234.56, matches as a whole number only, so the term list can hold the
+figures of a private report without hitting every longer number.
 """
 from __future__ import annotations
 
 import argparse
 import importlib.util
 import re
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 TEXT_SUFFIXES = {
@@ -149,6 +166,105 @@ def _load_terms(path: Path) -> list[str]:
     return terms
 
 
+# A term that is a figure (digits with optional thousands separators and a
+# decimal part, such as 1,234.56) matches as a whole number only: not inside
+# a longer number, where a coordinate or a hash would hit it by chance.
+_FIGURE_TERM = re.compile(r"[0-9][0-9.,]*[0-9]")
+
+
+def _term_hit(term: str, folded_text: str) -> bool:
+    folded = term.casefold()
+    if not _FIGURE_TERM.fullmatch(folded):
+        return folded in folded_text
+    return re.search(
+        r"(?<![0-9])(?<![0-9]\.)" + re.escape(folded) + r"(?![0-9])(?!\.[0-9])",
+        folded_text,
+    ) is not None
+
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# Inflated text chunks larger than this are reported instead of scanned.
+PNG_TEXT_LIMIT = 16 * 1024 * 1024
+
+
+def _scan_text(loc: str, text: str, terms: list[str], suffix: str = "") -> list[tuple[str, int, str]]:
+    hits: list[tuple[str, int, str]] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for pat, label in _FIELD_PATTERNS:
+            if pat.search(line):
+                hits.append((loc, lineno, label + suffix))
+        for pat, label in _CONTENT_PATTERNS:
+            if pat.search(line):
+                hits.append((loc, lineno, label + suffix))
+        if ASSIGNMENT_RE.search(line):
+            hits.append((loc, lineno, "credential_assignment" + suffix))
+        folded = line.casefold()
+        for term in terms:
+            if term and _term_hit(term, folded):
+                hits.append((loc, lineno, "denylist-term" + suffix))
+    return hits
+
+
+def _inflate(data: bytes) -> bytes:
+    inflater = zlib.decompressobj()
+    out = inflater.decompress(data, PNG_TEXT_LIMIT + 1)
+    if len(out) > PNG_TEXT_LIMIT:
+        raise ValueError("text chunk too large")
+    return out
+
+
+def _png_text_chunks(data: bytes) -> list[str]:
+    """Decode every tEXt, zTXt and iTXt chunk of a PNG; raise on damage."""
+    texts: list[str] = []
+    offset = len(PNG_SIGNATURE)
+    while offset < len(data):
+        if offset + 8 > len(data):
+            raise ValueError("truncated chunk header")
+        length, kind = struct.unpack(">I4s", data[offset:offset + 8])
+        body = data[offset + 8:offset + 8 + length]
+        if len(body) != length:
+            raise ValueError("truncated chunk")
+        offset += 12 + length
+        if kind == b"tEXt":
+            keyword, _, value = body.partition(b"\0")
+            texts.append((keyword + b" " + value).decode("latin-1"))
+        elif kind == b"zTXt":
+            keyword, _, rest = body.partition(b"\0")
+            texts.append(keyword.decode("latin-1") + " " + _inflate(rest[1:]).decode("latin-1"))
+        elif kind == b"iTXt":
+            keyword, _, rest = body.partition(b"\0")
+            compressed = rest[:1] == b"\1"
+            language, _, rest = rest[2:].partition(b"\0")
+            translated, _, value = rest.partition(b"\0")
+            if compressed:
+                value = _inflate(value)
+            texts.append(b" ".join((keyword, language, translated, value)).decode("utf-8", "replace"))
+        elif kind == b"IEND":
+            break
+    return texts
+
+
+def _scan_binary(loc: str, data: bytes, terms: list[str]) -> list[tuple[str, int, str]]:
+    # A file that is not UTF-8 text gets every text check on a
+    # lossy decode, so one stray byte cannot hide a credential beside it.
+    hits = _scan_text(loc, data.decode("utf-8", "replace"), terms, " (binary)")
+    for encoding in ("utf-16-le", "utf-16-be"):
+        for start in (0, 1):
+            folded = data[start:].decode(encoding, "replace").casefold()
+            for term in terms:
+                if term and _term_hit(term, folded):
+                    hits.append((loc, 1, f"denylist-term ({encoding})"))
+    if data.startswith(PNG_SIGNATURE):
+        try:
+            chunks = _png_text_chunks(data)
+        except (ValueError, zlib.error, struct.error):
+            hits.append((loc, 1, "scan-error (png text chunk)"))
+            chunks = []
+        for chunk in chunks:
+            hits.extend(_scan_text(loc, chunk, terms, " (png text chunk)"))
+    return hits
+
+
 def _scan_file(path: Path, terms: list[str]) -> list[tuple[str, int, str]]:
     hits: list[tuple[str, int, str]] = []
     loc = str(path)
@@ -160,45 +276,18 @@ def _scan_file(path: Path, terms: list[str]) -> list[tuple[str, int, str]]:
 
     forced = _is_forced_text(path)
     try:
-        text = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
+    except OSError:
+        hits.append((loc, 1, "scan-error"))
+        return hits
+    try:
+        text = data.decode("utf-8")
     except UnicodeDecodeError:
         if forced:
             hits.append((loc, 1, "scan-error"))
+        hits.extend(_scan_binary(loc, data, terms))
         return hits
-    except OSError:
-        if forced or _denied_filename(name) or name.lower() == GOOGLE_ADS_YAML:
-            hits.append((loc, 1, "scan-error"))
-        elif not hits:
-            hits.append((loc, 1, "scan-error"))
-        return hits
-
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        for pat, label in _FIELD_PATTERNS:
-            if pat.search(line):
-                hits.append((loc, lineno, label))
-        for pat, label in _CONTENT_PATTERNS:
-            if pat.search(line):
-                hits.append((loc, lineno, label))
-        # GitHub's OIDC permission is declarative workflow metadata, not a
-        # credential value. Keep this exception path-, key-, and value-scoped
-        # so actual token assignments remain blocking hits.
-        permission_parts = line.partition(":")
-        workflow_path = path.as_posix()
-        oidc_permission = (
-            (
-                workflow_path == ".github/workflows/trusted.yml"
-                or workflow_path.endswith("/.github/workflows/trusted.yml")
-            )
-            and permission_parts[0].strip() == "id-token"
-            and permission_parts[1] == ":"
-            and permission_parts[2].split("#", 1)[0].strip() in {"none", "write"}
-        )
-        if ASSIGNMENT_RE.search(line) and not oidc_permission:
-            hits.append((loc, lineno, "credential_assignment"))
-        folded = line.casefold()
-        for term in terms:
-            if term and term.casefold() in folded:
-                hits.append((loc, lineno, "denylist-term"))
+    hits.extend(_scan_text(loc, text, terms))
     return hits
 
 

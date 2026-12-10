@@ -28,4 +28,3 @@ steps:
     clustering_fields: [account_id]
     timeout_seconds: 17
     maximum_bytes_billed: 1234
-    write_mode: replace_partition

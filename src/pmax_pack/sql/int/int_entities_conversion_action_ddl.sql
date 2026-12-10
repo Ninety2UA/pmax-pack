@@ -15,5 +15,6 @@ SELECT
   CAST(NULL AS BOOL) AS inferred_removed,
   CAST(NULL AS STRING) AS attribute_provenance,
   CAST(NULL AS STRING) AS source_run_id,
-  CAST(NULL AS STRING) AS built_by_run_id
+  CAST(NULL AS STRING) AS built_by_run_id,
+  CAST(NULL AS BOOL) AS primary_for_goal
 LIMIT 0

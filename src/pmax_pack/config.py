@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 COHORT_BOUNDARY = frozenset(list(range(0, 15)) + [21, 30, 45, 60, 90])
 DEFAULT_COHORT_DAYS = [0, 1, 3, 5, 7, 14, 30]
 DEFAULT_REGION = "europe-west1"
+# BigQuery location of every pack dataset; the deploy ladder creates them there.
+DEFAULT_BIGQUERY_LOCATION = "EU"
 DEFAULT_API_VERSION = "v25"
 DEFAULT_RESTATEMENT_MARGIN_DAYS = 7
 DEFAULT_REPORTING_WINDOW_DAYS = 90
@@ -35,6 +37,10 @@ DEFAULT_TOLERANCE_CROSS_GRAIN = 0.0
 # Google campaign scores are rounded to two decimals in pinned query 09.
 # Freeze one displayed score unit instead of learning tolerance from live data.
 DEFAULT_TOLERANCE_PARITY = 0.01
+# The cohort checks compare FLOAT64 sums with tol(ref) = GREATEST(floor,
+# rel * ABS(ref)), never exactly: summing in another order moves the last bits.
+DEFAULT_COHORT_ABS_FLOOR = 1e-9
+DEFAULT_COHORT_REL_TOL = 1e-9
 
 DEFAULT_DATASETS = {
     "raw": "pmax_raw",
@@ -123,6 +129,8 @@ def _as_principals(value: Any, named: str) -> list[str]:
 class Deployment:
     project: str
     region: str = DEFAULT_REGION
+    # One configured BigQuery location instead of an "EU" literal per call.
+    bigquery_location: str = DEFAULT_BIGQUERY_LOCATION
 
 
 @dataclass
@@ -152,8 +160,12 @@ class Tolerances:
 
     campaign_reconciliation: float = DEFAULT_TOLERANCE_CAMPAIGN
     asset_vs_campaign: float = DEFAULT_TOLERANCE_ASSET_VS_CAMPAIGN
+    # Unused: no SQL template reads it any more.
+    # Still parsed so older config files keep loading.
     cross_grain: float = DEFAULT_TOLERANCE_CROSS_GRAIN
     parity: float = DEFAULT_TOLERANCE_PARITY
+    cohort_abs_floor: float = DEFAULT_COHORT_ABS_FLOOR
+    cohort_rel_tol: float = DEFAULT_COHORT_REL_TOL
 
 
 @dataclass
@@ -177,6 +189,44 @@ class Config:
     looker_service_agents: list[str] = field(default_factory=list, repr=False)
 
 
+def require_configured_account(config: Config, account: str) -> str:
+    """Return ``account`` when the deployment configures it, else refuse."""
+    if str(account) not in {str(item) for item in config.accounts}:
+        raise ValueError(
+            "account is not in this deployment's configured accounts"
+        )
+    return str(account)
+
+
+_TOP_LEVEL_KEYS = frozenset({
+    "accounts", "bulk_expansion", "mcc", "storage", "reporting_window_days",
+    "env", "editors", "looker_service_agents", "start_date",
+    "restatement_margin_days", "cohort_days", "tolerances", "timezone_override",
+    "deployment", "datasets", "buckets", "api_version",
+})
+_TOLERANCE_KEYS = frozenset({
+    "campaign_reconciliation", "asset_vs_campaign", "cross_grain", "parity",
+})
+_DEPLOYMENT_KEYS = frozenset({"project", "region", "bigquery_location"})
+_BUCKET_KEYS = frozenset({"report_bucket", "config_bucket"})
+
+
+def _warn_unknown_keys(
+    mapping: dict[Any, Any], known: frozenset[str], prefix: str,
+) -> None:
+    """Name a misspelled key at parse time instead of silently applying its
+    default. A warning, not a refusal: unknown keys stay ignored so a
+    config written for a newer release still parses on a rolled-back image.
+    """
+    for key in sorted(str(key) for key in mapping if key not in known):
+        log.warning(
+            "%s%s: unknown key ignored; check the spelling against "
+            "config/example.yaml",
+            prefix,
+            key,
+        )
+
+
 def parse_config(
     raw: dict[str, Any],
     run_date: date | None = None,
@@ -190,6 +240,7 @@ def parse_config(
     """
     if not isinstance(raw, dict):
         raise ValueError("root: config must be a mapping")
+    _warn_unknown_keys(raw, _TOP_LEVEL_KEYS, "")
 
     accounts_raw = raw.get("accounts")
     if not isinstance(accounts_raw, list) or not accounts_raw:
@@ -206,6 +257,9 @@ def parse_config(
                 "accounts: must be a non-empty list of 10-digit customer ids "
                 "without dashes"
             ) from None
+    duplicates = sorted({acct for acct in accounts if accounts.count(acct) > 1})
+    if duplicates:
+        raise ValueError("accounts: duplicate customer id " + ", ".join(duplicates))
 
     bulk_raw = raw.get("bulk_expansion", False)
     if bulk_raw is None:
@@ -300,12 +354,23 @@ def parse_config(
                     f"{item} is not in the boundary set {_boundary_message()}"
                 )
             cohort_days.append(item)
+    # Campaign and asset-group cohort rows start at age 1, and a rung past
+    # the reporting window is trimmed, so a ladder without an age from 1
+    # through the reporting window leaves a spending key no row to carry
+    # its cost when the conversion window is unknown.
+    if not any(1 <= day <= reporting_window_days for day in cohort_days):
+        raise ValueError(
+            f"cohort_days: {cohort_days} holds no age from 1 through "
+            f"reporting_window_days ({reporting_window_days}); add a rung "
+            "inside the reporting window"
+        )
 
     t_raw = raw.get("tolerances") or {}
     if t_raw in ("", []):
         t_raw = {}
     if not isinstance(t_raw, dict):
         raise ValueError("tolerances: must be a mapping of fraction defaults")
+    _warn_unknown_keys(t_raw, _TOLERANCE_KEYS, "tolerances.")
     tolerances = Tolerances(
         campaign_reconciliation=_as_number(
             t_raw.get("campaign_reconciliation", DEFAULT_TOLERANCE_CAMPAIGN),
@@ -315,6 +380,7 @@ def parse_config(
             t_raw.get("asset_vs_campaign", DEFAULT_TOLERANCE_ASSET_VS_CAMPAIGN),
             "tolerances.asset_vs_campaign",
         ),
+        # Accepted and validated for older configs; nothing reads it (unused).
         cross_grain=_as_number(
             t_raw.get("cross_grain", DEFAULT_TOLERANCE_CROSS_GRAIN),
             "tolerances.cross_grain",
@@ -338,6 +404,8 @@ def parse_config(
             ) from exc
 
     dep = raw.get("deployment")
+    if isinstance(dep, dict):
+        _warn_unknown_keys(dep, _DEPLOYMENT_KEYS, "deployment.")
     project = _require(
         dep if isinstance(dep, dict) else None,
         "project",
@@ -346,11 +414,17 @@ def parse_config(
     region = DEFAULT_REGION
     if isinstance(dep, dict) and dep.get("region") not in (None, ""):
         region = str(dep["region"])
-    deployment = Deployment(project=str(project), region=region)
+    bigquery_location = DEFAULT_BIGQUERY_LOCATION
+    if isinstance(dep, dict) and dep.get("bigquery_location") not in (None, ""):
+        bigquery_location = str(dep["bigquery_location"])
+    deployment = Deployment(
+        project=str(project), region=region, bigquery_location=bigquery_location,
+    )
 
     ds_raw = raw.get("datasets") or {}
     if not isinstance(ds_raw, dict):
         raise ValueError("datasets: must be a mapping")
+    _warn_unknown_keys(ds_raw, frozenset(DEFAULT_DATASETS), "datasets.")
     dataset_values: dict[str, str] = {}
     for field, default in DEFAULT_DATASETS.items():
         configured = ds_raw.get(field)
@@ -392,6 +466,8 @@ def parse_config(
             raise ValueError(f"datasets.{field}: must end with {suffix}")
 
     buckets_raw = raw.get("buckets")
+    if isinstance(buckets_raw, dict):
+        _warn_unknown_keys(buckets_raw, _BUCKET_KEYS, "buckets.")
     report_bucket = _require(
         buckets_raw if isinstance(buckets_raw, dict) else None,
         "report_bucket",

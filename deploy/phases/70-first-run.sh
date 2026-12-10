@@ -75,7 +75,11 @@ phase70_poll_failure() {
 }
 
 PHASE70_LABEL_RUN_ID="ladder-70-$(date -u +%Y%m%d%H%M%S)"
+# The run evidence read expects exactly one ledger row. bq prints at most
+# --max_rows rows and drops the rest silently, so the bound is set to two: a
+# second row reaches the one-row check below instead of being cut off.
 PHASE70_QUERY_FLAGS=(
+  --max_rows=2
   --maximum_bytes_billed=10737418240
   --label=app:pmax
   "--label=env:$PMAX_ENV"
@@ -164,6 +168,7 @@ for PHASE70_STEP in "${PHASE70_STEPS[@]}"; do
   for ((attempt = 1; attempt <= STEP_MAX_EXECUTIONS; attempt++)); do
     DEPLOY_PHASE70_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     if [[ "$PLAN" -eq 1 ]]; then
+      assert_ladder_idle 70-first-run
       print_command gcloud run jobs execute pmax-pack-daily --project="$PROJECT" \
         --region="$REGION" --task-timeout=24h --args="$EXECUTION_ARGS" \
         ${EXECUTION_ENV_ARG:+"$EXECUTION_ENV_ARG"} \
@@ -174,8 +179,8 @@ for PHASE70_STEP in "${PHASE70_STEPS[@]}"; do
         --format="value(status.completionTime,status.succeededCount,status.failedCount)" \
         --quiet
       build_run_evidence_sql
-      print_command bq query --project_id="$PROJECT" --location=EU \
-        --use_legacy_sql=false --format=json "${PHASE70_QUERY_FLAGS[@]}" \
+      print_command bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
+        --use_legacy_sql=false "${PHASE70_QUERY_FLAGS[@]}" \
         --parameter=started_at:TIMESTAMP:"$DEPLOY_PHASE70_STARTED_AT" \
         "$RUN_EVIDENCE_SQL"
       if [[ "$PHASE70_STEP" == run && "$STORAGE" == incremental ]]; then
@@ -214,6 +219,9 @@ PY
       echo "adopting in-flight execution $EXECUTION_NAME"
     fi
     if [[ "$EXECUTION_ADOPTED" -eq 0 ]]; then
+      # A new execution starts only on an idle ladder; an adopted
+      # in-flight execution is this phase's own and is polled instead.
+      assert_ladder_idle 70-first-run
       capture_cmd EXECUTION_NAME gcloud run jobs execute pmax-pack-daily \
         --project="$PROJECT" --region="$REGION" --task-timeout=24h \
         --args="$EXECUTION_ARGS" ${EXECUTION_ENV_ARG:+"$EXECUTION_ENV_ARG"} \
@@ -259,8 +267,8 @@ PY
       esac
     fi
     build_run_evidence_sql
-    RUN_EVIDENCE_JSON="$(bq query --project_id="$PROJECT" --location=EU \
-      --use_legacy_sql=false --format=json "${PHASE70_QUERY_FLAGS[@]}" \
+    RUN_EVIDENCE_JSON="$(bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
+      --use_legacy_sql=false "${PHASE70_QUERY_FLAGS[@]}" \
       --parameter=started_at:TIMESTAMP:"$DEPLOY_PHASE70_STARTED_AT" \
       "$RUN_EVIDENCE_SQL")"
     rm -f -- "$EXECUTION_RECORD"

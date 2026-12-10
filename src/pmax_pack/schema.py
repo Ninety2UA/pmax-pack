@@ -540,6 +540,10 @@ RAW_TABLES: dict[str, TableSpec] = {
             _sf("view_through_lookback_window_days", "INT64"),
             _sf("include_in_conversions_metric", "BOOL"),
             _sf("conversion_action_type", "STRING"),
+            # Added after the first installs; the deploy migration adds the
+            # column to older raw tables. SQL reads it by name, tolerating its
+            # absence, so a rebuild works from raw loaded before it.
+            _sf("primary_for_goal", "BOOL"),
         ],
         "snapshot_date",
         ["account_id", "conversion_action_id"],
@@ -560,6 +564,69 @@ RAW_TABLES: dict[str, TableSpec] = {
         ["account_id"],
         "Family D: customer currency, timezone, and descriptive name.",
     ),
+}
+
+# The natural key of each raw table. A raw table can hold an earlier and a
+# corrected row for one key; the transform reads only the latest load per key
+# (newest loaded_at, then the greatest run_id), through runner.raw_latest.
+RAW_LATEST_KEYS: dict[str, tuple[str, ...]] = {
+    "volume_campaign": (
+        "date", "account_id", "campaign_id", "ad_network_type",
+    ),
+    "volume_asset_group": (
+        "date", "account_id", "campaign_id", "asset_group_id", "ad_network_type",
+    ),
+    "volume_asset": (
+        "date", "account_id", "campaign_id", "asset_group_id", "asset_id",
+        "field_type", "ad_network_type",
+    ),
+    "conv_campaign": (
+        "date", "account_id", "campaign_id", "ad_network_type",
+        "conversion_action",
+    ),
+    "conv_asset_group": (
+        "date", "account_id", "campaign_id", "asset_group_id",
+        "ad_network_type", "conversion_action",
+    ),
+    "conv_asset": (
+        "date", "account_id", "campaign_id", "asset_group_id", "asset_id",
+        "field_type", "ad_network_type", "conversion_action",
+    ),
+    "lag_campaign": (
+        "date", "account_id", "campaign_id", "ad_network_type",
+        "conversion_action", "conversion_lag_bucket",
+    ),
+    "lag_asset_group": (
+        "date", "account_id", "campaign_id", "asset_group_id",
+        "ad_network_type", "conversion_action", "conversion_lag_bucket",
+    ),
+    "entities_campaign": ("snapshot_date", "account_id", "campaign_id"),
+    "entities_asset_group": (
+        "snapshot_date", "account_id", "campaign_id", "asset_group_id",
+    ),
+    "entities_asset_group_asset": (
+        "snapshot_date", "account_id", "campaign_id", "asset_group_id",
+        "asset_id", "field_type",
+    ),
+    "entities_asset": (
+        "snapshot_date", "account_id", "campaign_id", "asset_group_id",
+        "asset_id",
+    ),
+    "entities_asset_group_signal": (
+        "snapshot_date", "account_id", "campaign_id", "asset_group_id",
+        "signal_resource_name",
+    ),
+    "entities_campaign_asset": (
+        "snapshot_date", "account_id", "campaign_id", "asset_resource_name",
+        "field_type",
+    ),
+    "entities_customer_asset": (
+        "snapshot_date", "account_id", "asset_resource_name", "field_type",
+    ),
+    "entities_conversion_action": (
+        "snapshot_date", "account_id", "conversion_action_id",
+    ),
+    "entities_customer": ("snapshot_date", "account_id"),
 }
 
 # Append-only observation log. Partitioned by observed_date; never

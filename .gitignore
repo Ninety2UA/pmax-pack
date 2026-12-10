@@ -11,3 +11,6 @@ build/
 .coverage
 htmlcov/
 .DS_Store
+
+# retention apply lock files, left beside the record
+deployments/**/*.lock

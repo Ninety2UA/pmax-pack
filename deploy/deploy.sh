@@ -10,7 +10,7 @@ PHASE_ROOT="$ROOT/deploy/phases"
 usage() {
   cat >&2 <<'EOF'
 usage: deploy.sh --project PROJECT --region REGION --config-uri gs://BUCKET/OBJECT \
-  --credential-file PATH [--config-file PATH] [--plan|--yes] [--upgrade]
+  --credential-file PATH [--config-file PATH] [--plan] [--upgrade]
 EOF
   exit 2
 }
@@ -26,7 +26,6 @@ CONFIG_URI=""
 CONFIG_FILE=""
 CREDENTIAL_FILE=""
 PLAN=0
-ASSUME_YES=0
 UPGRADE=0
 
 while [[ $# -gt 0 ]]; do
@@ -37,7 +36,8 @@ while [[ $# -gt 0 ]]; do
     --config-file) CONFIG_FILE="${2:-}"; shift 2 ;;
     --credential-file) CREDENTIAL_FILE="${2:-}"; shift 2 ;;
     --plan) PLAN=1; shift ;;
-    --yes) ASSUME_YES=1; shift ;;
+    # --yes never authorized anything; it is refused outright.
+    --yes) die "--yes is not supported: human-run phases need a TTY answer or PMAX_CONFIRMED_PHASES" ;;
     --upgrade) UPGRADE=1; shift ;;
     -h|--help) usage ;;
     *) usage ;;
@@ -49,11 +49,10 @@ done
 [[ "$CONFIG_URI" == gs://*/* ]] || die "--config-uri must name a gs:// bucket object"
 [[ -f "$CREDENTIAL_FILE" ]] || die "credential file is missing"
 [[ -z "$CONFIG_FILE" || -f "$CONFIG_FILE" ]] || die "--config-file is missing"
-[[ "$PLAN" -eq 0 || "$ASSUME_YES" -eq 0 ]] || die "--plan and --yes are mutually exclusive"
 [[ -z "${PMAX_SIGNED_REVIEW:-}" || -n "${PMAX_IMAGE_REF:-}" ]] || \
   die "PMAX_SIGNED_REVIEW requires PMAX_IMAGE_REF; a signed pass must never build"
 # The signed review (85) is interactive or file-bound by nature: refuse a pre-confirmation
-# before any phase runs, not at phase 85's turn (round-3 confirmation F1).
+# before any phase runs, not at phase 85's turn.
 case ",${PMAX_CONFIRMED_PHASES:-}," in
   *",85-review,"*) die "PMAX_CONFIRMED_PHASES must not list 85-review; signed review is interactive or file-bound" ;;
 esac
@@ -67,8 +66,16 @@ PHASE_STATE="$WORK_DIR/phase-state.env"
 CONFIG_LOCAL="$WORK_DIR/config.yaml"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-export ROOT PROJECT REGION CONFIG_URI CONFIG_FILE CREDENTIAL_FILE PLAN ASSUME_YES UPGRADE
+export ROOT PROJECT REGION CONFIG_URI CONFIG_FILE CREDENTIAL_FILE PLAN UPGRADE
 export WORK_DIR PHASE_STATE CONFIG_LOCAL
+# No gcloud or bq call in the ladder may wait on a hidden prompt; an
+# expired credential once held bq on a reauthentication prompt for most of a
+# day. CLOUDSDK_CORE_DISABLE_PROMPTS sets the gcloud property core/disable_prompts,
+# which the gcloud reference documents for gcloud only; gcloud leaves also pass
+# --quiet. Every bq call passes --headless=true, the bq global flag for a session
+# without user interaction (bq --help). Neither is documented to cover bq's
+# reauthentication prompt, so the operator signs in fresh before a pass.
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
 print_command() {
   printf 'PLAN  '
@@ -97,12 +104,73 @@ capture_cmd() {
   printf -v "$target" '%s' "$value"
 }
 
+# A describe that fails is "absent" only when its answer proves a 404;
+# any other failure (permission, network, quota) stops the phase instead of
+# letting it create over a resource it could not read. Both streams are read:
+# bq prints "BigQuery error in show operation: Not found: Dataset ..." on
+# stdout, wrapped across lines, and gcloud prints its errors on stderr. A
+# permission or authentication answer is checked first, because gcloud words a
+# 403 as "does not have permission ... (or it may not exist)" and a quoted
+# resource name may itself hold "404". Only use this for a describe whose CLI
+# answers an absent resource with a 404; `gcloud iam service-accounts describe`
+# answers PERMISSION_DENIED instead, so phase 40 lists service accounts.
+resource_exists() {
+  local label="$1"
+  shift
+  # The numeric code counts only next to the words the CLIs print with it: a
+  # project, bucket or account name may hold "401" or "403" in a 404 answer.
+  local denied_re='(HTTP ?Error|HTTP|status|code|error)[^a-z0-9]{0,3}40[13]([^0-9]|$)|PERMISSION_DENIED|UNAUTHENTICATED|access denied|permission denied|does not have permission'
+  local absent_re='(^|[^0-9])404([^0-9]|$)|not[ _]?found'
+  local answer_file answer
+  answer_file="$(mktemp "${WORK_DIR:-${TMPDIR:-/tmp}}/describe.XXXXXX")"
+  if "$@" >"$answer_file" 2>&1; then
+    rm -f "$answer_file"
+    return 0
+  fi
+  # Join wrapped lines so "Not" and "found:" on two lines still read as one.
+  answer="$(tr -s '[:space:]' ' ' <"$answer_file")"
+  rm -f "$answer_file"
+  if grep -Eiq "$denied_re" <<<"$answer"; then
+    echo "${answer:0:400}" >&2
+    die "could not read $label: the read was refused (permission or authentication), which does not prove it absent"
+  fi
+  if grep -Eiq "$absent_re" <<<"$answer"; then
+    return 1
+  fi
+  echo "${answer:0:400}" >&2
+  die "could not read $label: the read failed without proving it absent"
+}
+
 capture_readonly() {
   local target="$1"
   shift
   local value
   value="$("$@")"
   printf -v "$target" '%s' "$value"
+}
+
+# Create the alert policy that has this display name, or update it in place
+# when one exists. An optional earlier display name finds a policy created
+# before a rename. A plan prints the list and the create. The first argument
+# runs the write: run_cmd, or phase 40's iam_cmd, which hides principals.
+upsert_alert_policy() {
+  local writer="$1" display_name="$2" policy_file="$3" earlier_name="${4:-}"
+  local _alert_policy_name
+  capture_cmd _alert_policy_name gcloud monitoring policies list \
+    --project="$PROJECT" --filter="displayName='$display_name'" \
+    --limit=1 --format="value(name)" --quiet
+  if [[ "$PLAN" -eq 0 && -z "$_alert_policy_name" && -n "$earlier_name" ]]; then
+    capture_cmd _alert_policy_name gcloud monitoring policies list \
+      --project="$PROJECT" --filter="displayName='$earlier_name'" \
+      --limit=1 --format="value(name)" --quiet
+  fi
+  if [[ "$PLAN" -eq 1 || -z "$_alert_policy_name" ]]; then
+    "$writer" gcloud monitoring policies create --project="$PROJECT" \
+      --policy-from-file="$policy_file" --quiet
+  else
+    "$writer" gcloud monitoring policies update "$_alert_policy_name" \
+      --project="$PROJECT" --policy-from-file="$policy_file" --quiet
+  fi
 }
 
 confirm_human_phase() {
@@ -254,7 +322,7 @@ verify_anchor_checkout() {
     ANCHOR_SOURCE_KIND=PLAN_SOURCE
     ANCHOR_DIGEST=PLAN_DIGEST
   else
-    [[ -f "$record" ]] || die "rollback-anchor.txt must record the anchor source commit"
+    [[ -f "$record" ]] || die "rollback-anchor.txt must record the anchor digest and source commit"
     capture_cmd ANCHOR_SOURCE_COMMIT git -C "$PMAX_ANCHOR_CHECKOUT" rev-parse HEAD
     binding="$(uv run python - "$record" "$ANCHOR_SOURCE_COMMIT" <<'PY_ANCHOR_IDENTITY'
 import re
@@ -291,12 +359,38 @@ PY_ANCHOR_IDENTITY
     [[ -z "$checkout_changes" ]] || die "anchor checkout must be clean: tracked or untracked changes found"
   fi
   export ANCHOR_SOURCE_COMMIT ANCHOR_SOURCE_KIND ANCHOR_DIGEST
+  verify_anchor_digest
+}
+
+# The anchor is the release that was live before the upgrade, so
+# rollback-anchor.txt must name the image the Job ran then: the Job's own image
+# until phase 50 deploys the candidate, and the image phase 25 recorded in
+# previous-image.txt once the Job runs the candidate. Read-only.
+verify_anchor_digest() {
+  local job_image pre_upgrade candidate="${PMAX_IMAGE_REF:-${IMAGE_REF:-}}"
+  local pointer="$ROOT/deployments/$PROJECT/previous-image.txt"
+  capture_cmd job_image gcloud run jobs describe pmax-pack-daily --project="$PROJECT" \
+    --region="$REGION" --format="value(spec.template.spec.template.spec.containers[0].image)" --quiet
+  if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  require rollback-anchor.txt anchor_digest to equal the pre-upgrade image: the Job's image, or previous-image.txt once the Job runs the candidate"
+    return 0
+  fi
+  if [[ -n "$candidate" && "$job_image" == "$candidate" ]]; then
+    [[ -s "$pointer" && ! -L "$pointer" ]] || \
+      die "the Job runs the candidate and previous-image.txt is missing: the pre-upgrade image is unknown"
+    pre_upgrade="$(<"$pointer")"
+  else
+    pre_upgrade="$job_image"
+  fi
+  [[ "$pre_upgrade" == *@sha256:* ]] || die "the pre-upgrade image is not digest-pinned: $pre_upgrade"
+  [[ "$ANCHOR_DIGEST" == "$pre_upgrade" ]] || \
+    die "rollback-anchor.txt anchor_digest is not the image the Job ran before the upgrade ($pre_upgrade)"
 }
 
 capture_retention_operator() {
   local cli_account
   capture_cmd cli_account env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= \
-    gcloud config get-value account --quiet
+    gcloud config get account --quiet
   RETENTION_OPERATOR_IMPERSONATION=""
   RETENTION_OPERATOR_ADC_VERIFIED=false
   if [[ "$PLAN" -eq 1 ]]; then
@@ -310,47 +404,19 @@ capture_retention_operator() {
     env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_RETENTION_CLI_ACCOUNT="$cli_account" \
       uv run python - <<'PY_ADC'
 # RETENTION_ADC_PRINCIPAL
-import json
+# The one copy of the user-credential check lives in the package; a live
+# pmax-pack retention --apply runs it again. The ladder adds the comparison
+# with the gcloud CLI account. The token stays inside that function.
 import os
-from pathlib import Path
 
-# Match the ADC lookup used by bigquery.Client, including explicit file overrides.
-# https://docs.cloud.google.com/docs/authentication/application-default-credentials
-from google.auth import _cloud_sdk
+from pmax_pack.retention import verify_operator_credentials
 
-path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or _cloud_sdk.get_application_default_credentials_path()
 try:
-    document = json.loads(Path(path).read_text(encoding="utf-8"))
-except (OSError, ValueError):
-    raise SystemExit("retention ADC user credential file is missing or invalid") from None
-if (not isinstance(document, dict) or document.get("type") != "authorized_user"
-        or document.get("service_account_impersonation_url")):
-    raise SystemExit("retention ADC must be a user credential, never impersonated or service-account credentials")
-try:
-    import google.auth
-    from google.auth.transport.requests import Request
-    from google.oauth2.credentials import Credentials
-    import requests
-
-    credentials, _ = google.auth.default()
-    if not isinstance(credentials, Credentials):
-        raise SystemExit("retention ADC must be a user credential")
-    credentials.refresh(Request())
-    # Token stays inside this process, never in argv, output, or a local record.
-    # https://docs.cloud.google.com/docs/authentication/token-types#user_access_tokens
-    response = requests.get("https://oauth2.googleapis.com/tokeninfo",
-                            params=[("access_token", credentials.token)], timeout=20)
-    response.raise_for_status()
-    identity = response.json()
-except Exception:
-    raise SystemExit("retention ADC principal verification failed; refresh user ADC and retry") from None
-email = identity.get("email") if isinstance(identity, dict) else None
-verified = identity.get("email_verified") if isinstance(identity, dict) else None
-if (not isinstance(email, str) or not email or verified not in (True, "true")
-        or email.lower().endswith(".gserviceaccount.com")):
-    raise SystemExit("retention ADC tokeninfo did not return a verified user principal")
-if email.casefold() != os.environ["PMAX_RETENTION_CLI_ACCOUNT"].casefold():
-    raise SystemExit("retention ADC principal differs from the CLI account")
+    principal = verify_operator_credentials().principal
+except ValueError as exc:
+    raise SystemExit(str(exc)) from None
+if principal.casefold() != os.environ["PMAX_RETENTION_CLI_ACCOUNT"].casefold():
+    raise SystemExit("retention: ADC principal differs from the CLI account")
 PY_ADC
     RETENTION_OPERATOR_ACCOUNT="$cli_account"
     RETENTION_OPERATOR_ADC_VERIFIED=true
@@ -509,8 +575,11 @@ record_pass1_skipped_execution() {
     [[ "$recorded_generation" != "$LADDER_GENERATION" ]] || return 0
     [[ "${LADDER_PASS_NUMBER:-1}" == 1 ]] || die "pass-1 SKIPPED execution evidence is missing"
   fi
-  local -a skipped_query=(bq query --project_id="$PROJECT" --location=EU --use_legacy_sql=false --format=json
-    --maximum_bytes_billed=10737418240 --label=app:pmax --label="env:$PMAX_ENV"
+  # The read expects the owner and the contender run, two rows. bq prints at most
+  # --max_rows rows and drops the rest silently; three lets an extra row reach
+  # the two-row check below.
+  local -a skipped_query=(bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query --use_legacy_sql=false
+    --max_rows=3 --maximum_bytes_billed=10737418240 --label=app:pmax --label="env:$PMAX_ENV"
     --label="run_id:ladder-75-$RUN_DAY" --label=stage:ladder-75
     --parameter=phase_started_at:TIMESTAMP:"$LEASE_PHASE_STARTED_AT"
     --parameter=owner_run_id::"$OWNER_RUN_ID" --parameter=contender_run_id::"$CONTENDER_RUN_ID" "$sql")
@@ -649,6 +718,18 @@ def repository_head_commit():
     return commit
 
 
+def product_tree():
+    # The tree of the product folder at HEAD. Image reuse is bound to it, so a
+    # commit elsewhere in the repository keeps the image and any change under
+    # the product folder needs a new build. HEAD:./ resolves against -C.
+    result = subprocess.run(["git", "-C", str(directory.parents[1]), "rev-parse", "HEAD:./"],
+                            capture_output=True, text=True)
+    tree = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", tree):
+        refuse("cannot resolve the product tree for ladder generation")
+    return tree
+
+
 def save(state):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory.chmod(0o700)
@@ -668,6 +749,56 @@ def write_active(rows):
         json.dump(rows, stream, indent=2)
         stream.write("\n")
     temporary.replace(active)
+
+
+def check_triple(rows):
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        refuse("observation baseline must contain one triple")
+    for field in ("row_count", "observed_days"):
+        cell = rows[0].get(field)
+        if type(cell) not in (int, str) or not re.fullmatch(r"[0-9]+", str(cell)):
+            refuse("observation baseline has an invalid " + field)
+    latest = rows[0].get("latest_observed_day")
+    if latest is not None and (not isinstance(latest, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", latest)):
+        refuse("observation baseline has an invalid latest_observed_day")
+
+
+def write_baseline(target, rows):
+    # The file is written in full under a temporary name and then linked into
+    # place, which fails when the name exists. A crash leaves either no
+    # baseline or a complete one, never a partial file.
+    temporary = directory / (".observation-baseline-" + uuid.uuid4().hex)
+    try:
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            json.dump(rows, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, target)
+    except FileExistsError:
+        refuse("refusing to overwrite observation baseline: " + target.name)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def adopt_unrecorded_baseline(state):
+    # A capture writes the baseline file and then saves the state. When it
+    # stops between the two, the complete file is on disk but not in the
+    # state. The retry takes that file as this pass's baseline, so the pass
+    # ends with the reading the first attempt took, as it would without the
+    # stop. The file is checked before it is taken.
+    number = str(state["pass_number"])
+    current = baseline_path(state, state["pass_number"])
+    if number in state["baselines"] or not (current.exists() or current.is_symlink()):
+        return
+    if current.is_symlink() or not current.is_file():
+        refuse("unrecorded observation baseline is unsafe: " + current.name)
+    try:
+        rows = json.loads(current.read_text())
+    except (OSError, ValueError):
+        refuse("unrecorded observation baseline is malformed: " + current.name)
+    check_triple(rows)
+    state["baselines"][number] = current.name
 
 
 def output(state):
@@ -695,6 +826,9 @@ if action == "prepare":
     fresh = (state is None or completed(state)
              or (requested and state["image_ref"] not in (None, requested))
              or (not requested and force == "1"))
+    if not fresh:
+        # Before the signed pass checks for its pass-1 baseline.
+        adopt_unrecorded_baseline(state)
     if fresh:
         if signed and upgrade == "1":
             refuse("signed upgrade lacks its pass-1 continuation and observation baseline")
@@ -702,6 +836,7 @@ if action == "prepare":
                  "generation": uuid.uuid4().hex, "pass_number": 1,
                  "image_ref": requested or None, "upgrade": upgrade == "1",
                  "baselines": {}, "repository_head_commit": repository_head_commit(),
+                 "product_tree": product_tree(),
                  "started_at": datetime.now(timezone.utc).isoformat()}
     elif signed:
         if not requested or requested != state["image_ref"]:
@@ -709,9 +844,7 @@ if action == "prepare":
         if state["upgrade"] and "1" not in state["baselines"]:
             refuse("signed upgrade lacks its pass-1 observation baseline")
         state["pass_number"] = 2
-    current = baseline_path(state, state["pass_number"])
-    if current.exists() and str(state["pass_number"]) not in state["baselines"]:
-        refuse("refusing to overwrite observation baseline: " + current.name)
+    adopt_unrecorded_baseline(state)
     save(state)
 elif state is None:
     refuse("phase 25 must prepare the ladder continuation before phase 50")
@@ -755,24 +888,12 @@ elif action in ("capture", "active"):
     if action == "capture" and number in state["baselines"]:
         refuse("refusing to overwrite observation baseline: " + state["baselines"][number])
     rows = json.loads(value)
-    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
-        refuse("observation baseline must contain one triple")
-    for field in ("row_count", "observed_days"):
-        cell = rows[0].get(field)
-        if type(cell) not in (int, str) or not re.fullmatch(r"[0-9]+", str(cell)):
-            refuse("observation baseline has an invalid " + field)
-    latest = rows[0].get("latest_observed_day")
-    if latest is not None and (not isinstance(latest, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", latest)):
-        refuse("observation baseline has an invalid latest_observed_day")
+    check_triple(rows)
     if action == "capture":
+        # A stop after this write and before save leaves a complete file that
+        # the next prepare takes as this pass's baseline.
         target = baseline_path(state, state["pass_number"])
-        try:
-            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            refuse("refusing to overwrite observation baseline: " + target.name)
-        with os.fdopen(descriptor, "w") as stream:
-            json.dump(rows, stream, indent=2)
-            stream.write("\n")
+        write_baseline(target, rows)
         state["baselines"][number] = target.name
         save(state)
     write_active(rows)
@@ -790,7 +911,10 @@ elif action == "bind":
             try:
                 os.link(old, target)
             except FileExistsError:
-                refuse("refusing to overwrite observation baseline: " + target.name)
+                # A bind that stopped after this link and before save left the
+                # same file under the new name; only a different file refuses.
+                if target.is_symlink() or not os.path.samefile(old, target):
+                    refuse("refusing to overwrite observation baseline: " + target.name)
             state["baselines"][number] = target.name
         save(state)
         for old in pending.values():
@@ -805,8 +929,10 @@ elif action == "validate_reuse":
         age = datetime.now(timezone.utc) - started
     except (KeyError, TypeError, ValueError):
         refuse("generation time is invalid; use PMAX_FORCE_BUILD=1")
-    if state.get("repository_head_commit") != repository_head_commit() or not timedelta(0) <= age <= timedelta(days=7):
-        refuse("unfinished generation is stale or from a different source commit; use PMAX_FORCE_BUILD=1")
+    # A generation recorded before the product tree was kept has no tree and
+    # is refused, as a changed tree is.
+    if state.get("product_tree") != product_tree() or not timedelta(0) <= age <= timedelta(days=7):
+        refuse("unfinished generation is stale or from a different product tree; use PMAX_FORCE_BUILD=1")
 else:
     refuse("unknown ladder continuation operation")
 output(state)
@@ -952,6 +1078,14 @@ record = {"image_digest": image, "generation": state["generation"], "resumed": T
           "alert_proof_record": sys.argv[3], "alert_confirmed_at": sys.argv[4]}
 if sys.argv[5]:
     record["observation_gate"] = json.loads(Path(sys.argv[5]).read_text())
+# The completed generation is the next upgrade's rollback anchor candidate.
+# The ladder never writes rollback-anchor.txt; the operator does, at step 0.
+commit = state.get("repository_head_commit") or ""
+record["next_anchor_candidate"] = {"anchor_digest": image, "anchor_source_commit": commit}
+print("next rollback anchor: before the next upgrade's step 0, write these lines to "
+      f"{directory / 'rollback-anchor.txt'} once the commit below is confirmed as the one this image was built from:")
+print(f"anchor_digest={image}")
+print(f"anchor_source_commit={commit}")
 directory.mkdir(parents=True, exist_ok=True)
 archive = directory / f"resume-evidence-{key}-{state['generation']}.json"
 if not archive.exists():

@@ -10,7 +10,7 @@ WITH violations AS (
     AND (account_id IS NULL OR campaign_id IS NULL OR asset_group_id IS NULL OR metric_basis IS NULL)
   UNION ALL
   SELECT 'asset', COUNT(*)
-  FROM `{{ project }}.{{ marts_dataset }}.mart_asset_performance`
+  FROM `{{ project }}.{{ marts_dataset }}.mart_performance_asset`
   WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ window_days }} DAY) AND @as_of
     AND (account_id IS NULL OR campaign_id IS NULL
       OR asset_group_id IS NULL OR asset_id IS NULL

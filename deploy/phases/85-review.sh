@@ -172,8 +172,8 @@ printf -v REVIEW_REPORT_SQL \
 
 if [[ "$PLAN" -eq 1 ]]; then
   echo "PLAN  review report SQL: $REVIEW_REPORT_SQL"
-  print_command bq query --project_id="$PROJECT" --location=EU \
-    --use_legacy_sql=false --format=json --maximum_bytes_billed=10485760 \
+  print_command bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
+    --use_legacy_sql=false --maximum_bytes_billed=10485760 \
     --parameter=run_id::"$RECORDED_RUN_ID" \
     --parameter=started_at:TIMESTAMP:"$RECORDED_RUN_STARTED_AT" \
     "$REVIEW_REPORT_SQL"
@@ -195,8 +195,8 @@ PY
 [[ "$RECORDED_IMAGE_DIGEST" == "${IMAGE_REF:-}" ]] || \
   die "recorded run image_digest mismatch: expected current IMAGE_REF $IMAGE_REF, got $RECORDED_IMAGE_DIGEST"
 
-REPORT_EVIDENCE="$(bq query --project_id="$PROJECT" --location=EU \
-  --use_legacy_sql=false --format=json --maximum_bytes_billed=10485760 \
+REPORT_EVIDENCE="$(bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
+  --use_legacy_sql=false --maximum_bytes_billed=10485760 \
   --parameter=run_id::"$RECORDED_RUN_ID" \
   --parameter=started_at:TIMESTAMP:"$RECORDED_RUN_STARTED_AT" \
   "$REVIEW_REPORT_SQL")" || die "could not resolve recorded report_uri evidence"
@@ -210,7 +210,7 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -341,6 +341,15 @@ except ValueError as exc:
     raise SystemExit(f"signed review {exc}") from None
 if reviewed_at < recorded_start:
     raise SystemExit("signed review reviewed_at predates recorded run start")
+# A review cannot be signed after the moment it is checked. Five minutes allow
+# for drift between the clock the reviewer signed by and this machine's clock.
+REVIEW_CLOCK_ALLOWANCE = timedelta(minutes=5)
+checked_at = datetime.now(timezone.utc)
+if reviewed_at > checked_at + REVIEW_CLOCK_ALLOWANCE:
+    raise SystemExit(
+        "signed review reviewed_at is in the future: "
+        f"{reviewed_at.isoformat()} is more than 5 minutes after {checked_at.isoformat()}"
+    )
 
 validated_review = {field: review[field] for field in sorted(required)}
 validated_review["reviewed_at"] = reviewed_at.isoformat()

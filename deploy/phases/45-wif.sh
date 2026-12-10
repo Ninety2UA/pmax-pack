@@ -1,99 +1,82 @@
 #!/usr/bin/env bash
-# Direct WIF for the one trusted workflow and fixed-name CI scratch pair.
+# The project-wide BigQuery daily query quota and its alert.
+# The trusted CI workflow was retired in v2.0.1, so this
+# phase no longer creates or updates its workload identity pool, provider,
+# principal-set binding or CI scratch grants. Those live resources stay until
+# the owner removes them (deploy/iam.md, "Remove the unused WIF pool"). The
+# phase keeps its id so the operator's PMAX_CONFIRMED_PHASES list is unchanged.
 
-POOL_ID="pmax-pack-github"
-PROVIDER_ID="pmax-pack-main"
-REPOSITORY_ID="${PMAX_GITHUB_REPOSITORY_ID:-REPOSITORY_ID_REQUIRED}"
-OWNER_ID="${PMAX_GITHUB_OWNER_ID:-OWNER_ID_REQUIRED}"
 # Measured value required at execution; plan mode may print a placeholder.
 # The quota metric counts MiB (the 200 TiB project default lists as 209715200),
 # so the operator value is MiB, named as such. 50 GB/day = 51200.
 CI_DAILY_QUOTA="${PMAX_CI_DAILY_QUERY_QUOTA_MIB:-<set-PMAX_CI_DAILY_QUERY_QUOTA_MIB>}"
 if [[ "$PLAN" -eq 0 ]]; then
-  [[ "$REPOSITORY_ID" != REPOSITORY_ID_REQUIRED ]] || die "PMAX_GITHUB_REPOSITORY_ID is required"
-  [[ "$OWNER_ID" != OWNER_ID_REQUIRED ]] || die "PMAX_GITHUB_OWNER_ID is required"
   [[ "$CI_DAILY_QUOTA" =~ ^[0-9]+$ && "$CI_DAILY_QUOTA" -le 10485760 ]] \
     || die "PMAX_CI_DAILY_QUERY_QUOTA_MIB must be the measured MiB-per-day value (no guessed default)"
 fi
 
-if [[ "$PLAN" -eq 1 ]]; then
-  print_command gcloud iam workload-identity-pools describe "$POOL_ID" \
-    --project="$PROJECT" --location=global --quiet
-  print_command gcloud iam workload-identity-pools create "$POOL_ID" \
-    --project="$PROJECT" --location=global --display-name="pMax pack GitHub" --quiet
-else
-  if ! gcloud iam workload-identity-pools describe "$POOL_ID" \
-    --project="$PROJECT" --location=global --format="value(name)" --quiet >/dev/null 2>&1; then
-    gcloud iam workload-identity-pools create "$POOL_ID" \
-      --project="$PROJECT" --location=global --display-name="pMax pack GitHub" --quiet
-  fi
-fi
-
-ATTRIBUTE_MAPPING="google.subject=assertion.sub,attribute.repository_id=assertion.repository_id,attribute.repository_owner_id=assertion.repository_owner_id,attribute.ref=assertion.ref,attribute.workflow_ref=assertion.workflow_ref"
-ATTRIBUTE_CONDITION="assertion.repository_id=='${REPOSITORY_ID}' && assertion.repository_owner_id=='${OWNER_ID}' && assertion.ref=='refs/heads/main' && assertion.workflow_ref=='Ninety2UA/pmax-pack/.github/workflows/trusted.yml@refs/heads/main'"
-if [[ "$PLAN" -eq 1 ]]; then
-  print_command gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" \
-    --project="$PROJECT" --location=global --workload-identity-pool="$POOL_ID" --quiet
-  print_command gcloud iam workload-identity-pools providers create-oidc "$PROVIDER_ID" \
-    --project="$PROJECT" --location=global --workload-identity-pool="$POOL_ID" \
-    --display-name="pMax pack main workflow" \
-    --issuer-uri=https://token.actions.githubusercontent.com \
-    --attribute-mapping="$ATTRIBUTE_MAPPING" --attribute-condition="$ATTRIBUTE_CONDITION" --quiet
-else
-  if gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" \
-    --project="$PROJECT" --location=global --workload-identity-pool="$POOL_ID" \
-    --format="value(name)" --quiet >/dev/null 2>&1; then
-    gcloud iam workload-identity-pools providers update-oidc "$PROVIDER_ID" \
-      --project="$PROJECT" --location=global --workload-identity-pool="$POOL_ID" \
-      --issuer-uri=https://token.actions.githubusercontent.com \
-      --attribute-mapping="$ATTRIBUTE_MAPPING" --attribute-condition="$ATTRIBUTE_CONDITION" --quiet
-  else
-    gcloud iam workload-identity-pools providers create-oidc "$PROVIDER_ID" \
-      --project="$PROJECT" --location=global --workload-identity-pool="$POOL_ID" \
-      --display-name="pMax pack main workflow" \
-      --issuer-uri=https://token.actions.githubusercontent.com \
-      --attribute-mapping="$ATTRIBUTE_MAPPING" --attribute-condition="$ATTRIBUTE_CONDITION" --quiet
-  fi
-fi
-
-WIF_MEMBER="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL_ID}/attribute.repository_id/${REPOSITORY_ID}"
-run_cmd gcloud projects add-iam-policy-binding "$PROJECT" \
-  --member="$WIF_MEMBER" --role=roles/bigquery.jobUser \
-  --condition=None --quiet
-
-for dataset in "$DATASET_CI" "$DATASET_CI_BQ"; do
-  run_cmd uv run python "$ROOT/deploy/lib/grant_dataset_access.py" \
-    --project="$PROJECT" --dataset="$dataset" --member="$WIF_MEMBER" \
-    --role=roles/bigquery.dataEditor
-done
-
 # Per-user daily cap applied project-wide: Google refuses a quota override
 # for one specific principal on this metric (COMMON_QUOTA_UNSUPPORTED_DIMENSION,
-# live 2026-08-27), so the fence covers every identity, CI included.
-run_cmd gcloud alpha services quota update \
+# live 2026-08-27), so the fence covers every identity.
+# The override is written only when the live value differs. A failed or
+# unreadable read writes it, as before; it never counts as "unchanged".
+QUOTA_CURRENT=""
+if [[ "$PLAN" -eq 1 ]]; then
+  print_command gcloud alpha services quota list \
+    --consumer="projects/$PROJECT_NUMBER" --service=bigquery.googleapis.com \
+    --format=json --quiet
+elif QUOTA_LIST="$(gcloud alpha services quota list \
   --consumer="projects/$PROJECT_NUMBER" --service=bigquery.googleapis.com \
-  --metric=bigquery.googleapis.com/quota/query/usage \
-  --unit="1/d/{project}/{user}" \
-  --value="$CI_DAILY_QUOTA" --force --quiet
+  --format=json --quiet 2>/dev/null)"; then
+  QUOTA_CURRENT="$(uv run python -c '
+import json, sys
+values = []
+for metric in json.load(sys.stdin):
+    if metric.get("metric") != "bigquery.googleapis.com/quota/query/usage":
+        continue
+    for limit in metric.get("consumerQuotaLimits") or []:
+        if limit.get("unit") != "1/d/{project}/{user}":
+            continue
+        for bucket in limit.get("quotaBuckets") or []:
+            if not bucket.get("dimensions"):
+                values.append(str((bucket.get("consumerOverride") or {}).get("overrideValue", "")))
+print(values[0] if len(values) == 1 else "")
+' <<<"$QUOTA_LIST" 2>/dev/null)" || QUOTA_CURRENT=""
+fi
+if [[ "$PLAN" -eq 0 && -n "$QUOTA_CURRENT" && "$QUOTA_CURRENT" == "$CI_DAILY_QUOTA" ]]; then
+  echo "BigQuery daily query quota override already $CI_DAILY_QUOTA MiB; not written"
+else
+  run_cmd gcloud alpha services quota update \
+    --consumer="projects/$PROJECT_NUMBER" --service=bigquery.googleapis.com \
+    --metric=bigquery.googleapis.com/quota/query/usage \
+    --unit="1/d/{project}/{user}" \
+    --value="$CI_DAILY_QUOTA" --force --quiet
+fi
 
 NOTIFICATION_CHANNEL="${PMAX_NOTIFICATION_CHANNEL:-NOTIFICATION_CHANNEL_REQUIRED}"
 if [[ "$PLAN" -eq 0 ]]; then
   [[ "$NOTIFICATION_CHANNEL" != NOTIFICATION_CHANNEL_REQUIRED ]] || \
-    die "PMAX_NOTIFICATION_CHANNEL is required for the CI quota alert"
+    die "PMAX_NOTIFICATION_CHANNEL is required for the BigQuery quota alert"
 fi
+# The policy watches the project-wide quota (no CI filter), which also
+# covers the runtime, Looker and operator users, so it is named for the quota.
+# The policy that carried the old CI name is renamed in place, never duplicated.
+QUOTA_ALERT_DISPLAY_NAME="pMax pack BigQuery daily query quota exhausted"
+QUOTA_ALERT_OLD_DISPLAY_NAME="pMax pack CI BigQuery quota exhausted"
 QUOTA_ALERT="$WORK_DIR/ci-quota-alert.json"
-uv run python - "$QUOTA_ALERT" "$NOTIFICATION_CHANNEL" <<'PY'
+uv run python - "$QUOTA_ALERT" "$NOTIFICATION_CHANNEL" "$QUOTA_ALERT_DISPLAY_NAME" <<'PY'
 from __future__ import annotations
 
 import json
 import sys
 from pathlib import Path
 
-destination, channel = sys.argv[1:]
+destination, channel, display_name = sys.argv[1:]
 policy = {
-    "displayName": "pMax pack CI BigQuery quota exhausted",
+    "displayName": display_name,
     "documentation": {
-        "content": "Trusted fixture CI exhausted its BigQuery daily query quota.",
+        "content": "A user of this project (runtime, Looker or an operator) exhausted the "
+                   "project-wide per-user BigQuery daily query quota.",
         "mimeType": "text/markdown",
     },
     "combiner": "OR",
@@ -113,18 +96,12 @@ policy = {
             }],
         },
     }],
+    # Close an open alert 30 minutes after data stops, so a later exhaustion opens
+    # a new alert and notifies again. The trigger is unchanged.
+    "alertStrategy": {"autoClose": "1800s"},
 }
 Path(destination).write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
 PY
-capture_cmd QUOTA_ALERT_NAME gcloud alpha monitoring policies list \
-  --project="$PROJECT" --filter="displayName='pMax pack CI BigQuery quota exhausted'" \
-  --limit=1 --format="value(name)" --quiet
-if [[ "$PLAN" -eq 1 || -z "$QUOTA_ALERT_NAME" ]]; then
-  run_cmd gcloud alpha monitoring policies create --project="$PROJECT" \
-    --policy-from-file="$QUOTA_ALERT" --quiet
-else
-  run_cmd gcloud alpha monitoring policies update "$QUOTA_ALERT_NAME" \
-    --project="$PROJECT" --policy-from-file="$QUOTA_ALERT" --quiet
-fi
+upsert_alert_policy run_cmd "$QUOTA_ALERT_DISPLAY_NAME" "$QUOTA_ALERT" "$QUOTA_ALERT_OLD_DISPLAY_NAME"
 
-export POOL_ID PROVIDER_ID REPOSITORY_ID OWNER_ID CI_DAILY_QUOTA
+export CI_DAILY_QUOTA

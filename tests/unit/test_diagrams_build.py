@@ -132,8 +132,8 @@ REQUIRED_CONNECTIONS = {
     },
     "data-model": {
         ("api", "raw", False),
-        ("raw", "staging", False),
-        ("staging", "intermediate", False),
+        # v2.2.0 has no staging layer: intermediates read raw directly.
+        ("raw", "intermediate", False),
         ("intermediate", "marts", False),
         ("marts", "reporting", False),
         ("reporting", "looker", False),
@@ -233,3 +233,69 @@ def test_real_scene_contract_layout_and_native_conversion(diagram):
     assert sum(element["type"] == "rectangle" for element in native) == len(node_ids)
     assert sum(element["type"] == "text" for element in native) == len(node_ids)
     assert sum(element["type"] == "arrow" for element in native) == len(connections)
+
+
+def _flatten(value, path=""):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _flatten(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _flatten(item, f"{path}[{index}]")
+    else:
+        yield path, value
+
+
+@pytest.mark.parametrize("diagram", build.DIAGRAMS, ids=lambda diagram: diagram.name)
+def test_committed_scene_matches_build_py(diagram):
+    """Each committed .excalidraw holds build.py's boxes, labels and arrows,
+    and equals the offline scene to within float rounding."""
+    import json
+
+    committed = json.loads((BUILD.parent / f"{diagram.name}.excalidraw").read_text(encoding="utf-8"))
+    texts = {e["containerId"]: e["text"] for e in committed["elements"] if e["type"] == "text"}
+    assert texts == {node.id: node.label for node in diagram.nodes}
+    arrows = {(e["startBinding"]["elementId"], e["endBinding"]["elementId"], e["strokeStyle"] == "dashed")
+              for e in committed["elements"] if e["type"] == "arrow"}
+    assert arrows == {(edge.source, edge.target, edge.dashed) for edge in diagram.edges}
+    offline = build.offline_scene(diagram)
+    assert [e["id"] for e in offline] == [e["id"] for e in committed["elements"]]
+    for built, saved in zip(offline, committed["elements"]):
+        built_items, saved_items = dict(_flatten(built)), dict(_flatten(saved))
+        assert built_items.keys() == saved_items.keys(), built["id"]
+        for key, value in built_items.items():
+            if isinstance(value, float) or isinstance(saved_items[key], float):
+                assert value == pytest.approx(saved_items[key], abs=1e-6), (built["id"], key)
+            else:
+                assert value == saved_items[key], (built["id"], key)
+
+
+def test_offline_router_matches_the_canvas_on_a_diagonal():
+    # Canvas output recorded for the committed data-model scene, which the
+    # offline router must reproduce: api (70, 70, 252x88) to raw (410, 70,
+    # 276x116).
+    boxes = [{"id": "api", "type": "rectangle", "x": 70, "y": 70, "width": 252, "height": 88},
+             {"id": "raw", "type": "rectangle", "x": 410, "y": 70, "width": 276, "height": 116},
+             {"id": "e", "type": "arrow", "start": {"id": "api"}, "end": {"id": "raw"}}]
+    arrow = build._route_arrows(boxes)[-1]
+    assert arrow["x"] == pytest.approx(329.9936800177155)
+    assert arrow["y"] == pytest.approx(119.32929409161369)
+    assert arrow["points"][1] == pytest.approx([72.01263996456896, 2.8641390894999006])
+
+
+@pytest.mark.parametrize("diagram", build.DIAGRAMS, ids=lambda diagram: diagram.name)
+def test_committed_images_carry_build_py_labels(diagram):
+    """Each committed SVG shows exactly build.py's label lines, and its PNG has
+    the SVG's size: a picture left stale after a diagram
+    change fails the gates instead of reaching the public export."""
+    import struct
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring((BUILD.parent / f"{diagram.name}.svg").read_text(encoding="utf-8"))
+    shown = sorted("".join(element.itertext()) for element in root.iter()
+                   if element.tag.rsplit("}", 1)[-1] == "text")
+    assert shown == sorted(line for node in diagram.nodes for line in node.label.split("\n"))
+    png = (BUILD.parent / f"{diagram.name}.png").read_bytes()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and png[12:16] == b"IHDR"
+    width, height = struct.unpack(">II", png[16:24])
+    assert (width, height) == (int(float(root.get("width"))), int(float(root.get("height"))))

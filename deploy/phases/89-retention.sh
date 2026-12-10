@@ -12,40 +12,30 @@ if [[ "$PLAN" -eq 0 ]]; then
   [[ "${PMAX_RETENTION_CONFIRMED:-}" == "$RETENTION_EXPECTED" ]] || \
     die "phase 89 requires PMAX_RETENTION_CONFIRMED=$RETENTION_EXPECTED"
   [[ "${REVIEW_RECORDED:-0}" == 1 ]] || die "phase 89 requires the signed review from phase 85"
+  # The one copy of the rehearsal rules; pmax-pack retention --apply runs it again.
   uv run python - "$REHEARSAL_RECORD" "$IMAGE_REF" "$DATASET_VERIFY" "$RETENTION_EXPECTED" \
     "${ANCHOR_REHEARSAL_REQUIRED:-$UPGRADE}" <<'PY_RETENTION_REHEARSAL'
-import json
-from pathlib import Path
 import sys
 
+from pmax_pack.retention import check_rehearsal_record
+
+path, digest, verify, confirmed, anchor = sys.argv[1:]
 try:
-    record = json.loads(Path(sys.argv[1]).read_text())
-    if (record["image_digest"] != sys.argv[2]
-            or record["target_dataset"] != sys.argv[3]
-            or record["confirmed_value"] != sys.argv[4]):
-        raise ValueError("rehearsal target, digest, or retention confirmation mismatch")
-    required = ("rehearsal_passed", "option_map_asserted", "never_expire_asserted", "looker_probes_passed")
-    anchor_required = sys.argv[5] == "1"
-    if record.get("anchor_rehearsal_applicable") is not anchor_required:
-        raise ValueError("anchor rehearsal applicability mismatch")
-    if anchor_required:
-        required += ("cohort_counting_restored", "anchor_scripts_passed")
-        if not record.get("anchor_source_commit") or not record.get("anchor_digest"):
-            raise ValueError("anchor identity is missing")
-    elif record.get("anchor_rehearsal_status") != "not applicable: no previous image":
-        raise ValueError("first-deploy rehearsal status is missing")
-    if any(record.get(field) is not True for field in required):
-        raise ValueError("incomplete rehearsal")
-except (OSError, ValueError, KeyError, TypeError):
+    check_rehearsal_record(path, digest=digest, verify_dataset=verify,
+                           confirmed=confirmed, anchor_required=anchor == "1")
+except ValueError:
     raise SystemExit("phase 89 requires successful phase-88 rehearsal evidence for this digest and value") from None
 PY_RETENTION_REHEARSAL
 fi
 assert_ladder_idle 89-retention
 capture_retention_operator
 
-# Execute as the operator: project-scope SCHEMATA_OPTIONS access is not granted
-# to the runtime. pmax-pack retention --apply re-reads all options under its
-# record lock before applying.
+# Execute as the operator: the ALTERs and this record are the operator's, never
+# the runtime's. pmax-pack retention --apply checks the digest, the phase-88 and
+# phase-85 records, the operator's user ADC, the Scheduler, the executions and
+# the lease itself, then re-reads all options under its record lock before
+# applying.
+REVIEW_VALIDATION_RECORD="$ROOT/deployments/$PROJECT/signed-review-validation-$RETENTION_RECORD_KEY.json"
 if [[ "$PLAN" -eq 1 ]]; then
   print_command env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_CONFIG="$CONFIG_LOCAL" uv run pmax-pack retention
 else
@@ -58,7 +48,9 @@ else
 fi
 run_cmd env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_CONFIG="$CONFIG_LOCAL" uv run pmax-pack retention \
   --apply --confirmed "$RETENTION_EXPECTED" --record "$RETENTION_RECORD" \
-  --digest "$IMAGE_REF" --phase-88-record "$REHEARSAL_RECORD"
+  --digest "$IMAGE_REF" --phase-88-record "$REHEARSAL_RECORD" \
+  --review-record "$REVIEW_VALIDATION_RECORD" \
+  --anchor-rehearsal-required "${ANCHOR_REHEARSAL_REQUIRED:-$UPGRADE}"
 if [[ "$PLAN" -eq 0 ]]; then
   uv run python - "$RETENTION_RECORD" "$RETENTION_OPERATOR_ACCOUNT" \
     "$RETENTION_OPERATOR_IMPERSONATION" "${RETENTION_OPERATOR_ADC_VERIFIED:-false}" <<'PY_RETENTION_OPERATOR'

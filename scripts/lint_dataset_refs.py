@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Fail when SQL addresses a table through the wrong dataset variable."""
+"""Fail when SQL addresses a table through the wrong dataset variable.
+
+Two passes: the manifest SQL templates, and the SQL that
+Python modules build in f-strings, where a named dataset variable such as
+`{raw_dataset}` or `{config.datasets.ops}` precedes a literal table name. A
+generic `{dataset}` or a non-pack dataset variable cannot be resolved and is
+left to the tests that execute that SQL.
+"""
 from __future__ import annotations
 
 import argparse
@@ -14,6 +21,14 @@ from pmax_pack.schema import OBSERVATION_TABLE, OPS_TABLES, RAW_TABLES
 PRODUCT = Path(__file__).resolve().parents[1]
 DEFAULT_SQL_ROOT = PRODUCT / "src" / "pmax_pack" / "sql"
 DEFAULT_MANIFEST = PRODUCT / "src" / "pmax_pack" / "manifest.yaml"
+DEFAULT_PYTHON_ROOT = PRODUCT / "src" / "pmax_pack"
+
+# f-string references with a pack dataset variable before a literal table name.
+PYTHON_REFERENCE = re.compile(
+    r"\{(?:config\.datasets\.(?P<attribute>[a-z_]+)"
+    r"|(?P<legacy>raw|marts|reporting|ops)_dataset)\}"
+    r"\.(?P<table>[A-Za-z_][A-Za-z0-9_]*)"
+)
 
 DATASET_REFERENCE = re.compile(
     r"(?:\{\{\s*project\s*\}\}\s*\.\s*)?"
@@ -125,6 +140,26 @@ def lint_dataset_refs(sql_root: Path, manifest_path: Path) -> list[str]:
     return violations
 
 
+def lint_python_refs(python_root: Path, sql_root: Path, manifest_path: Path) -> list[str]:
+    """Return every f-string table reference outside its dataset's tables."""
+    registries = _registries(_sql_files(sql_root), manifest_path)
+    violations: list[str] = []
+    for path in sorted(python_root.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        relative_path = path.relative_to(python_root).as_posix()
+        for match in PYTHON_REFERENCE.finditer(text):
+            dataset = match.group("legacy") or match.group("attribute")
+            table = match.group("table")
+            allowed = registries.get(dataset)
+            if allowed is None or table in allowed:
+                continue
+            line = text.count("\n", 0, match.start()) + 1
+            violations.append(
+                f"{relative_path}:{line}: {match.group(0)} is not a {dataset} table"
+            )
+    return violations
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -140,12 +175,26 @@ def _parse_args() -> argparse.Namespace:
         default=DEFAULT_MANIFEST,
         help="manifest defining runner-created marts and reporting targets",
     )
+    parser.add_argument(
+        "--python-root",
+        type=Path,
+        default=None,
+        help="Python package whose f-string SQL is linted (defaults to src/pmax_pack "
+        "when the SQL tree is the default one)",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = _parse_args()
     violations = lint_dataset_refs(args.sql_root.resolve(), args.manifest.resolve())
+    python_root = args.python_root
+    if python_root is None and args.sql_root.resolve() == DEFAULT_SQL_ROOT.resolve():
+        python_root = DEFAULT_PYTHON_ROOT
+    if python_root is not None:
+        violations += lint_python_refs(
+            python_root.resolve(), args.sql_root.resolve(), args.manifest.resolve()
+        )
     if violations:
         print("\n".join(violations))
         return 1

@@ -1,6 +1,7 @@
 -- Asset metrics are participation credit, so summing assets can legitimately
 -- exceed campaign truth. The invariant is one-sided per asset: no single
--- asset's credit may exceed its campaign/network truth plus tolerance.
+-- asset's credit may exceed its campaign/network truth plus tolerance, on
+-- any published day.
 WITH
 campaign_truth AS (
   SELECT
@@ -8,12 +9,15 @@ campaign_truth AS (
     account_id,
     campaign_id,
     ad_network_type,
-    SUM(conversions) AS conversions,
-    SUM(conversions_value) AS conversions_value,
-    SUM(all_conversions) AS all_conversions,
-    SUM(all_conversions_value) AS all_conversions_value
-  FROM `{{ project }}.{{ marts_dataset }}.mart_campaign_truth`
-  WHERE date = @as_of
+    SUM(network_conversions) AS conversions,
+    SUM(network_conversions_value) AS conversions_value,
+    SUM(network_all_conversions) AS all_conversions,
+    SUM(network_all_conversions_value) AS all_conversions_value
+  FROM `{{ project }}.{{ marts_dataset }}.mart_performance_campaign`
+  WHERE date BETWEEN
+      DATE_SUB(@as_of, INTERVAL {{ reporting_window_days }} DAY)
+      AND DATE_SUB(@as_of, INTERVAL 1 DAY)
+    AND metric_basis = 'NETWORK'
   GROUP BY date, account_id, campaign_id, ad_network_type
 ),
 asset_maxima AS (
@@ -26,8 +30,10 @@ asset_maxima AS (
     MAX(network_conversions_value) AS conversions_value,
     MAX(network_all_conversions) AS all_conversions,
     MAX(network_all_conversions_value) AS all_conversions_value
-  FROM `{{ project }}.{{ marts_dataset }}.mart_asset_performance`
-  WHERE date = @as_of
+  FROM `{{ project }}.{{ marts_dataset }}.mart_performance_asset`
+  WHERE date BETWEEN
+      DATE_SUB(@as_of, INTERVAL {{ reporting_window_days }} DAY)
+      AND DATE_SUB(@as_of, INTERVAL 1 DAY)
     AND metric_basis = 'NETWORK'
   GROUP BY date, account_id, campaign_id, ad_network_type
 ),

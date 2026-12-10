@@ -149,7 +149,26 @@ overcounts spend. Retain `maturity`, `provenance`, and `observed_through` as
 dimensions, or explicitly filter maturity to `complete`. A chart filtered to
 `measured` deliberately excludes carried values and gaps; label that choice.
 Publication excludes missing-cost cells; unavailable cohort cells with cost
-remain visible with NULL conversions and value.
+remain visible with NULL conversions and value. Spending days with no
+conversion are included with zero conversions and value, so cohort cost at one
+rung and basis matches performance cost for the same dates. A spending day
+whose reported conversions have no Google lag row is included too, with NULL
+conversions and value and `unavailable_reason = 'no lag row for reported
+conversions'`; a cell whose lag rows include one without a count or a value
+keeps its cost with `lag row without a number`; a window rung whose click-day total row is missing keeps its
+cost with `no total row for the conversion window`; an asset rung whose reading
+falls after the account's last successful observation keeps its cost with
+`no observation yet`; an asset rung whose reading holds no count or no value
+keeps its cost with `observation without a number`; an asset in an account with no successful observation
+keeps its cost with `gap exceeded` cells (`first snapshot unknown` at D0). A row with
+`window_provenance = 'unavailable'` has an unknown window (`window_days` NULL)
+and no window rung; filter on `cohort_day`, not on the window label, to keep
+it in a chart. Asset D0 (Google's figure on the morning after the click day)
+and campaign or asset-group D1 (Google's first lag bucket, filed later) are
+different quantities: never put them on one axis as the same age. A Google lag
+rung turns `complete` from the morning after click date plus its age, so a
+chart filtered to `complete` shows the newest click day of each rung one day
+later than its date alone suggests.
 
 ### `pmax_reporting.performance_campaign`
 
@@ -311,6 +330,7 @@ removing report sharing does not remove IAM.
 | Permission error on a source | Confirm the source uses the reporting dataset and client billing project; inspect the reader grants and probe evidence. |
 | CPA differs after a date or dimension change | Confirm sum-over-sum, one currency, one basis, and no duplicated blend keys. |
 | Cohort spend grows when more rungs are shown | Remove the cross-rung total; cost repeats per rung and basis. |
+| Cohort cost at one rung differs from performance cost | Check that the chart uses one basis, one rung, and the same click dates; cohort rows include spending days without conversions. |
 | Empty or NULL asset final rung | Read `unavailable_reason` and reporting-window cap in the cohort guide. A cache refresh cannot supply an uncollected reading. |
 
 The pack ships reporting tables and documented recipes. It does not include a

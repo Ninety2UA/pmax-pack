@@ -14,8 +14,10 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+import parity_fixture_harness as harness
 import pmax_pack.parity as parity
 from pmax_pack.config import DEFAULT_TOLERANCE_PARITY, parse_config
+from pmax_pack.labels import job_labels
 from pmax_pack.parity import (
     GAARF_JS_DATE_EXPRESSION,
     PARITY_API_VERSION,
@@ -26,9 +28,9 @@ from pmax_pack.parity import (
     derive_url_expansion_opt_out,
     reference_query_hash,
     rewrite_reference_bq,
-    run_fixture_parity,
     validate_reference_gaql,
 )
+from parity_fixture_harness import run_fixture_parity
 
 PRODUCT_ROOT = Path(__file__).parents[2]
 
@@ -67,10 +69,7 @@ def test_fixture_source_runs_both_chains_green_with_explicit_url_difference() ->
     assert "Google raw=0.5" in result.rule_differences[0]
 
 
-def test_unknown_url_missing_difference_flips_verdict_and_cli_exit(
-    monkeypatch, capsys
-) -> None:
-    monkeypatch.delenv("PMAX_CI_SCRATCH_PROJECT", raising=False)
+def test_unknown_url_missing_difference_flips_verdict(monkeypatch) -> None:
     monkeypatch.setattr(
         parity,
         "_url_rule_difference_line",
@@ -80,8 +79,18 @@ def test_unknown_url_missing_difference_flips_verdict_and_cli_exit(
     result = run_fixture_parity()
     assert not result.passed
     assert result.mismatches == []
-    assert parity.cli_main(source="fixtures", account=None, run_date=None) == 1
-    capsys.readouterr()
+
+
+def test_installed_parity_command_refuses_the_fixture_source() -> None:
+    from pmax_pack import cli
+
+    with pytest.raises(SystemExit) as exc:
+        cli._build_parser().parse_args(["parity", "--source", "fixtures"])
+    assert exc.value.code == 2
+    with pytest.raises(ValueError, match="only --source live"):
+        parity.cli_main(source="fixtures", account=None, run_date=None)
+    assert not hasattr(parity, "run_fixture_parity")
+    assert not hasattr(parity, "FIXTURE_ROOT")
 
 
 def test_frozen_tolerance_exact_boundary_passes_one_unit_beyond_fails() -> None:
@@ -156,14 +165,26 @@ def test_reference_rewrite_set_and_newest_proto_pin_are_offline_valid() -> None:
     }
     assert validate_reference_gaql("v24") == []
     assert validate_reference_gaql("v25") == []
-    assert reference_query_hash() == (
-        "239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528"
-    )
+
+
+def test_reference_hash_constant_matches_the_reference_files() -> None:
+    """A changed reference file must update REFERENCE_QUERY_HASH in the same change."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    for name in parity.GOOGLE_GAQL_TABLES:
+        digest.update(
+            (parity.REFERENCE_ROOT / "google_ads_queries" / f"{name}.sql").read_bytes()
+        )
+    for name in parity.GOOGLE_BQ_CHAIN:
+        digest.update((parity.REFERENCE_ROOT / "bq_queries" / name).read_bytes())
+    assert digest.hexdigest() == parity.REFERENCE_QUERY_HASH
+    assert reference_query_hash() == parity.REFERENCE_QUERY_HASH
 
 
 def test_rules_document_carries_every_fixture_branch_id() -> None:
     rules = (parity.REFERENCE_ROOT / "RULES.md").read_text(encoding="utf-8")
-    for branch in sorted(parity.REQUIRED_RULE_BRANCHES):
+    for branch in sorted(harness.REQUIRED_RULE_BRANCHES):
         assert branch in rules, branch
 
 
@@ -181,19 +202,19 @@ def test_fixture_coverage_is_derived_from_enabled_fixture_rows() -> None:
             if group["asset_group_id"] == 330000007:
                 group["ad_strength"] = "AVERAGE"
     with pytest.raises(ParityError, match="GOOD"):
-        parity._assert_fixture_coverage(payload)
+        harness._assert_fixture_coverage(payload)
 
 
 def test_fixture_coverage_rejects_an_extra_declared_branch() -> None:
     payload = copy.deepcopy(_fixture_payload())
     payload["coverage"].append("asset_group.ad_strength.SUPERB")
     with pytest.raises(ParityError, match="SUPERB"):
-        parity._assert_fixture_coverage(payload)
+        harness._assert_fixture_coverage(payload)
 
 
 def test_ours_fixture_carries_source_and_status_filter_traps() -> None:
     payload = _fixture_payload()
-    _google, ours = parity._fixture_rows(payload)
+    _google, ours = harness._fixture_rows(payload)
     traps = {
         row["asset_id"]: row
         for row in ours["mart_entities_asset"]
@@ -242,13 +263,15 @@ def test_scratch_cleanup_runs_when_comparison_raises(monkeypatch) -> None:
             raise AssertionError("comparison error must precede the ledger write")
 
     config = SimpleNamespace(
-        deployment=SimpleNamespace(project="fixture-project"),
+        accounts=["1110001110"],
+        deployment=SimpleNamespace(project="fixture-project", bigquery_location="EU"),
         datasets=SimpleNamespace(
             parity_scratch="pmax_parity_scratch",
             parity_scratch_bq="pmax_parity_scratch_bq",
             marts="pmax_marts",
         ),
         tolerances=SimpleNamespace(parity=0.01),
+        api_version="v25",
     )
     client = FakeClient()
     monkeypatch.setattr(parity, "_ensure_scratch_dataset", lambda *a, **k: None)
@@ -470,13 +493,15 @@ def test_held_lease_never_cleans_another_parity_runs_tables(monkeypatch) -> None
             self.events.append(event)
 
     config = SimpleNamespace(
-        deployment=SimpleNamespace(project="fixture-project"),
+        accounts=["1110001110"],
+        deployment=SimpleNamespace(project="fixture-project", bigquery_location="EU"),
         datasets=SimpleNamespace(
             parity_scratch="pmax_parity_scratch",
             parity_scratch_bq="pmax_parity_scratch_bq",
             marts="pmax_marts",
         ),
         tolerances=SimpleNamespace(parity=0.01),
+        api_version="v25",
     )
     cleaned = []
     monkeypatch.setattr(
@@ -506,7 +531,7 @@ def test_fixture_source_never_calls_live_or_credential_paths(monkeypatch) -> Non
         lambda **kwargs: (_ for _ in ()).throw(AssertionError("credential path")),
     )
     monkeypatch.setattr(
-        parity,
+        harness,
         "_live_score_rows",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("pmax_marts")),
     )
@@ -518,7 +543,10 @@ def test_live_comparison_queries_parse_as_bigquery(monkeypatch) -> None:
 
     seen = []
 
-    def parse_only(client, sql, params):
+    def parse_only(client, sql, params, labels):
+        assert labels == {
+            "app": "pmax", "env": "parity", "run_id": "fixture", "stage": "parity",
+        }
         sqlglot.parse(sql, read="bigquery")
         seen.append(sql)
         if "paused_excluded" in sql:
@@ -533,11 +561,39 @@ def test_live_comparison_queries_parse_as_bigquery(monkeypatch) -> None:
         google_dataset="pmax_parity_scratch_bq",
         account=1110001110,
         run_date=date(2026, 8, 25),
+        labels=job_labels("fixture", "parity", "parity"),
     )
     assert google == []
     assert ours == []
     assert paused == 0
     assert len(seen) == 5
+
+
+def test_live_comparison_reads_are_labelled_and_capped() -> None:
+    from pmax_pack.runner import DEFAULT_MAXIMUM_BYTES_BILLED
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.configs = []
+
+        def query(self, sql, job_config=None, job_id_prefix=None):
+            self.configs.append(job_config)
+            return SimpleNamespace(
+                result=lambda timeout=None: [{"paused_excluded": 0}],
+                total_bytes_processed=0,
+                job_id="fixture-job",
+            )
+
+    client = FakeClient()
+    labels = job_labels("parity-1110001110-2026-08-25", "parity", "parity")
+    rows = parity._query_rows(
+        client, "SELECT 0 AS paused_excluded", {"account": 1110001110}, labels,
+    )
+    assert rows == [{"paused_excluded": 0}]
+    (config,) = client.configs
+    assert config.maximum_bytes_billed == DEFAULT_MAXIMUM_BYTES_BILLED
+    assert config.labels == labels
+    assert [p.type_ for p in config.query_parameters] == ["INT64"]
 
 
 def test_live_google_chain_uses_lazy_gaarf_bq_in_pinned_order(monkeypatch) -> None:
@@ -568,6 +624,7 @@ def test_live_google_chain_uses_lazy_gaarf_bq_in_pinned_order(monkeypatch) -> No
     assert [name for name, _text, _params in calls] == list(
         parity.GOOGLE_BQ_CHAIN
     )
+    # A placeholder left in a statement would reach BigQuery as text.
     assert all("${" not in text for _name, text, _params in calls)
     assert calls[-2][1].find("campaignbpscore_20260825") >= 0
     assert all(
@@ -680,19 +737,9 @@ def test_cli_wiring_is_one_call(monkeypatch) -> None:
         lambda **kwargs: calls.append(kwargs) or 7,
     )
     assert cli._parity(
-        Namespace(source="fixtures", account=None, date=None)
+        Namespace(source="live", account=None, date=None)
     ) == 7
-    assert calls == [{"source": "fixtures", "account": None, "run_date": None}]
-
-
-def test_trusted_fixture_path_names_u7_concurrency_serialization() -> None:
-    source = (PRODUCT_ROOT / "src" / "pmax_pack" / "parity.py").read_text(
-        encoding="utf-8"
-    )
-    function = source[source.index("def run_fixture_parity_bq(") :]
-    function = function[: function.index("def run_fixture_parity(")]
-    assert "trusted.yml" in function
-    assert "concurrency group" in function
+    assert calls == [{"source": "live", "account": None, "run_date": None}]
 
 
 def test_fixture_coverage_requires_the_full_required_branch_set() -> None:
@@ -702,9 +749,9 @@ def test_fixture_coverage_requires_the_full_required_branch_set() -> None:
         for campaign in payload["campaigns"]
         if campaign["campaign_id"] != 220000004
     ]
-    payload["coverage"] = sorted(parity._derive_fixture_coverage(payload))
+    payload["coverage"] = sorted(harness._derive_fixture_coverage(payload))
     with pytest.raises(ParityError, match="GOOD"):
-        parity._assert_fixture_coverage(payload)
+        harness._assert_fixture_coverage(payload)
 
 
 def test_fixture_coverage_rejects_a_derived_branch_outside_the_required_set() -> None:
@@ -713,9 +760,9 @@ def test_fixture_coverage_rejects_a_derived_branch_outside_the_required_set() ->
         for group in campaign["asset_groups"]:
             if group["asset_group_id"] == 330000007:
                 group["ad_strength"] = "SUPERB"
-    payload["coverage"] = sorted(parity._derive_fixture_coverage(payload))
+    payload["coverage"] = sorted(harness._derive_fixture_coverage(payload))
     with pytest.raises(ParityError, match="fixture coverage drift"):
-        parity._assert_fixture_coverage(payload)
+        harness._assert_fixture_coverage(payload)
 
 
 def test_new_scratch_dataset_is_created_with_24_hour_expiration() -> None:
@@ -751,3 +798,211 @@ def test_url_rule_difference_line_renders_a_zero_raw_score() -> None:
     )
     line = parity._url_rule_difference_line(row, Decimal("1"))
     assert "Google raw=0," in line
+
+
+def test_live_parity_reads_and_records_the_configured_api_version(monkeypatch) -> None:
+    """Parity follows config.api_version instead of a pinned constant."""
+    seen: dict[str, object] = {}
+    details: list[dict] = []
+
+    class FakeLedger:
+        def stage_finished(
+            self, run_id, stage, status, account_id, detail, error, now=None
+        ) -> None:
+            details.append(json.loads(detail))
+
+    class FakeClient:
+        def delete_table(self, target, not_found_ok: bool = False) -> None:
+            pass
+
+    config = SimpleNamespace(
+        accounts=["1110001110"],
+        api_version="v99",
+        deployment=SimpleNamespace(project="fixture-project", bigquery_location="EU"),
+        datasets=SimpleNamespace(
+            parity_scratch="pmax_parity_scratch",
+            parity_scratch_bq="pmax_parity_scratch_bq",
+            marts="pmax_marts",
+        ),
+        tolerances=SimpleNamespace(parity=0.01),
+    )
+    monkeypatch.setattr(parity, "_ensure_scratch_dataset", lambda *a, **k: None)
+    monkeypatch.setattr(
+        parity, "load_google_inputs_live", lambda **kwargs: seen.update(kwargs),
+    )
+    monkeypatch.setattr(parity, "execute_google_chain_live", lambda **kwargs: None)
+    monkeypatch.setattr(parity, "_live_score_rows", lambda *a, **k: ([], [], 0))
+    parity.run_live_parity(
+        config=config,
+        bq_client=FakeClient(),
+        ledger=FakeLedger(),
+        account="1110001110",
+        run_date=date(2026, 8, 25),
+        image_digest="sha256:fixture",
+        compare_fn=lambda *a, **k: SimpleNamespace(passed=True, to_dict=lambda: {}),
+    )
+    assert seen["api_version"] == "v99"
+    assert details[0]["api_version"] == "v99"
+
+
+def test_live_campaign_scores_join_each_google_campaign_once() -> None:
+    """A campaign repeated in Google's campaign_data yields one score row."""
+    import duckdb
+
+    from sql.harness import run
+
+    connection = duckdb.connect(":memory:")
+    connection.execute(
+        "CREATE TABLE campaignbpscore_20260825 (date DATE, account_id BIGINT, "
+        "campaign_id BIGINT, campaign_bp_score DOUBLE)"
+    )
+    connection.execute(
+        "INSERT INTO campaignbpscore_20260825 VALUES (DATE '2026-08-25', 1110001110, 7, 0.5)"
+    )
+    connection.execute(
+        "CREATE TABLE campaign_data (date DATE, account_id BIGINT, campaign_id BIGINT, "
+        "audience_signals_score DOUBLE, missing_sitelinks BIGINT, "
+        "positive_geo_target_type_configured_good VARCHAR, "
+        "negative_geo_target_type_configured_good VARCHAR, ad_network_type VARCHAR)"
+    )
+    connection.execute(
+        "INSERT INTO campaign_data VALUES "
+        "(DATE '2026-08-25', 1110001110, 7, 1.0, 0, 'Yes', 'Yes', 'SEARCH'), "
+        "(DATE '2026-08-25', 1110001110, 7, 1.0, 0, 'Yes', 'Yes', 'CONTENT')"
+    )
+    results: list[list[dict]] = []
+
+    def run_in_duckdb(client, sql, params, labels):
+        if "campaignbpscore_" not in sql:
+            return [{"paused_excluded": 0}] if "paused_excluded" in sql else []
+        rows = run(connection, sql, params)
+        results.append(rows)
+        return rows
+
+    import pmax_pack.parity as module
+
+    original = module._query_rows
+    module._query_rows = run_in_duckdb
+    try:
+        google, _ours, _paused = module._live_score_rows(
+            object(),
+            project="fixture-project",
+            marts_dataset="pmax_marts",
+            google_dataset="pmax_parity_scratch_bq",
+            account=1110001110,
+            run_date=date(2026, 8, 25),
+            labels=job_labels("fixture", "parity", "parity"),
+        )
+    finally:
+        module._query_rows = original
+    assert [row["campaign_id"] for row in google] == [7]
+
+
+# --- No pass with nothing compared, no account outside the deployment ---
+
+
+def test_parity_with_nothing_compared_does_not_pass():
+    result = compare_scores([], [])
+    assert result.passed is False
+    assert result.matched_metrics == 0
+
+
+def test_unknown_google_report_type_is_refused():
+    with pytest.raises(ParityError, match="unexpected Google Ads report type"):
+        parity._report_rows(object())
+
+
+def test_live_parity_refuses_an_account_outside_the_deployment():
+    class RecordingLease:
+        acquired = False
+
+        def acquire(self, *args, **kwargs):
+            RecordingLease.acquired = True
+            return True
+
+    config = SimpleNamespace(
+        accounts=["1110001110"],
+        deployment=SimpleNamespace(project="fixture-project", bigquery_location="EU"),
+        datasets=SimpleNamespace(
+            parity_scratch="pmax_parity_scratch",
+            parity_scratch_bq="pmax_parity_scratch_bq",
+            marts="pmax_marts",
+        ),
+        tolerances=SimpleNamespace(parity=0.01),
+        api_version="v25",
+    )
+    with pytest.raises(ValueError, match="configured accounts"):
+        parity.run_live_parity(
+            config=config,
+            bq_client=object(),
+            ledger=object(),
+            lease=RecordingLease(),
+            account="2220002220",
+            run_date=date(2026, 8, 25),
+            image_digest="sha256:fixture",
+        )
+    assert RecordingLease.acquired is False
+
+
+@pytest.mark.parametrize("shape,error", [
+    ("empty", "parity compared no metric"),
+    ("all_mismatched", "parity mismatch"),
+])
+def test_live_parity_ledger_error_tells_nothing_compared_from_a_mismatch(
+    monkeypatch, shape, error,
+):
+    errors: list[str | None] = []
+
+    class FakeLedger:
+        def stage_finished(self, run_id, stage, status, account_id, detail, error, now=None):
+            errors.append(error)
+
+    class FakeClient:
+        def delete_table(self, target, not_found_ok: bool = False) -> None:
+            pass
+
+    google = [] if shape == "empty" else [{
+        "entity_type": "campaign", "account_id": 1110001110, "campaign_id": 7,
+        "asset_group_id": None, "metric": "score", "score": "0.9",
+        "score_without_url": "0.9",
+    }]
+    ours = [] if shape == "empty" else [{
+        **google[0], "score": "0.1", "url_expansion_known": True,
+    }]
+    config = SimpleNamespace(
+        accounts=["1110001110"], api_version="v25",
+        deployment=SimpleNamespace(project="fixture-project", bigquery_location="EU"),
+        datasets=SimpleNamespace(
+            parity_scratch="pmax_parity_scratch",
+            parity_scratch_bq="pmax_parity_scratch_bq",
+            marts="pmax_marts",
+        ),
+        tolerances=SimpleNamespace(parity=0.01),
+    )
+    monkeypatch.setattr(parity, "_ensure_scratch_dataset", lambda *a, **k: None)
+    monkeypatch.setattr(parity, "load_google_inputs_live", lambda **kwargs: None)
+    monkeypatch.setattr(parity, "execute_google_chain_live", lambda **kwargs: None)
+    monkeypatch.setattr(parity, "_live_score_rows", lambda *a, **k: (google, ours, 0))
+    result = parity.run_live_parity(
+        config=config, bq_client=FakeClient(), ledger=FakeLedger(),
+        account="1110001110", run_date=date(2026, 8, 25),
+        image_digest="sha256:fixture",
+    )
+    assert result.passed is False
+    assert result.matched_metrics == 0
+    assert errors == [error]
+
+
+def test_parity_cli_refuses_the_account_before_building_any_client(monkeypatch, tmp_path):
+    import google.cloud.bigquery as bigquery
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("unused", encoding="utf-8")
+    monkeypatch.setenv("PMAX_CONFIG", str(config_file))
+    monkeypatch.setattr(
+        "pmax_pack.config.load_config",
+        lambda *a, **k: SimpleNamespace(accounts=["1110001110"]),
+    )
+    monkeypatch.setattr(bigquery, "Client", lambda *a, **k: pytest.fail("client built"))
+    with pytest.raises(ValueError, match="configured accounts"):
+        parity.cli_main(source="live", account="2220002220", run_date="2026-08-25")

@@ -20,7 +20,7 @@ performance AS (
     CAST(NULL AS FLOAT64) AS action_all_conversions,
     CAST(NULL AS FLOAT64) AS action_all_conversions_value,
     source_run_id
-  FROM `{{ project }}.{{ marts_dataset }}.stg_volume_asset_group`
+  FROM {{ raw_latest('volume_asset_group', 'window') }}
   WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ window_days }} DAY) AND @as_of
   UNION ALL
   SELECT date, account_id, campaign_id, asset_group_id,
@@ -31,7 +31,7 @@ performance AS (
     CAST(NULL AS NUMERIC), CAST(NULL AS FLOAT64), CAST(NULL AS FLOAT64),
     CAST(NULL AS FLOAT64), CAST(NULL AS FLOAT64), conversions,
     conversions_value, all_conversions, all_conversions_value, source_run_id
-  FROM `{{ project }}.{{ marts_dataset }}.stg_conv_asset_group`
+  FROM {{ raw_latest('conv_asset_group', 'window') }}
   WHERE date BETWEEN DATE_SUB(@as_of, INTERVAL {{ window_days }} DAY) AND @as_of
 ),
 with_entity AS (
@@ -60,8 +60,12 @@ with_entity AS (
 with_customer AS (
   SELECT p.*, c.currency_code, c.time_zone
   FROM with_entity AS p
+  -- A customer snapshot after the run day was not known on it: a rebuild as
+  -- of an earlier day must give the currency and the time zone that day's
+  -- run gave.
   LEFT JOIN `{{ project }}.{{ marts_dataset }}.v_int_entities_customer` AS c
     ON c.account_id = p.account_id
+    AND c.snapshot_date <= @as_of
   QUALIFY ROW_NUMBER() OVER (
     PARTITION BY p.date, p.account_id, p.campaign_id, p.asset_group_id,
       p.metric_basis, p.ad_network_type, p.conversion_action_id,
@@ -76,9 +80,13 @@ with_action AS (
     a.view_through_lookback_window_days, a.include_in_conversions_metric,
     a.conversion_action_type
   FROM with_customer AS p
+  -- A tombstone row carries no attributes, and a snapshot after the run day
+  -- was not known on it; neither may supply the action's settings.
   LEFT JOIN `{{ project }}.{{ marts_dataset }}.v_int_entities_conversion_action` AS a
     ON a.account_id = p.account_id
     AND a.conversion_action_id = p.conversion_action_id
+    AND NOT a.inferred_removed
+    AND a.snapshot_date <= @as_of
   QUALIFY ROW_NUMBER() OVER (
     PARTITION BY p.date, p.account_id, p.campaign_id, p.asset_group_id,
       p.metric_basis, p.ad_network_type, p.conversion_action_id,
