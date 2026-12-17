@@ -1,0 +1,31 @@
+[
+  {
+    "account_id": 339309795942466,
+    "asset_group_id": 912271053388344,
+    "campaign_id": 144516577924754,
+    "listing_group_filter_id": 611000000000001,
+    "listing_group_type": "SUBDIVISION",
+    "listing_source": "SHOPPING",
+    "parent_listing_group_filter": "",
+    "path_dimensions": []
+  },
+  {
+    "account_id": 339309795942466,
+    "asset_group_id": 912271053388344,
+    "campaign_id": 144516577924754,
+    "listing_group_filter_id": 611000000000002,
+    "listing_group_type": "UNIT_INCLUDED",
+    "listing_source": "SHOPPING",
+    "parent_listing_group_filter": "customers/339309795942466/assetGroupListingGroupFilters/912271053388344~611000000000001",
+    "path_dimensions": [
+      {
+        "attribute_index": null,
+        "dimension": "PRODUCT_BRAND",
+        "is_everything_else": false,
+        "level": null,
+        "position": 1,
+        "value": "Example Brand"
+      }
+    ]
+  }
+]

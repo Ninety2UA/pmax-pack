@@ -14,6 +14,8 @@ import pytest
 
 
 PRODUCT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy" / "tests"))
+from history_commits import V210_COMMIT, V220_COMMIT, archive, commit_present, show  # noqa: E402
 CONFIG_SOURCE = "products/pmax-performance-pack/src/pmax_pack/config.py"
 
 
@@ -28,29 +30,18 @@ def _recorded_commits(product_root: Path) -> list[str]:
                    if line.startswith("anchor_source_commit=")]
         assert len(matches) == 1, "rollback-anchor record needs one anchor_source_commit"
         commit = matches[0]
-        assert re.fullmatch(r"[0-9a-fA-F]{7,40}", commit), "invalid anchor_source_commit"
+        # The ladder writes and reads the commit as 40 lowercase hex characters.
+        assert re.fullmatch(r"[0-9a-f]{40}", commit), "invalid anchor_source_commit"
         commits.add(commit)
     return sorted(commits)
 
 
 def _anchor_fields(product_root: Path, commit: str, temporary: Path) -> set[str]:
-    repository = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"], cwd=product_root,
-        check=False, capture_output=True, text=True,
-    )
-    if repository.returncode != 0:
-        pytest.skip("recorded-anchor compatibility: Git repository unavailable locally")
-    available = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"],
-        cwd=product_root, capture_output=True, text=True,
-    )
-    if available.returncode == 1:
+    # A repository without the source repository's history may lack the
+    # commit; in the source repository an absent commit or a git error fails.
+    if not commit_present(product_root, commit):
         pytest.skip("recorded-anchor compatibility: recorded commit unavailable locally")
-    available.check_returncode()
-    source = subprocess.run(
-        ["git", "show", f"{commit}:{CONFIG_SOURCE}"], cwd=product_root,
-        check=True, capture_output=True, text=True,
-    ).stdout
+    source = show(product_root, f"{commit}:{CONFIG_SOURCE}")
     module_path = temporary / "recorded_anchor_config.py"
     module_path.write_text(source, encoding="utf-8")
     module_name = "recorded_anchor_compatibility_config"

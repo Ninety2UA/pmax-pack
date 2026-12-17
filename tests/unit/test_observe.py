@@ -1486,7 +1486,9 @@ def test_observe_calls_run_query_with_real_signature(bq_client, monkeypatch):
     assert call["sql"].startswith("INSERT INTO")
 
 
-def test_observe_stage_binds_after_load_before_backfill(bq_client, storage_client):
+def test_observe_stage_binds_after_load_before_backfill(
+    bq_client, storage_client, families_a_to_d_only,
+):
     names = list(stages_for_mode("run"))
     assert names.index("load") < names.index("observe") < names.index("backfill")
     stage = bind_observe_stage(

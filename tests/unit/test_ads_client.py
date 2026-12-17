@@ -507,9 +507,10 @@ def test_build_client_gives_every_stream_a_deadline(monkeypatch):
     assert client.ads_service.other() == "delegated"
 
 
-def test_batch_parser_is_patched_only_for_queries_with_composite_fields():
-    """The overlay patch goes on only when the query selects one of the
-    composite fields; the fetcher's own parser is back afterwards."""
+def test_batch_parser_is_patched_only_when_the_query_contract_asks():
+    """The overlay patch goes on only when the caller passes the query's
+    overlay, whatever the query text holds; the fetcher's own parser is back
+    afterwards."""
     from pmax_pack import ads_client
 
     def own_parser(parser, batch):
@@ -526,14 +527,28 @@ def test_batch_parser_is_patched_only_for_queries_with_composite_fields():
             return []
 
     fetcher = Fetcher()
+    composite = "SELECT campaign.id, campaign.asset_automation_settings FROM campaign"
     ads_client.fetch_family(fetcher, "SELECT campaign.id FROM campaign", "1", {})
+    ads_client.fetch_family(fetcher, composite, "1", {})
+    ads_client.fetch_family(fetcher, composite, "1", {}, overlay=ads_client.Overlay())
     ads_client.fetch_family(
-        fetcher,
-        "SELECT campaign.id, campaign.asset_automation_settings FROM campaign",
-        "1", {},
+        fetcher, "SELECT campaign.id FROM campaign", "1", {},
+        overlay=ads_client.Overlay(presence=None),
     )
-    assert fetcher.patched == [False, True]
+    assert fetcher.patched == [False, False, True, True]
     assert fetcher._parse_batch is own_parser
+
+
+def test_every_query_with_a_composite_field_gets_the_overlay():
+    """The extractor passes an overlay to each query that selects a composite."""
+    from pmax_pack.ads_client import COMPOSITE_SUBFIELDS
+    from pmax_pack.extract import QUERY_FAMILIES, load_query, query_overlay
+
+    for names in QUERY_FAMILIES.values():
+        for name in names:
+            text = load_query(name)
+            if any(path in text for path in COMPOSITE_SUBFIELDS):
+                assert query_overlay(name) is not None, name
 
 
 def test_paths_without_google_ads_do_not_import_gaarf():
@@ -557,3 +572,178 @@ def test_paths_without_google_ads_do_not_import_gaarf():
         cwd=str(product), capture_output=True, text=True, check=True,
     )
     assert result.stdout.strip() == "[]"
+
+
+def _v25_row(**fields):
+    from google.ads.googleads.v25.services.types.google_ads_service import GoogleAdsRow
+
+    return GoogleAdsRow(**fields)
+
+
+def test_presence_turns_an_unset_metric_into_null_and_keeps_an_explicit_zero():
+    """From a real v25 proto: an unset field with presence is None, an
+    explicit 0 stays 0, and a plain enum keeps its name, UNSPECIFIED included,
+    without a presence read."""
+    from pmax_pack.ads_client import Overlay, field_is_unset, overlay_repeated_composites
+
+    row = _v25_row(campaign={"id": 5}, metrics={"impressions": 0})
+    fields = ["campaign.id", "metrics.clicks", "metrics.impressions", "campaign.status"]
+    names = ["campaign_id", "clicks", "impressions", "status"]
+    gaarf_cells = [5, 0, 0, "UNSPECIFIED"]
+    out = overlay_repeated_composites(row, fields, names, gaarf_cells, Overlay(presence=None))
+    assert out == [5, None, 0, "UNSPECIFIED"]
+    assert field_is_unset(row, "metrics.clicks") is True
+    assert field_is_unset(row, "metrics.impressions") is False
+    assert field_is_unset(row, "campaign.status") is False
+
+
+def test_a_plain_enum_is_never_asked_for_presence():
+    """A plain enum keeps its name, also inside a message the row left unset."""
+    from pmax_pack.ads_client import Overlay, field_is_unset, overlay_repeated_composites
+
+    row = _v25_row()
+    assert field_is_unset(row, "campaign.status") is False
+    assert field_is_unset(row, "campaign.id") is True
+    out = overlay_repeated_composites(row, ["campaign.status"], ["status"], ["UNSPECIFIED"],
+                                      Overlay(presence=None))
+    assert out == ["UNSPECIFIED"]
+
+
+def test_a_query_without_a_composite_and_with_a_presence_field_goes_through_the_overlay():
+    from pmax_pack.ads_client import Overlay, overlay_repeated_composites
+
+    row = _v25_row(segments={"date": "2026-08-01"})
+    out = overlay_repeated_composites(
+        row, ["segments.date", "metrics.cost_micros"], ["date", "cost_micros"],
+        ["2026-08-01", 0], Overlay(presence=frozenset({"cost_micros"})),
+    )
+    assert out == ["2026-08-01", None]
+
+
+def test_the_overlay_writes_a_policy_entry_type_under_type_with_its_enum_name():
+    """The Python proto names the field ``type_``; the overlay writes it under
+    ``type``, as the GAQL path names it."""
+    from pmax_pack import ads_client
+
+    path = "asset_group_asset.policy_summary.policy_topic_entries"
+    row = _v25_row(asset_group_asset={"policy_summary": {"policy_topic_entries": [
+        {"topic": "TRADEMARKS", "type_": "LIMITED"},
+    ]}})
+    (cell,) = ads_client.overlay_repeated_composites(row, [path], ["entries"], ["Not set"])
+    assert cell == [{"topic": "TRADEMARKS", "type": "LIMITED"}]
+
+
+def test_a_link_without_a_policy_summary_has_empty_statuses_and_no_entries():
+    """From a real v25 proto: with a summary the statuses are Google's enum
+    names, UNSPECIFIED included; without one they are None, not UNSPECIFIED,
+    and the entries an empty list. Fields outside the summary are untouched."""
+    from pmax_pack.ads_client import overlay_repeated_composites
+    from pmax_pack.extract import query_overlay
+
+    overlay = query_overlay("entities_asset_group_asset")
+    fields = ["asset_group_asset.status",
+              "asset_group_asset.policy_summary.approval_status",
+              "asset_group_asset.policy_summary.review_status",
+              "asset_group_asset.policy_summary.policy_topic_entries"]
+    names = ["status", "policy_approval_status", "policy_review_status", "policy_topic_entries"]
+    gaarf_cells = ["ENABLED", "UNSPECIFIED", "UNSPECIFIED", "Not set"]
+    without = _v25_row(asset_group_asset={"status": "ENABLED"})
+    assert overlay_repeated_composites(without, fields, names, list(gaarf_cells), overlay) == [
+        "ENABLED", None, None, []]
+    clean = _v25_row(asset_group_asset={"status": "ENABLED", "policy_summary": {
+        "approval_status": "APPROVED", "review_status": "REVIEWED"}})
+    assert overlay_repeated_composites(
+        clean, fields, names, ["ENABLED", "APPROVED", "REVIEWED", "Not set"], overlay,
+    ) == ["ENABLED", "APPROVED", "REVIEWED", []]
+    unspecified = _v25_row(asset_group_asset={"policy_summary": {"policy_topic_entries": [
+        {"topic": "TRADEMARKS", "type_": "LIMITED"}]}})
+    assert overlay_repeated_composites(
+        unspecified, fields, names, list(gaarf_cells), overlay,
+    ) == ["ENABLED", "UNSPECIFIED", "UNSPECIFIED", [{"topic": "TRADEMARKS", "type": "LIMITED"}]]
+
+
+def _path_cells(row):
+    from pmax_pack.ads_client import overlay_repeated_composites
+    from pmax_pack.extract import query_overlay
+
+    fields = ["asset_group_listing_group_filter.id", "asset_group_listing_group_filter.path"]
+    return overlay_repeated_composites(row, fields, ["listing_group_filter_id", "path_dimensions"],
+                                       [1, "Not set"],
+                                       query_overlay("entities_listing_group_filter"))
+
+
+def test_a_listing_group_path_is_read_from_the_proto_in_google_order():
+    """gaarf turns the path into "Not set"; the normalizer reads each dimension
+    from a real v25 proto, with its level, and a root has an empty path."""
+    row = _v25_row(asset_group_listing_group_filter={"id": 1, "path": {"dimensions": [
+        {"product_brand": {"value": "Acme"}},
+        {"product_type": {"value": "shoes", "level": "LEVEL1"}},
+    ]}})
+    _, path = _path_cells(row)
+    assert [(d["position"], d["dimension"], d["value"], d["level"], d["is_everything_else"])
+            for d in path] == [(1, "PRODUCT_BRAND", "Acme", None, False),
+                               (2, "PRODUCT_TYPE", "shoes", "LEVEL1", False)]
+    assert _path_cells(_v25_row(asset_group_listing_group_filter={"id": 1}))[1] == []
+
+
+def test_a_dimension_without_a_value_is_the_everything_else_node():
+    """An unset brand, a channel of 0 and a webpage without conditions are the
+    everything-else node of their parent; an explicit empty brand is a value."""
+    row = _v25_row(asset_group_listing_group_filter={"id": 1, "path": {"dimensions": [
+        {"product_brand": {}}, {"product_channel": {}}, {"webpage": {}},
+        {"product_brand": {"value": ""}},
+    ]}})
+    _, path = _path_cells(row)
+    assert [(d["dimension"], d["value"], d["is_everything_else"]) for d in path] == [
+        ("PRODUCT_BRAND", None, True), ("PRODUCT_CHANNEL", None, True),
+        ("WEBPAGE", None, True), ("PRODUCT_BRAND", "", False)]
+
+
+def test_custom_attributes_webpages_retail_bundles_and_unknown_branches_are_kept(monkeypatch):
+    """A custom attribute keeps its index, a webpage's conditions and a retail
+    bundle's shared set are encoded as text, a category id is text, and a
+    branch the normalizer does not know is UNKNOWN with its field name."""
+    from pmax_pack import ads_client
+
+    row = _v25_row(asset_group_listing_group_filter={"id": 1, "path": {"dimensions": [
+        {"product_custom_attribute": {"value": "summer", "index": "INDEX2"}},
+        {"webpage": {"conditions": [{"custom_label": "sale"}, {"url_contains": "/shoes"}]}},
+        {"retail_filter_bundle": {"shared_set": "customers/1/sharedSets/2"}},
+        {"product_category": {"category_id": 187, "level": "LEVEL1"}},
+        {"product_condition": {"condition": "NEW"}},
+    ]}})
+    _, path = _path_cells(row)
+    assert [(d["dimension"], d["value"], d["level"], d["attribute_index"]) for d in path] == [
+        ("PRODUCT_CUSTOM_ATTRIBUTE", "summer", None, "INDEX2"),
+        ("WEBPAGE", "custom_label:sale; url_contains:/shoes", None, None),
+        ("RETAIL_FILTER_BUNDLE", "customers/1/sharedSets/2", None, None),
+        ("PRODUCT_CATEGORY", "187", "LEVEL1", None),
+        ("PRODUCT_CONDITION", "NEW", None, None)]
+    monkeypatch.delitem(ads_client.LISTING_GROUP_BRANCHES, "product_condition")
+    _, path = _path_cells(row)
+    assert (path[-1]["dimension"], path[-1]["value"], path[-1]["is_everything_else"]) == (
+        "UNKNOWN", "product_condition", None)
+
+
+def test_every_query_with_a_normalized_path_gets_the_overlay():
+    from pmax_pack.ads_client import PATH_NORMALIZERS
+    from pmax_pack.extract import QUERY_FAMILIES, load_query, query_overlay
+
+    found = [name for names in QUERY_FAMILIES.values() for name in names
+             if any(path in load_query(name) for path in PATH_NORMALIZERS)]
+    assert found == ["entities_listing_group_filter"]
+    assert all(query_overlay(name) is not None for name in found)
+
+
+@pytest.mark.parametrize("field", [
+    "campaign.asset_automation_settings", "asset_group_listing_group_filter.path",
+], ids=["composite", "path"])
+def test_a_composite_the_row_cannot_give_stops_the_parse(field):
+    """A row that cannot give a composite or a path raises: gaarf's "Not set"
+    would otherwise stay in the cell and read as an opt-in."""
+    from types import SimpleNamespace
+
+    from pmax_pack.ads_client import overlay_repeated_composites
+
+    with pytest.raises(AttributeError):
+        overlay_repeated_composites(SimpleNamespace(), [field], ["cell"], ["Not set"])

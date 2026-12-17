@@ -1,0 +1,19 @@
+[
+  {
+    "account_id": 339309795942466,
+    "ad_network_type": "SEARCH",
+    "all_conversions": 1.5,
+    "all_conversions_value": 12.0,
+    "asset_group_id": 912271053388344,
+    "campaign_id": 144516577924754,
+    "clicks": 3,
+    "conversions": 1.0,
+    "conversions_value": 10.0,
+    "cost_micros": 2450000,
+    "date": "2026-08-20",
+    "impressions": 40,
+    "listing_group_filter_id": 611000000000002,
+    "listing_group_type": "UNIT_INCLUDED",
+    "listing_source": "SHOPPING"
+  }
+]

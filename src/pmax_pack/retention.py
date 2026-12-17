@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -680,9 +681,34 @@ _REHEARSAL_FLAGS = (
     "rehearsal_passed", "option_map_asserted", "never_expire_asserted",
     "looker_probes_passed",
 )
-_ANCHOR_FLAGS = ("anchor_rebuild_passed", "twin_restored")
+# The twin diff of the tables the anchor writes and the release's own proof in
+# phase 88 run wherever the anchor rehearsal does, never on a first install.
+_ANCHOR_FLAGS = (
+    "anchor_rebuild_passed", "twin_restored", "twin_diff_passed", "release_proof_passed",
+)
 FIRST_DEPLOY_ANCHOR_STATUS = "not applicable: no previous image"
+# The release proof's status on a first install and its continuation, where
+# its steps do not run.
+RELEASE_PROOF_NOT_APPLICABLE = FIRST_DEPLOY_ANCHOR_STATUS
+RELEASE_PROOF_PASSED = "PASSED"
+# The classes the release proof's cap judge puts a step in: billed, with its
+# bill as the measurement (a script's total, once per script), and the three it judges
+# unmeasured: every breakdown source without rows, billed nothing (the query
+# cache, a view, the DDL of a table) and a DDL step that ran no job.
+CAP_BILLED = "billed"
+CAP_CLASSES = (CAP_BILLED, "source without rows", "ran and billed nothing", "ran no job")
 LEASE_OBJECT = "lease.json"
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+# The release's declaration of what it adds for the release it rolls back to
+# lives beside this package's source in the release checkout the ladder runs
+# from; the twin proof's table lists are read from it there.
+RELEASE_DECLARATION = Path(__file__).resolve().parents[2] / "deploy" / "lib" / "rollback_release.py"
+_MANIFEST = Path(__file__).resolve().parent / "manifest.yaml"
+# The tags phase 88 gives the run ids of the candidate's and the anchor's
+# twin rebuilds: rebuild-<run day>-<UTC stamp>-<tag>-<16 hex characters>.
+CANDIDATE_REBUILD_TAG = "c88"
+ANCHOR_REBUILD_TAG = "a88"
 
 
 def check_image_digest(digest: Any) -> str:
@@ -695,17 +721,237 @@ def check_image_digest(digest: Any) -> str:
     return digest
 
 
-def _evidence(path: str | Path | None, label: str) -> dict[str, Any]:
-    """A JSON object read from an evidence file; anything else refuses."""
+def _evidence_bytes(
+    path: str | Path | None, label: str, *, follow_links: bool = True,
+) -> tuple[dict[str, Any], bytes]:
+    """A JSON object read from an evidence file, with the bytes it was read from.
+
+    With ``follow_links`` false the file is opened with O_NOFOLLOW and read
+    once from that descriptor: a link at ``path`` refuses, and the bytes
+    returned are the ones parsed."""
     if not path:
         raise ValueError(f"retention: the {label} is required")
+    link = False
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        if follow_links:
+            data = Path(path).read_bytes()
+        else:
+            try:
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            except OSError as exc:
+                link = exc.errno == errno.ELOOP
+                raise
+            with os.fdopen(descriptor, "rb") as stream:
+                data = stream.read()
+        value = json.loads(data.decode("utf-8"))
     except (OSError, ValueError) as exc:
+        if link:
+            raise ValueError(f"retention: the {label} {path} is a link") from None
         raise ValueError(f"retention: the {label} is not a readable JSON file") from exc
     if not isinstance(value, dict):
         raise ValueError(f"retention: the {label} must be a JSON object")
-    return value
+    return value, data
+
+
+def _evidence(path: str | Path | None, label: str) -> dict[str, Any]:
+    """A JSON object read from an evidence file; anything else refuses."""
+    return _evidence_bytes(path, label)[0]
+
+
+def file_sha256(path: str | Path) -> str:
+    """The sha256 of a file's bytes, in hex."""
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def release_tables() -> tuple[list[str], list[str]]:
+    """The candidate's published tables and the ones the anchor writes, in
+    the release declaration's order (``reporting_ddl_steps`` and
+    ``ANCHOR_REPORTING_DDL``): the lists phase 68 creates, phase 75 counts
+    and phase 88 snapshots. They are read from the declaration in the release
+    checkout; without it the twin proof cannot be checked, and refuses."""
+    import importlib.util
+
+    if not RELEASE_DECLARATION.is_file():
+        raise ValueError(
+            f"retention: the release declaration {RELEASE_DECLARATION} is missing; an upgrade's twin "
+            "proof is checked from the release checkout"
+        )
+    spec = importlib.util.spec_from_file_location("pmax_pack_release_declaration", RELEASE_DECLARATION)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return list(module.reporting_ddl_steps()), list(module.ANCHOR_REPORTING_DDL)
+
+
+def anchor_step_names(anchor_manifest: str | Path) -> set[str]:
+    """The step names of the anchor's manifest."""
+    import yaml
+
+    try:
+        document = yaml.safe_load(Path(anchor_manifest).read_text(encoding="utf-8"))
+        return {step["name"] for step in document["steps"]}
+    except (OSError, yaml.YAMLError, KeyError, TypeError) as exc:
+        raise ValueError(f"retention: the anchor's manifest {anchor_manifest} cannot be read: {exc}") from None
+
+
+def new_step_names(anchor_manifest: str | Path) -> list[str]:
+    """The candidate's manifest steps the anchor's manifest does not have:
+    the steps whose caps the twin proof judges, in the candidate's order."""
+    from pmax_pack.runner import load_manifest
+
+    known = anchor_step_names(anchor_manifest)
+    return [step.name for step in load_manifest(_MANIFEST).steps if step.name not in known]
+
+
+def _passed(proof: dict[str, Any], name: str) -> dict[str, Any]:
+    verdict = proof.get(name)
+    if not isinstance(verdict, dict) or verdict.get("passed") is not True:
+        raise ValueError(f"retention: the release proof's {name} did not pass")
+    # The integer 0 only: a verdict that passed with another exit is no pass.
+    if name != "caps" and (type(verdict.get("exit")) is not int or verdict["exit"] != 0):
+        raise ValueError(f"retention: the release proof's {name} did not pass: it names no exit 0")
+    return verdict
+
+
+def check_release_proof(
+    proof: Any,
+    *,
+    digest: str,
+    run_day: str | None,
+    population_run_id: str | None,
+    population_t: str | None,
+    new_steps: Sequence[str],
+    snapshot_files: bool = False,
+) -> dict[str, Any]:
+    """Refuse unless ``proof`` is phase 88's passed twin proof of this launch.
+
+    The proof names the candidate's image, the launch's run day, the
+    population run of phase 75 and the T it was made on; the run ids of the
+    candidate's and the anchor's twin rebuilds, each a rebuild of that day
+    with phase 88's tag; the hash, the file and the tables of each snapshot:
+    exactly the candidate's published tables and the anchor's, as the release
+    declaration names them (``release_tables``); the verdicts of the number
+    checker on the candidate's tables and of the diff on the anchor's, each
+    passed with exit 0; and the caps of the candidate's twin rebuild, of its
+    run id, with a passed verdict and a class for each of ``new_steps`` and
+    for no other step: one of ``CAP_CLASSES``, billed with a positive integer
+    measurement, any other with a null one. The caller holds the run day, the population run id
+    and T of its launch on its own (phase 75 exports them into the ladder's
+    shell) and passes all three: a value it lacks refuses, since a proof is
+    only this launch's when each of them is compared. ``snapshot_files``
+    (phase 88, as it finalizes the record) also reads each snapshot file and
+    compares its hash with the proof's.
+    """
+    missing = [what for what, given in (
+        ("run day", run_day), ("population run id", population_run_id), ("T", population_t),
+    ) if not given]
+    if missing:
+        raise ValueError(
+            "retention: an upgrade's twin proof is checked against this launch's run day, population "
+            "run id and T, which phase 75 of the launch exports; missing: " + ", ".join(missing)
+        )
+    if not isinstance(proof, dict):
+        raise ValueError("retention: the rehearsal record holds no release proof")
+    if proof.get("status") != RELEASE_PROOF_PASSED:
+        raise ValueError(
+            f"retention: the release proof's status is {proof.get('status')!r}, not "
+            f"{RELEASE_PROOF_PASSED}; an upgrade needs this launch's twin proof"
+        )
+    if proof.get("image_digest") != digest:
+        raise ValueError("retention: the release proof names another image")
+    for field, given, what in (
+        ("run_day", run_day, "run day"),
+        ("population_run_id", population_run_id, "population run"),
+        ("population_t", population_t, "T"),
+    ):
+        value = proof.get(field)
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"retention: the release proof names no {what}")
+        if value != given:
+            raise ValueError(
+                f"retention: the release proof names another {what} ({value}, not this launch's {given})"
+            )
+    try:
+        datetime.strptime(run_day, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError("retention: the release proof's run day is not a date") from None
+    for field, tag, whose in (
+        ("candidate_rebuild_run_id", CANDIDATE_REBUILD_TAG, "candidate's"),
+        ("anchor_rebuild_run_id", ANCHOR_REBUILD_TAG, "anchor's"),
+    ):
+        run = proof.get(field)
+        if not isinstance(run, str) or not re.fullmatch(
+            rf"rebuild-{re.escape(run_day)}-[0-9]{{8}}-[0-9]{{12}}-{tag}-[0-9a-f]{{16}}", run,
+        ):
+            raise ValueError(
+                f"retention: the release proof needs the {whose} twin rebuild's own run id, a rebuild "
+                f"of {run_day} tagged {tag}-; it names {run!r}"
+            )
+    candidate_tables, anchor_tables = release_tables()
+    for name, tables in (("candidate_snapshot", candidate_tables), ("anchor_snapshot", anchor_tables)):
+        what = name.replace("_", " ")
+        snapshot = proof.get(name)
+        if not isinstance(snapshot, dict) or not _SHA256.fullmatch(str(snapshot.get("sha256"))):
+            raise ValueError(f"retention: the release proof's {what} has no hash")
+        if not isinstance(snapshot.get("path"), str) or not snapshot["path"]:
+            raise ValueError(f"retention: the release proof's {what} names no file")
+        if snapshot.get("tables") != tables:
+            raise ValueError(
+                f"retention: the release proof's {what} does not hold exactly the {len(tables)} tables "
+                "the release declares"
+            )
+        if snapshot_files:
+            file = Path(snapshot["path"])
+            if file.is_symlink() or not file.is_file():
+                raise ValueError(f"retention: the release proof's {what} file {file} is missing")
+            if file_sha256(file) != snapshot["sha256"]:
+                raise ValueError(f"retention: the release proof's {what} file {file} is not the one it hashed")
+    checker, diff, caps = (_passed(proof, name) for name in ("checker", "diff", "caps"))
+    if checker.get("tables") != candidate_tables:
+        raise ValueError("retention: the release proof's checker did not cover the candidate's snapshot")
+    if diff.get("tables") != anchor_tables or "reason" in diff:
+        raise ValueError(
+            "retention: the release proof's diff did not cover the anchor's tables inside the candidate's"
+        )
+    if caps.get("run_id") != proof["candidate_rebuild_run_id"]:
+        raise ValueError("retention: the release proof's caps are not of the candidate's twin rebuild")
+    steps = caps.get("steps")
+    if not isinstance(steps, dict) or not steps:
+        raise ValueError("retention: the release proof's caps judged no step")
+    if sorted(steps) != sorted(new_steps):
+        raise ValueError(
+            f"retention: the release proof's caps judged {sorted(steps)}, not the release's new steps "
+            f"{sorted(new_steps)}"
+        )
+    for name, verdict in steps.items():
+        if (not isinstance(verdict, dict) or verdict.get("passed") is not True
+                or not isinstance(verdict.get("class"), str) or not verdict["class"]):
+            raise ValueError(f"retention: the release proof's caps did not pass the step {name}")
+        category, measured = verdict["class"], verdict.get("measured")
+        if category not in CAP_CLASSES:
+            raise ValueError(
+                f"retention: the release proof's caps name the class {category!r} for the step {name}, "
+                "which is no class of the cap judge"
+            )
+        # The integer only: True, 1.0 and "1" are no byte count.
+        if category == CAP_BILLED and (type(measured) is not int or measured <= 0):
+            raise ValueError(
+                f"retention: the release proof's caps judged the step {name} billed without a measurement "
+                f"of its bill ({measured!r})"
+            )
+        if category != CAP_BILLED and ("measured" not in verdict or measured is not None):
+            raise ValueError(
+                f"retention: the release proof's caps judged the step {name} {category!r}, a class judged "
+                "unmeasured, yet its measurement is not recorded as null"
+            )
+    return proof
+
+
+# What phase 88 of the launch holds in its shell, against the rehearsal
+# record's own fields: the anchor's checkout, image, source commit and report,
+# and the run ids of the two twin rebuilds it read itself.
+LAUNCH_RECORD_FIELDS = ("anchor_checkout", "anchor_digest", "anchor_source_commit", "anchor_report_uri")
+LAUNCH_PROOF_FIELDS = ("candidate_rebuild_run_id", "anchor_rebuild_run_id")
 
 
 def check_rehearsal_record(
@@ -715,6 +961,12 @@ def check_rehearsal_record(
     verify_dataset: str,
     confirmed: str,
     anchor_required: bool | None = None,
+    run_day: str | None = None,
+    population_run_id: str | None = None,
+    population_t: str | None = None,
+    record_sha256: str | None = None,
+    launch: Mapping[str, str] | None = None,
+    snapshot_files: bool = False,
 ) -> dict[str, Any]:
     """Refuse unless the phase-88 record is a passed rehearsal of this release.
 
@@ -723,10 +975,35 @@ def check_rehearsal_record(
     the ladder's own answer to whether a previous image exists; phase 89 passes
     it. Without it the record's ``anchor_rehearsal_applicable`` must still be a
     boolean whose evidence is complete: an applicable anchor rehearsal needs
-    its rebuild and restore flags, its identity, a report and exactly the
+    its rebuild, restore and twin diff flags; its identity: the anchor's image
+    (another than the candidate's), source commit and checkout; the anchor
+    rebuild's report, of that rebuild's run, of the run day, with exactly the
     integer 0 hard failures; a first deploy needs its not-applicable status.
+
+    ``record_sha256`` is the sha256 phase 88 of the launch printed for the
+    record it finalized; phase 89, the apply and phase 95 pass it, and a
+    record of other bytes refuses. ``launch`` holds what phase 88 itself
+    read (``LAUNCH_RECORD_FIELDS`` and ``LAUNCH_PROOF_FIELDS``); phase 88
+    passes it as it finalizes the record, and each value must be the
+    record's. An upgrade's record is checked against one of the two: neither
+    refuses.
+
+    An applicable record also needs ``release_proof_passed`` and the whole
+    ``proof`` object, checked by ``check_release_proof`` against the launch's
+    ``run_day``, ``population_run_id`` and ``population_t``, which every
+    caller passes on an upgrade (phase 89, the apply and phase 95), and
+    against the new steps the anchor checkout's manifest tells: a missing
+    value, a flag without its proof, or the proof of another launch or image
+    refuses. A first install's record carries no proof or the not-applicable
+    status alone, and never a passed proof flag; the three values are not
+    read for it.
     """
-    record = _evidence(path, "phase-88 rehearsal record")
+    record, data = _evidence_bytes(path, "phase-88 rehearsal record")
+    if record_sha256 is not None and hashlib.sha256(data).hexdigest() != record_sha256:
+        raise ValueError(
+            "retention: the phase-88 rehearsal record is not the one phase 88 of this launch finalized: "
+            "its sha256 differs"
+        )
     if (
         record.get("image_digest") != digest
         or record.get("target_dataset") != verify_dataset
@@ -744,27 +1021,76 @@ def check_rehearsal_record(
     if applicable:
         # A red or incomplete anchor rehearsal blocks retention.
         required += _ANCHOR_FLAGS
-        if not record.get("anchor_source_commit") or not record.get("anchor_digest"):
+        commit, anchor_digest = record.get("anchor_source_commit"), record.get("anchor_digest")
+        checkout = record.get("anchor_checkout")
+        if (not isinstance(commit, str) or not _COMMIT.fullmatch(commit)
+                or not isinstance(anchor_digest, str) or not anchor_digest or anchor_digest == digest
+                or not isinstance(checkout, str) or not checkout):
             raise ValueError("retention: anchor identity is missing")
         # The integer 0 only: False, 0.0 and "0" compare or read as zero but
         # are not a count.
         hard = record.get("anchor_hard_failures")
         if type(hard) is not int or hard != 0 or not record.get("anchor_report_uri"):
             raise ValueError("retention: anchor rebuild evidence is missing")
-    elif record.get("anchor_rehearsal_status") != FIRST_DEPLOY_ANCHOR_STATUS:
-        raise ValueError("retention: first-deploy rehearsal status is missing")
+        if record_sha256 is None and launch is None:
+            raise ValueError(
+                "retention: an upgrade's rehearsal record is checked against this launch: the sha256 "
+                "phase 88 printed for it, or what phase 88 read itself"
+            )
+        new_steps = new_step_names(Path(checkout) / "src" / "pmax_pack" / "manifest.yaml")
+        proof = check_release_proof(
+            record.get("proof"), digest=digest, run_day=run_day,
+            population_run_id=population_run_id, population_t=population_t,
+            new_steps=new_steps, snapshot_files=snapshot_files,
+        )
+        report = record["anchor_report_uri"]
+        if not (isinstance(report, str) and report.startswith("gs://")
+                and report.endswith(f"/{proof['anchor_rebuild_run_id']}.md")):
+            raise ValueError("retention: anchor rebuild evidence is missing: the report is not the anchor rebuild's")
+        if record.get("anchor_as_of") != run_day:
+            raise ValueError("retention: anchor rebuild evidence is missing: the anchor rebuilt another day")
+        if launch is not None:
+            held = {**{field: record.get(field) for field in LAUNCH_RECORD_FIELDS},
+                    **{field: proof.get(field) for field in LAUNCH_PROOF_FIELDS}}
+            for field, value in held.items():
+                ours = launch.get(field)
+                if not ours:
+                    raise ValueError(f"retention: the launch's {field.replace('_', ' ')} is missing")
+                if value != ours:
+                    raise ValueError(
+                        f"retention: the rehearsal record names the {field.replace('_', ' ')} {value!r}, "
+                        f"not this launch's {ours!r}"
+                    )
+    else:
+        if record.get("anchor_rehearsal_status") != FIRST_DEPLOY_ANCHOR_STATUS:
+            raise ValueError("retention: first-deploy rehearsal status is missing")
+        if "proof" in record and record["proof"] != {"status": RELEASE_PROOF_NOT_APPLICABLE}:
+            raise ValueError(
+                "retention: a first install's release proof carries the not-applicable status only"
+            )
+        # Its own check, after the proof's: a not-applicable status is no proof either.
+        if record.get("release_proof_passed") is True:
+            raise ValueError("retention: the release proof passed without a proof")
     if any(record.get(field) is not True for field in required):
         raise ValueError("retention: incomplete rehearsal")
     return record
 
 
-def check_review_record(path: str | Path | None, *, digest: str) -> dict[str, Any]:
-    """Refuse unless phase 85 validated a GO review of this image digest.
+# The text fields of the validation record phase 85 writes: the seven signed
+# fields, the start of the reviewed run and the moment of the validation.
+REVIEW_VALIDATION_TEXT_FIELDS = (
+    "run_id", "image_digest", "report_uri", "parity_run_id", "reviewer", "reviewed_at", "decision",
+    "recorded_run_started_at", "validated_at",
+)
 
-    Phase 85 checks the signed YAML against the recorded run and the ledger
-    and writes this validation record; the record is what Python can read.
-    """
-    record = _evidence(path, "signed review validation record")
+
+def check_review_validation(record: Any, *, digest: str) -> dict[str, Any]:
+    """Refuse unless ``record``, phase 85's validation record as parsed, is a
+    validated GO of this image digest carrying every field phase 85 writes:
+    ``validated`` as JSON true and each of ``REVIEW_VALIDATION_TEXT_FIELDS``
+    as a non-empty string. An object with fewer fields is not phase 85's."""
+    if not isinstance(record, dict):
+        raise ValueError("retention: the signed review validation record must be a JSON object")
     if (
         record.get("validated") is not True
         or record.get("decision") != "GO"
@@ -773,7 +1099,35 @@ def check_review_record(path: str | Path | None, *, digest: str) -> dict[str, An
         raise ValueError(
             "retention: the signed review record is not a validated GO for this digest"
         )
+    missing = [field for field in REVIEW_VALIDATION_TEXT_FIELDS
+               if not isinstance(record.get(field), str) or not record[field].strip()]
+    if missing:
+        raise ValueError(
+            "retention: the signed review record is not phase 85's validation: it lacks "
+            + ", ".join(missing)
+        )
     return record
+
+
+def check_review_record(
+    path: str | Path | None, *, digest: str, record_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Refuse unless phase 85 validated a GO review of this image digest.
+
+    Phase 85 checks the signed YAML against the recorded run and the ledger
+    and writes this validation record; the record is what Python can read.
+    It is read once and never through a link. ``record_sha256``, when given,
+    is the sha256 the launch kept after phase 85 wrote the record (phase 89
+    passes it): bytes of another sha256 refuse. The bytes read are the bytes
+    hashed and parsed; their fields are checked by ``check_review_validation``.
+    """
+    record, data = _evidence_bytes(path, "signed review validation record", follow_links=False)
+    if record_sha256 is not None and hashlib.sha256(data).hexdigest() != record_sha256:
+        raise ValueError(
+            "retention: the signed review validation record is not the one phase 85 of this launch wrote: "
+            "its sha256 differs"
+        )
+    return check_review_validation(record, digest=digest)
 
 
 def check_clearing_record(path: str | Path | None, *, digest: str) -> dict[str, Any]:
@@ -1084,6 +1438,11 @@ def apply_retention(
     anchor_required: bool | None = None,
     verify_operator: Callable[[], OperatorCredentials] | None = None,
     session_factory: Callable[[Any], Any] | None = None,
+    run_day: str | None = None,
+    population_run_id: str | None = None,
+    population_t: str | None = None,
+    phase_88_record_sha256: str | None = None,
+    review_record_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Apply an operator-confirmed list, retaining the first per-digest inventory.
 
@@ -1092,8 +1451,16 @@ def apply_retention(
 
     * ``digest`` is an image reference with a full sha256 digest;
     * either the phase-89 path: ``phase_88_record`` is a passed rehearsal of
-      this digest, value and verify twin (``check_rehearsal_record``) and
-      ``review_record`` is phase 85's validated GO for this digest;
+      this digest, value and verify twin (``check_rehearsal_record``),
+      byte for byte the record phase 88 of the launch finalized: its sha256
+      is ``phase_88_record_sha256``, the value phase 88 printed, and the apply
+      refuses without it; ``review_record`` is phase 85's validated GO for
+      this digest, read once and never through a link, and when
+      ``review_record_sha256`` is given (phase 89 passes the sha256 the
+      launch kept after phase 85) bytes of another sha256 refuse; an
+      upgrade's record holds the twin proof of this launch,
+      compared with ``run_day``, ``population_run_id`` and ``population_t``,
+      the values phase 75 of the launch exported, and refuses without them;
     * or the phase-68 path: ``clearing_migration_record`` is the reviewed
       migration record of this digest, and every change only clears an
       expiration (``confirmed`` must be ``never``);
@@ -1156,12 +1523,19 @@ def apply_retention(
             check_clearing_record(clearing_migration_record, digest=digest)
             provenance = str(clearing_migration_record)
         else:
+            if not phase_88_record_sha256:
+                raise ValueError(
+                    "retention: a live apply names --phase-88-record-sha256, the sha256 phase 88 of "
+                    "the launch printed for its record"
+                )
             check_rehearsal_record(
                 phase_88_record, digest=digest,
                 verify_dataset=config.datasets.marts_verify, confirmed=confirmed,
-                anchor_required=anchor_required,
+                anchor_required=anchor_required, run_day=run_day,
+                population_run_id=population_run_id, population_t=population_t,
+                record_sha256=phase_88_record_sha256,
             )
-            check_review_record(review_record, digest=digest)
+            check_review_record(review_record, digest=digest, record_sha256=review_record_sha256)
             provenance = str(phase_88_record)
         live_gates = check_live_operator_and_idle(
             config, verify_operator=verify_operator, session_factory=session_factory,

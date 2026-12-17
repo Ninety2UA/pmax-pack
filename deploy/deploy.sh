@@ -20,6 +20,121 @@ die() {
   exit 1
 }
 
+# The exit handler, and with it the answer to a closed output: a write whose
+# reader went away ends the pass through the handler, never by the signal
+# alone, so the cleanups run. Inside the handler PIPE is ignored.
+arm_exit_handler() {
+  trap run_exit_cleanups EXIT
+  trap 'exit 141' PIPE
+}
+
+# One EXIT handler runs every cleanup a pass registered, last registered first,
+# so the removal of the work directory, registered first, runs last. The first
+# registration arms the handler itself, and an EXIT trap that is set then and
+# is not the handler becomes the first cleanup, so it still runs, last.
+register_exit_cleanup() {
+  local cleanup="$1" existing
+  existing="$(trap -p EXIT)"
+  if [[ "$existing" != *run_exit_cleanups* ]]; then
+    EXIT_CLEANUPS=()
+    if [[ -n "$existing" ]]; then
+      eval "set -- ${existing#trap -- }"
+      EXIT_CLEANUPS+=("$1")
+    fi
+    arm_exit_handler
+  fi
+  EXIT_CLEANUPS+=("$cleanup")
+}
+
+# The status the pass ends with is noted first and kept, with one exception:
+# a launch that did not reach its last line never exits 0. Bash 3.2 enters
+# this handler with status 0 when set -u ends the pass at an unset variable,
+# and a signal can leave the status of an earlier command 0; such a launch
+# exits 1, as its failed launch line says. Outside a launch LADDER_END_REACHED
+# is unset and the status is kept. The timing lines of
+# the steps and the phase still open are printed as failed before the cleanups
+# run, the launch line after them. Each cleanup runs in a subshell, so one that
+# calls die or exit ends only itself; one that fails prints its status and the
+# others still run. Signals cannot cut the cleanups: INT, TERM, HUP and PIPE are
+# ignored from here on, by the cleanups too. The timing lines and the failure
+# notes are best effort: an output that cannot be written (a closed pipe, say)
+# fails that write only, never stops a cleanup or changes the status.
+run_exit_cleanups() {
+  local status=$? index cleanup_status
+  trap '' INT TERM HUP PIPE
+  if [[ "$status" -eq 0 && "${LADDER_END_REACHED-}" == 0 ]]; then
+    status=1
+    echo "deploy: the launch ended before its last phase completed" >&2 || true
+  fi
+  ( timing_close_open "$status" ) || true
+  index=${#EXIT_CLEANUPS[@]}
+  while (( index > 0 )); do
+    index=$((index - 1))
+    cleanup_status=0
+    ( eval "${EXIT_CLEANUPS[index]}" ) || cleanup_status=$?
+    [[ "$cleanup_status" -eq 0 ]] || \
+      echo "deploy: exit cleanup failed (exit $cleanup_status): ${EXIT_CLEANUPS[index]}" >&2 || true
+  done
+  ( timing_close_launch "$status" "${LADDER_END_REACHED:-0}" ) || true
+  exit "$status"
+}
+
+# Timing lines of a live pass, on standard output:
+#   TIMING <name> start=<UTC> end=<UTC> seconds=<n> result=ok|failed
+# for the launch, each phase and each step of phase 88. What is open is a stack
+# of name|epoch|UTC entries, so a step can hold steps of its own. Plan mode
+# prints none. Never call these inside a command substitution.
+timing_begin() {
+  [[ "${PLAN:-0}" -eq 1 ]] && return 0
+  [[ -n "${TIMING_OPEN+set}" ]] || TIMING_OPEN=()
+  local now
+  now="$(date -u '+%s|%Y-%m-%dT%H:%M:%SZ')"
+  TIMING_OPEN+=("$1|$now")
+}
+
+# Closes the innermost open entry, which must be the one named.
+timing_end() {
+  [[ "${PLAN:-0}" -eq 1 ]] && return 0
+  [[ -n "${TIMING_OPEN+set}" ]] || TIMING_OPEN=()
+  local count=${#TIMING_OPEN[@]}
+  [[ "$count" -gt 0 && "${TIMING_OPEN[count-1]%%|*}" == "$1" ]] || \
+    die "timing: $1 is not the innermost open step"
+  timing_print "${TIMING_OPEN[count-1]}" "$2"
+  unset "TIMING_OPEN[count-1]"
+}
+
+timing_print() {
+  local name="${1%%|*}" rest="${1#*|}" now
+  now="$(date -u '+%s|%Y-%m-%dT%H:%M:%SZ')"
+  printf 'TIMING %s start=%s end=%s seconds=%s result=%s\n' "$name" "${rest#*|}" "${now#*|}" \
+    "$(( ${now%%|*} - ${rest%%|*} ))" "$2"
+}
+
+# At the exit: every open step and phase, innermost first, as failed. The
+# launch stays open for timing_close_launch.
+timing_close_open() {
+  [[ "${PLAN:-0}" -eq 1 ]] && return 0
+  [[ -n "${TIMING_OPEN+set}" ]] || TIMING_OPEN=()
+  local count=${#TIMING_OPEN[@]}
+  while [[ "$count" -gt 0 && "${TIMING_OPEN[count-1]%%|*}" != launch ]]; do
+    timing_print "${TIMING_OPEN[count-1]}" failed
+    unset "TIMING_OPEN[count-1]"
+    count=$((count - 1))
+  done
+}
+
+# timing_close_launch STATUS END_REACHED: ok only for a pass that reached its
+# last line and exits 0. A pass a signal ended (TERM, HUP) can reach the exit
+# with the status of an earlier command, 0 included, and is failed.
+timing_close_launch() {
+  [[ "${PLAN:-0}" -eq 1 ]] && return 0
+  [[ -n "${TIMING_OPEN+set}" ]] || TIMING_OPEN=()
+  local count=${#TIMING_OPEN[@]}
+  [[ "$count" -gt 0 && "${TIMING_OPEN[0]%%|*}" == launch ]] || return 0
+  timing_print "${TIMING_OPEN[0]}" "$([[ "$1" -eq 0 && "${2:-0}" == 1 ]] && echo ok || echo failed)"
+  TIMING_OPEN=()
+}
+
 PROJECT=""
 REGION=""
 CONFIG_URI=""
@@ -27,6 +142,15 @@ CONFIG_FILE=""
 CREDENTIAL_FILE=""
 PLAN=0
 UPGRADE=0
+LADDER_END_REACHED=0
+
+# The launch's time and the exit handler start before the first refusal, so a
+# pass refused for its arguments still ends with its launch line. Plan mode,
+# known only after the arguments are read, prints none.
+TIMING_OPEN=()
+timing_begin launch
+EXIT_CLEANUPS=()
+arm_exit_handler
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -64,7 +188,7 @@ fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pmax-pack-deploy.XXXXXX")"
 PHASE_STATE="$WORK_DIR/phase-state.env"
 CONFIG_LOCAL="$WORK_DIR/config.yaml"
-trap 'rm -rf "$WORK_DIR"' EXIT
+register_exit_cleanup 'rm -rf "$WORK_DIR"'
 
 export ROOT PROJECT REGION CONFIG_URI CONFIG_FILE CREDENTIAL_FILE PLAN UPGRADE
 export WORK_DIR PHASE_STATE CONFIG_LOCAL
@@ -104,6 +228,73 @@ capture_cmd() {
   printf -v "$target" '%s' "$value"
 }
 
+# Whether a CLI answer is a refused read (permission or authentication). The
+# numeric code counts only next to the words the CLIs print with it: a project,
+# bucket or account name may hold "401" or "403" in a 404 answer.
+# A lease is absent only when its failed describe answers with the SDK's
+# not-found line for that very object and nothing else but known SDK warnings
+# (deploy/lib/storage_absent.py, which the operator's check in
+# docs/operations.md runs too). Both describes pin the standard console format
+# so no line carries a timestamp. A refusal, another status, a second error or
+# an unknown line stops the phase.
+storage_answer_absent() {
+  local url="$1" errors="$2" phase="$3" what="$4" status=0
+  uv run python "$PHASE_ROOT/../lib/storage_absent.py" "$url" "$errors" || status=$?
+  case "$status" in
+    0) return 0 ;;
+    3) die "$phase cannot read the $what: the read was refused (permission or authentication)" ;;
+    *) die "$phase cannot prove the $what absent: storage describe failed" ;;
+  esac
+}
+
+# A refusal (permission or authentication) in a failed read's answer. The
+# answer is matched in the shell, so it is never written to a file.
+answer_refused() {
+  local restore result=1
+  restore="$(shopt -p nocasematch)" || true
+  shopt -s nocasematch
+  [[ "$1" =~ (HTTP\ ?Error|HTTP|status|code|error)[^a-z0-9]{0,3}40[13]([^0-9]|$)|PERMISSION_DENIED|UNAUTHENTICATED|access\ denied|permission\ denied|does\ not\ have\ permission ]] && result=0
+  eval "$restore"
+  return "$result"
+}
+
+# lock_is_the_whole_failure STATUS STDOUT STDERR: whether a failed read's
+# whole answer is the shared credential store's lock: nothing on standard
+# output, no refusal, and every line of standard error the lock. gcloud can
+# warn about a locked cache and go on to fail for another reason; such an
+# answer is that other failure and is never read again.
+lock_is_the_whole_failure() {
+  local rest line seen=0
+  [[ "$1" -ne 0 && -z "${2//[[:space:]]/}" ]] || return 1
+  ! answer_refused "$3" || return 1
+  rest="$3"$'\n'
+  while [[ -n "$rest" ]]; do
+    line="${rest%%$'\n'*}"
+    rest="${rest#*$'\n'}"
+    [[ -n "${line//[[:space:]]/}" ]] || continue
+    [[ "$line" == *"database is locked"* ]] || return 1
+    seen=1
+  done
+  [[ "$seen" -eq 1 ]]
+}
+
+# failed_read_outcome STDOUT STDERR: absent, refused or failed, for the two
+# streams of a describe that failed, judged together in memory. Lines are
+# joined, so "Not" and "found:" on two lines still read as one.
+failed_read_outcome() {
+  local answer restore absent=1
+  answer="$(printf '%s %s' "$1" "$2" | tr -s '[:space:]' ' ')"
+  if answer_refused "$answer"; then
+    echo refused
+    return 0
+  fi
+  restore="$(shopt -p nocasematch)" || true
+  shopt -s nocasematch
+  [[ "$answer" =~ (^|[^0-9])404([^0-9]|$)|not[\ _]?found ]] && absent=0
+  eval "$restore"
+  if [[ "$absent" -eq 0 ]]; then echo absent; else echo failed; fi
+}
+
 # A describe that fails is "absent" only when its answer proves a 404;
 # any other failure (permission, network, quota) stops the phase instead of
 # letting it create over a resource it could not read. Both streams are read:
@@ -114,31 +305,38 @@ capture_cmd() {
 # resource name may itself hold "404". Only use this for a describe whose CLI
 # answers an absent resource with a 404; `gcloud iam service-accounts describe`
 # answers PERMISSION_DENIED instead, so phase 40 lists service accounts.
+# Standard output is held in memory and never printed or written: a describe
+# can answer with private fields (a dataset's access entries) even when it
+# fails. A refusal or failure shows only standard error.
+# `resource_exists LABEL --outcome STATUS OUTCOME` judges a describe that
+# already ran, by its exit status and failed_read_outcome's answer.
 resource_exists() {
   local label="$1"
   shift
-  # The numeric code counts only next to the words the CLIs print with it: a
-  # project, bucket or account name may hold "401" or "403" in a 404 answer.
-  local denied_re='(HTTP ?Error|HTTP|status|code|error)[^a-z0-9]{0,3}40[13]([^0-9]|$)|PERMISSION_DENIED|UNAUTHENTICATED|access denied|permission denied|does not have permission'
-  local absent_re='(^|[^0-9])404([^0-9]|$)|not[ _]?found'
-  local answer_file answer
-  answer_file="$(mktemp "${WORK_DIR:-${TMPDIR:-/tmp}}/describe.XXXXXX")"
-  if "$@" >"$answer_file" 2>&1; then
-    rm -f "$answer_file"
-    return 0
+  local status=0 outcome="" answer="" errors="" errors_file
+  if [[ "${1:-}" == --outcome ]]; then
+    status="$2"
+    outcome="$3"
+  else
+    errors_file="$(mktemp "${WORK_DIR:-${TMPDIR:-/tmp}}/describe.XXXXXX")"
+    answer="$("$@" 2>"$errors_file")" || status=$?
+    errors="$(<"$errors_file")"
+    rm -f "$errors_file"
+    [[ "$status" -ne 0 ]] || return 0
+    outcome="$(failed_read_outcome "$answer" "$errors")"
   fi
-  # Join wrapped lines so "Not" and "found:" on two lines still read as one.
-  answer="$(tr -s '[:space:]' ' ' <"$answer_file")"
-  rm -f "$answer_file"
-  if grep -Eiq "$denied_re" <<<"$answer"; then
-    echo "${answer:0:400}" >&2
-    die "could not read $label: the read was refused (permission or authentication), which does not prove it absent"
-  fi
-  if grep -Eiq "$absent_re" <<<"$answer"; then
-    return 1
-  fi
-  echo "${answer:0:400}" >&2
-  die "could not read $label: the read failed without proving it absent"
+  [[ "$status" -ne 0 ]] || return 0
+  case "$outcome" in
+    locked)
+      die "could not read $label: the local credential store of gcloud and bq stayed locked (database is locked) through three attempts; close other gcloud and bq processes and run the pass again" ;;
+    absent) return 1 ;;
+    refused)
+      [[ -z "$errors" ]] || echo "${errors:0:400}" >&2
+      die "could not read $label: the read was refused (permission or authentication), which does not prove it absent" ;;
+    *)
+      [[ -z "$errors" ]] || echo "${errors:0:400}" >&2
+      die "could not read $label: the read failed without proving it absent" ;;
+  esac
 }
 
 capture_readonly() {
@@ -214,12 +412,20 @@ assert_ladder_idle() {
   local reviewed="${2:-0}"
   local scheduler_state lease_body execution_states state classification
   local execution_rows_file="$WORK_DIR/idle-executions.json"
+  # A rebuild into the verify datasets holds a lease of its own. A deployment
+  # names its verify dataset itself, so there is no default to fall back to.
+  [[ -n "${DATASET_VERIFY:-}" ]] || die "$phase cannot read the verify lease: DATASET_VERIFY is not set"
+  local verify_lease="gs://$REPORT_BUCKET/lease-$DATASET_VERIFY.json"
   if [[ "$PLAN" -eq 1 ]]; then
     print_command gcloud scheduler jobs describe pmax-pack-daily \
       --project="$PROJECT" --location="$REGION" --format="value(state)" --quiet
     print_command gcloud storage objects describe "gs://$REPORT_BUCKET/lease.json" \
       --project="$PROJECT" --format=json --quiet
     print_command gcloud storage cat "gs://$REPORT_BUCKET/lease.json" \
+      --project="$PROJECT" --quiet
+    print_command gcloud storage objects describe "$verify_lease" \
+      --project="$PROJECT" --format=json --quiet
+    print_command gcloud storage cat "$verify_lease" \
       --project="$PROJECT" --quiet
     print_command gcloud run jobs executions list --job=pmax-pack-daily \
       --project="$PROJECT" --region="$REGION" --format=json --quiet
@@ -233,7 +439,7 @@ assert_ladder_idle() {
     [[ "${PMAX_MIGRATION_REVIEWED:-0}" == 1 ]] || \
       die "$phase requires PMAX_MIGRATION_REVIEWED=1 for phase 68"
   fi
-  if gcloud storage objects describe "gs://$REPORT_BUCKET/lease.json" \
+  if CLOUDSDK_CORE_CONSOLE_LOG_FORMAT=standard gcloud storage objects describe "gs://$REPORT_BUCKET/lease.json" \
     --project="$PROJECT" --format=json --quiet >/dev/null 2>"$WORK_DIR/lease-read.err"; then
     capture_cmd lease_body gcloud storage cat "gs://$REPORT_BUCKET/lease.json" \
       --project="$PROJECT" --quiet
@@ -252,8 +458,30 @@ except (ValueError, KeyError, TypeError, AttributeError):
 if expires > datetime.now(timezone.utc):
     raise SystemExit("live lease: wait for its holder to finish before ladder DDL")
 PY_IDLE_LEASE
-  elif ! grep -Eq '(^|[^0-9])404([^0-9]|$)|NotFoundException' "$WORK_DIR/lease-read.err"; then
-    die "$phase cannot prove lease absent: storage describe failed"
+  else
+    storage_answer_absent "gs://$REPORT_BUCKET/lease.json" "$WORK_DIR/lease-read.err" "$phase" lease
+  fi
+  if CLOUDSDK_CORE_CONSOLE_LOG_FORMAT=standard gcloud storage objects describe "$verify_lease" \
+    --project="$PROJECT" --format=json --quiet >/dev/null 2>"$WORK_DIR/verify-lease-read.err"; then
+    capture_cmd lease_body gcloud storage cat "$verify_lease" --project="$PROJECT" --quiet
+    uv run python - "$lease_body" <<'PY_IDLE_VERIFY_LEASE' || die "$phase refuses while the verify lease is held or unreadable"
+import json
+import sys
+from datetime import datetime, timezone
+
+try:
+    value = json.loads(sys.argv[1])
+    expires = datetime.fromisoformat(value["expires_at"].replace("Z", "+00:00"))
+    if expires.tzinfo is None:
+        raise ValueError("missing timezone")
+except (ValueError, KeyError, TypeError, AttributeError):
+    raise SystemExit("cannot prove the verify lease expired: invalid lease object") from None
+if expires > datetime.now(timezone.utc):
+    raise SystemExit("verify lease held: a rebuild into the verify datasets is running; "
+                     "wait for its holder to finish or for the lease to expire")
+PY_IDLE_VERIFY_LEASE
+  else
+    storage_answer_absent "$verify_lease" "$WORK_DIR/verify-lease-read.err" "$phase" "verify lease"
   fi
   run_cmd gcloud run jobs executions list --job=pmax-pack-daily \
     --project="$PROJECT" --region="$REGION" --format=json --quiet >"$execution_rows_file"
@@ -311,10 +539,27 @@ PY_IDLE_EXECUTIONS
   done <<<"$execution_states"
 }
 
+# capture_cmd for a read of this machine only (git, a local file), which a
+# plan runs as well.
+capture_local() {
+  local target="$1"
+  shift
+  local value
+  value="$("$@")" || die "phase capture failed: $*"
+  printf -v "$target" '%s' "$value"
+}
+
+# The anchor checkout against rollback-anchor.txt: its HEAD is the recorded
+# private or public source commit, it has no tracked or untracked change, and
+# the record names a digest; verify_anchor_digest then compares that digest
+# with the image the Job ran before the upgrade. The first three read only
+# this machine. A plan prints them, unless the caller passes "local": phase 00
+# loads the checkout's config parser next, so its plan runs them too and
+# prints only the comparison with the Job's image, a live read.
 verify_anchor_checkout() {
   local record="$ROOT/deployments/$PROJECT/rollback-anchor.txt"
   local binding checkout_changes
-  if [[ "$PLAN" -eq 1 ]]; then
+  if [[ "$PLAN" -eq 1 && "${1:-}" != local ]]; then
     print_command git -C "${PMAX_ANCHOR_CHECKOUT:-<anchor-product-root>}" rev-parse HEAD
     print_command git -C "${PMAX_ANCHOR_CHECKOUT:-<anchor-product-root>}" status --porcelain --untracked-files=all
     echo "PLAN  require anchor HEAD to match a recorded private or public source commit"
@@ -323,7 +568,7 @@ verify_anchor_checkout() {
     ANCHOR_DIGEST=PLAN_DIGEST
   else
     [[ -f "$record" ]] || die "rollback-anchor.txt must record the anchor digest and source commit"
-    capture_cmd ANCHOR_SOURCE_COMMIT git -C "$PMAX_ANCHOR_CHECKOUT" rev-parse HEAD
+    capture_local ANCHOR_SOURCE_COMMIT git -C "$PMAX_ANCHOR_CHECKOUT" rev-parse HEAD
     binding="$(uv run python - "$record" "$ANCHOR_SOURCE_COMMIT" <<'PY_ANCHOR_IDENTITY'
 import re
 import sys
@@ -355,8 +600,10 @@ print(f"{digest}\t{kind}")
 PY_ANCHOR_IDENTITY
 )" || die "anchor source commit verification failed"
     IFS=$'\t' read -r ANCHOR_DIGEST ANCHOR_SOURCE_KIND <<<"$binding"
-    capture_cmd checkout_changes git -C "$PMAX_ANCHOR_CHECKOUT" status --porcelain --untracked-files=all
+    capture_local checkout_changes git -C "$PMAX_ANCHOR_CHECKOUT" status --porcelain --untracked-files=all
     [[ -z "$checkout_changes" ]] || die "anchor checkout must be clean: tracked or untracked changes found"
+    [[ "$PLAN" -eq 0 ]] || \
+      echo "CHECK  anchor checkout: HEAD is the $ANCHOR_SOURCE_KIND source commit rollback-anchor.txt records, no tracked or untracked change"
   fi
   export ANCHOR_SOURCE_COMMIT ANCHOR_SOURCE_KIND ANCHOR_DIGEST
   verify_anchor_digest
@@ -365,19 +612,31 @@ PY_ANCHOR_IDENTITY
 # The anchor is the release that was live before the upgrade, so
 # rollback-anchor.txt must name the image the Job ran then: the Job's own image
 # until phase 50 deploys the candidate, and the image phase 25 recorded in
-# previous-image.txt once the Job runs the candidate. Read-only.
+# previous-image.txt once the Job runs the candidate or an earlier candidate of
+# this upgrade that never resumed. The candidate is the launch's own image as
+# the ladder reads it: an unsigned launch that reuses the continuation's image
+# names no PMAX_IMAGE_REF, and before phase 50 it has no IMAGE_REF either. The
+# earlier candidates are read from the continuation file itself: phase 00 runs
+# this before phase 25 prepares, and a launch that names another image or
+# forces a build resolves no continuation image. Read-only.
 verify_anchor_digest() {
-  local job_image pre_upgrade candidate="${PMAX_IMAGE_REF:-${IMAGE_REF:-}}"
+  local job_image pre_upgrade candidate
+  candidate="$(ladder_image_ref)"
   local pointer="$ROOT/deployments/$PROJECT/previous-image.txt"
   capture_cmd job_image gcloud run jobs describe pmax-pack-daily --project="$PROJECT" \
     --region="$REGION" --format="value(spec.template.spec.template.spec.containers[0].image)" --quiet
   if [[ "$PLAN" -eq 1 ]]; then
     echo "PLAN  require rollback-anchor.txt anchor_digest to equal the pre-upgrade image: the Job's image, or previous-image.txt once the Job runs the candidate"
+    echo "PLAN  printed only, compared on the launch: the anchor digest against the Job's image, a live read"
     return 0
   fi
   if [[ -n "$candidate" && "$job_image" == "$candidate" ]]; then
     [[ -s "$pointer" && ! -L "$pointer" ]] || \
       die "the Job runs the candidate and previous-image.txt is missing: the pre-upgrade image is unknown"
+    pre_upgrade="$(<"$pointer")"
+  elif ladder_chain_member "$job_image"; then
+    [[ -s "$pointer" && ! -L "$pointer" ]] || \
+      die "the Job runs $job_image, an earlier candidate of this upgrade that never resumed, and previous-image.txt is missing, empty or a link: the pre-upgrade image is unknown"
     pre_upgrade="$(<"$pointer")"
   else
     pre_upgrade="$job_image"
@@ -488,7 +747,8 @@ archive_alert_record() {
 }
 
 # Call only after the replacement has been fully written and validated beside
-# the current record. A retry can reuse an identical archive after interruption.
+# the current record. A retry can reuse an identical archive after interruption
+# and writes again one that a cut left short.
 replace_alert_record() {
   archive_alert_record "$1"
   uv run python - "$2" "$1" <<'PY_ALERT_REPLACE'
@@ -504,15 +764,19 @@ validate_alert_proof() {
   record="${1:-$(alert_proof_path)}"
   [[ -f "$record" ]] || die "alert-proof is missing; run phase 90 before confirming its observations"
   image="$(ladder_image_ref)"
-  uv run python - "$record" "$image" "$LADDER_GENERATION" \
+  # The sha256 of the bytes checked here, which the resume mark and the
+  # completion record of phase 95 bind (_ladder_continuation, resume_evidence).
+  ALERT_PROOF_SHA256="$(uv run python - "$record" "$image" "$LADDER_GENERATION" \
     "$(image_record_key "$image")" <<'PY_ALERT_VALIDATE'
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import sys
 
 try:
-    value = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    data = Path(sys.argv[1]).read_bytes()
+    value = json.loads(data)
     if (not isinstance(value, dict) or value.get("image_digest") != sys.argv[2]
             or value.get("generation") != sys.argv[3]):
         raise ValueError("digest")
@@ -540,7 +804,10 @@ try:
             raise ValueError("provenance mismatch")
 except (OSError, ValueError, TypeError, KeyError, AttributeError):
     raise SystemExit("alert-proof is invalid for this digest, generation or its timestamps") from None
+print(hashlib.sha256(data).hexdigest())
 PY_ALERT_VALIDATE
+)" || return 1
+  export ALERT_PROOF_SHA256
 }
 
 validate_alert_preflight() {
@@ -567,7 +834,7 @@ record_pass1_skipped_execution() {
   local record
   record="$(skipped_proof_path "$IMAGE_REF")"
   local rows="$WORK_DIR/skipped-run.json"
-  local sql="SELECT run_id, status FROM \`$PROJECT.$DATASET_OPS.runs\` WHERE event_ts >= TIMESTAMP(@phase_started_at) AND event = 'EXITED' AND (ENDS_WITH(run_id, @owner_run_id) OR ENDS_WITH(run_id, @contender_run_id)) QUALIFY ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY event_ts DESC) = 1"
+  local sql="SELECT run_id, status FROM \`$PROJECT.$DATASET_OPS.runs\` WHERE event_ts >= TIMESTAMP_SUB(TIMESTAMP(@phase_started_at), INTERVAL 1 HOUR) AND event = 'EXITED' AND (ENDS_WITH(run_id, @owner_run_id) OR ENDS_WITH(run_id, @contender_run_id)) QUALIFY ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY event_ts DESC) = 1"
   if [[ "$PLAN" -eq 0 ]]; then
     require_alert_generation
     local recorded_generation
@@ -625,8 +892,9 @@ PY_SKIPPED_RECORD
 _ladder_continuation() {
   uv run python - "$1" "$ROOT/deployments/$PROJECT" "$PROJECT" "$REGION" \
     "${PMAX_IMAGE_REF:-}" "${PMAX_SIGNED_REVIEW:+1}" "${PMAX_FORCE_BUILD:-0}" \
-    "${UPGRADE:-0}" "${2:-}" "${LADDER_GENERATION:-}" <<'PY_LADDER'
+    "${UPGRADE:-0}" "${2:-}" "${LADDER_GENERATION:-}" "${@:3}" <<'PY_LADDER'
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -635,14 +903,27 @@ import sys
 import subprocess
 import uuid
 
-action, directory, project, region, requested, signed, force, upgrade, value, generation = sys.argv[1:]
+action, directory, project, region, requested, signed, force, upgrade, value, generation, *extras = sys.argv[1:]
 directory = Path(directory)
 path = directory / "ladder-continuation.json"
 base = f"{region}-docker.pkg.dev/{project}/pmax-pack/pmax-pack@sha256:"
+# The evidence a resume names: the alert proof, the operator's confirmation
+# time and the observation gate, with the sha256 of the alert proof's bytes
+# validate_alert_proof checked and of the gate's bytes phase 95 wrote (empty
+# on a first install, which has no gate).
+RESUME_FIELDS = ("alert_proof_record", "alert_confirmed_at", "observation_gate_record",
+                 "alert_proof_sha256", "observation_gate_sha256")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def refuse(message):
     raise SystemExit(message)
+
+
+def image_reference(image):
+    """Whether IMAGE is a digest-pinned image of this deployment's repository."""
+    return (isinstance(image, str) and image.startswith(base)
+            and re.fullmatch(r"[A-Za-z0-9]+", image[len(base):]) is not None)
 
 
 def image_key(image):
@@ -687,6 +968,41 @@ def load():
         refuse("ladder continuation state is malformed")
     if state.get("image_ref") is not None:
         image_key(state["image_ref"])
+    # The images this upgrade deployed and never resumed, or on a first
+    # install the images an earlier generation of it bound, which its own Job
+    # may still run. A continuation written before the list existed has none;
+    # anything else that is not a list of image references is refused, never
+    # read as an empty list.
+    chain = state.get("chain_candidates", [])
+    if not isinstance(chain, list) or not all(image_reference(item) for item in chain):
+        refuse("ladder continuation chain_candidates is not a list of image references")
+    mark = state.get("deploy_mark")
+    if mark is not None and (
+            not isinstance(mark, dict) or set(mark) != {"state", "image", "previous"}
+            or mark["state"] not in ("pending", "deployed") or not image_reference(mark["image"])
+            or mark["image"] != state["image_ref"]
+            or not (mark["previous"] is None or (isinstance(mark["previous"], str) and mark["previous"]
+                                                 and not any(c.isspace() for c in mark["previous"])))):
+        refuse("ladder continuation deploy mark is malformed")
+    resume = state.get("resume_mark")
+    if resume is not None and (
+            not isinstance(resume, dict) or set(resume) != {"image", "generation", *RESUME_FIELDS}
+            or resume["image"] != state["image_ref"] or resume["generation"] != state["generation"]
+            or not all(isinstance(resume[field], str) and not re.search(r"[|\n]", resume[field])
+                       for field in RESUME_FIELDS)
+            or not SHA256.fullmatch(resume["alert_proof_sha256"])
+            or not (SHA256.fullmatch(resume["observation_gate_sha256"]) if state["upgrade"]
+                    else resume["observation_gate_sha256"] == "")):
+        refuse("ladder continuation resume mark is malformed")
+    # A rollback the launch found done: the Job back on the image from before
+    # the upgrade and the Scheduler running. Only an upgrade has one.
+    rolled_back = state.get("abandoned")
+    if rolled_back is not None and (
+            not isinstance(rolled_back, dict) or set(rolled_back) != {"anchor", "recorded_at"}
+            or not state["upgrade"] or not isinstance(rolled_back["anchor"], str)
+            or "@sha256:" not in rolled_back["anchor"] or any(c.isspace() for c in rolled_back["anchor"])
+            or not isinstance(rolled_back["recorded_at"], str) or not rolled_back["recorded_at"]):
+        refuse("ladder continuation abandoned record is malformed")
     for number, name in state["baselines"].items():
         if number not in ("1", "2") or name != baseline_path(state, int(number)).name:
             refuse("invalid continuation observation baseline path")
@@ -696,16 +1012,346 @@ def load():
     return state
 
 
-def completed(state):
+def completed(state, mark=None):
+    """Whether the current completion record of the image of STATE completes
+    its generation. A record of another generation does not; one of this
+    generation must be whole and name this image and the generation's source
+    commit as the next anchor candidate and, on an upgrade, hold its
+    observation gate, or the launch stops. With MARK, the resume mark of
+    STATE, the record must name the evidence the mark names, or the launch
+    stops and the mark stays."""
     if state is None or not state["image_ref"]:
         return False
     resume = directory / f"resume-evidence-{image_key(state['image_ref'])}.json"
+    if resume.is_symlink():
+        refuse(f"invalid continuation completion evidence: {resume.name} is a link")
     if not resume.exists():
         return False
     record = read_continuation_record(resume)
     if not isinstance(record, dict) or record.get("image_digest") != state["image_ref"] or record.get("resumed") is not True:
         refuse("invalid continuation completion evidence")
-    return record.get("generation") == state["generation"]
+    if record.get("generation") != state["generation"]:
+        return False
+    # A record written before the source commit was kept holds an empty one.
+    problem = completion_problem(record, state["image_ref"], state["generation"],
+                                 state.get("repository_head_commit") or "", gate=state["upgrade"])
+    if problem:
+        refuse(f"invalid continuation completion evidence: {resume.name} {problem}")
+    problem = evidence_problem(record, mark) if mark is not None else None
+    if problem:
+        refuse(f"the completion record {resume.name} {problem} the resume mark names; the mark is kept")
+    return True
+
+
+def abandoned(state):
+    """Whether a launch found this generation rolled back."""
+    return state is not None and state.get("abandoned") is not None
+
+
+def unfinished(state):
+    return state is not None and not completed(state) and not abandoned(state)
+
+
+COMPLETION_FIELDS = ("image_digest", "generation", "resumed", "resumed_at", "alert_proof_record",
+                     "alert_confirmed_at", "next_anchor_candidate")
+# A record written before the evidence was bound by its bytes holds only the
+# gate of an upgrade; this release writes the hash of the alert proof and, on
+# an upgrade, the gate's path and hash beside it.
+GATE_FIELDS = ("observation_gate", "observation_gate_record", "observation_gate_sha256")
+OPTIONAL_COMPLETION_FIELDS = ("alert_proof_sha256", *GATE_FIELDS)
+
+
+def timestamp(text):
+    """Whether TEXT is an ISO-8601 time with a zone."""
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).tzinfo is not None
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def regular_record(record_path, what):
+    """The JSON object in RECORD_PATH, a regular file and not a link."""
+    if record_path.is_symlink() or not record_path.is_file():
+        refuse(f"{what} {record_path.name} is missing, a link or not a file")
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        refuse(f"{what} {record_path.name} does not parse")
+    if not isinstance(record, dict):
+        refuse(f"{what} {record_path.name} is not a record")
+    return record
+
+
+def hashed_record(record_path, what):
+    """(the JSON object in RECORD_PATH, the sha256 of the bytes it was parsed
+    from): a regular file and not a link, read once."""
+    if record_path.is_symlink() or not record_path.is_file():
+        refuse(f"{what} {record_path.name} is missing, a link or not a file")
+    try:
+        data = record_path.read_bytes()
+        record = json.loads(data)
+    except (OSError, ValueError):
+        refuse(f"{what} {record_path.name} does not parse")
+    if not isinstance(record, dict):
+        refuse(f"{what} {record_path.name} is not a record")
+    return record, hashlib.sha256(data).hexdigest()
+
+
+def triple(reading):
+    """Whether READING is one observation triple, by the rules of
+    check_triple."""
+    return (isinstance(reading, dict)
+            and all(type(reading.get(field)) in (int, str) and re.fullmatch(r"[0-9]+", str(reading[field]))
+                    for field in ("row_count", "observed_days"))
+            and (reading.get("latest_observed_day") is None
+                 or (isinstance(reading["latest_observed_day"], str)
+                     and re.fullmatch(r"\d{4}-\d{2}-\d{2}", reading["latest_observed_day"]))))
+
+
+def gate_problem(gate, image, generation):
+    """What keeps GATE from being phase 95's observation gate of IMAGE against
+    the first-pass baseline of GENERATION: its before, active and after
+    readings whole triples, and the after reading below the first-pass one
+    in nothing, as phase 95 checks it; None when nothing does."""
+    first = f"observation-before-{image_key(image)}-{generation}-pass1.json"
+    if (not isinstance(gate, dict) or gate.get("image_digest") != image or gate.get("no_regression") is not True
+            or not all(isinstance(gate.get(name), dict) for name in ("before", "active", "after"))):
+        return "is not an observation gate of this image that found no regression"
+    if not all(triple(gate[name]) for name in ("before", "active", "after")):
+        return "holds a before, active or after reading that is not an observation triple"
+    before, after = gate["before"], gate["after"]
+    if (any(int(after[field]) < int(before[field]) for field in ("row_count", "observed_days"))
+            or (after.get("latest_observed_day") or "") < (before.get("latest_observed_day") or "")):
+        return "holds an after reading below its first-pass reading"
+    if not isinstance(gate.get("baseline_path"), str) or Path(gate["baseline_path"]).name != first:
+        return f"does not gate against {first}, the first-pass baseline of this generation"
+    return None
+
+
+def completion_problem(record, image, generation, commit, gate=None):
+    """What keeps RECORD from being the whole completion record of the resume
+    of IMAGE in GENERATION, whose next rollback anchor candidate is IMAGE built
+    from COMMIT; None when nothing does. GATE True asks for the observation
+    gate of an upgrade, False for none, None takes either."""
+    if not isinstance(record, dict):
+        return "is not a record"
+    missing = [name for name in COMPLETION_FIELDS if name not in record]
+    unknown = sorted(set(record) - set(COMPLETION_FIELDS) - set(OPTIONAL_COMPLETION_FIELDS))
+    if missing or unknown:
+        return "lacks " + ", ".join(missing) if missing else "holds unknown fields " + ", ".join(unknown)
+    if record["image_digest"] != image or record["generation"] != generation or record["resumed"] is not True:
+        return "names another image or generation, or no resume"
+    candidate = record["next_anchor_candidate"]
+    if not isinstance(candidate, dict) or set(candidate) != {"anchor_digest", "anchor_source_commit"}:
+        return "holds no next anchor candidate of an anchor digest and a source commit"
+    if candidate["anchor_digest"] != image or candidate["anchor_source_commit"] != commit:
+        return (f"names the next anchor {candidate['anchor_digest']} at {candidate['anchor_source_commit']}, "
+                f"not {image} at {commit or 'no commit'}, the commit this generation recorded")
+    proof = record["alert_proof_record"]
+    if not isinstance(proof, str) or Path(proof).name != f"alert-proof-{image_key(image)}.json":
+        return "names no alert proof of this image"
+    if not timestamp(record["resumed_at"]) or not timestamp(record["alert_confirmed_at"]):
+        return "holds no time of the resume or of the alert confirmation"
+    if gate is not None and ("observation_gate" in record) != gate:
+        return ("lacks the observation gate of the upgrade" if gate
+                else "holds an observation gate, which a first install never records")
+    if "observation_gate" in record:
+        problem = gate_problem(record["observation_gate"], image, generation)
+        if problem:
+            return "holds an observation gate that " + problem
+    if "alert_proof_sha256" in record and not (isinstance(record["alert_proof_sha256"], str)
+                                               and SHA256.fullmatch(record["alert_proof_sha256"])):
+        return "holds no sha256 of its alert proof"
+    bound = [name in record for name in GATE_FIELDS[1:]]
+    if any(bound) and not (all(bound) and "observation_gate" in record):
+        return "holds the path and the sha256 of an observation gate only in part"
+    if all(bound) and (
+            not isinstance(record["observation_gate_record"], str)
+            or Path(record["observation_gate_record"]).name != f"observation-gate-{image_key(image)}.json"
+            or not isinstance(record["observation_gate_sha256"], str)
+            or not SHA256.fullmatch(record["observation_gate_sha256"])):
+        return "names no observation gate of this image by its path and sha256"
+    return None
+
+
+def evidence_problem(record, fields, gate=None):
+    """What keeps RECORD from naming the evidence of FIELDS, a resume mark or
+    what a resume names: the full path and the sha256 of its alert proof, the
+    confirmation time and, on an upgrade, the path and the sha256 of the gate
+    and, when GATE is given, that gate; None when nothing does."""
+    for name in RESUME_FIELDS:
+        if record.get(name, "") != fields[name]:
+            return f"names {name} {record.get(name, '')!r}, not {fields[name]!r} as"
+    if gate is not None and record.get("observation_gate") != gate:
+        return "holds another observation gate than"
+    return None
+
+
+def resume_evidence(state, image, generation, proof, confirmed, gate_path, proof_sha, gate_sha):
+    """The observation gate record of the resume of IMAGE in GENERATION, None
+    on a first install, after checking what phase 95 passes for it: the
+    generation of this launch, unfinished and with its source commit, its
+    alert proof, the time the operator confirmed it and, on an upgrade, the
+    observation gate against its first-pass baseline. The alert proof must
+    hold the bytes of PROOF_SHA, the sha256 validate_alert_proof took of the
+    bytes it checked, and the gate those of GATE_SHA, the sha256 of the bytes
+    phase 95 wrote, so a record put in their place later stops the launch.
+    The same check runs before the Scheduler gets its retries, at the mark
+    and at the completion record."""
+    if state is None:
+        refuse("the resume needs the ladder continuation of this launch; none is recorded")
+    if not image or not generation or state["image_ref"] != image or state["generation"] != generation:
+        refuse("the resume must match the active ladder generation")
+    if abandoned(state):
+        refuse("the resume names a ladder generation a launch found rolled back")
+    if pending_deploy(state):
+        refuse("the ladder continuation holds a pending deploy mark: whether the Job runs the candidate is not known")
+    commit = state.get("repository_head_commit")
+    if not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit):
+        refuse("the ladder generation records no source commit for the next rollback anchor")
+    key = image_key(image)
+    alert = directory / f"alert-proof-{key}.json"
+    if not proof or Path(proof) != alert:
+        refuse(f"the resume names {proof or 'no alert proof'}, not {alert}")
+    record, digest = hashed_record(alert, "the alert proof")
+    if record.get("image_digest") != image or record.get("generation") != generation:
+        refuse(f"the alert proof {alert.name} is not of this image and generation")
+    if not timestamp(confirmed):
+        refuse("the resume holds no time of the operator's alert confirmation")
+    if not SHA256.fullmatch(proof_sha or ""):
+        refuse(f"the resume names no sha256 of the alert proof {alert.name} that phase 95 checked")
+    if digest != proof_sha:
+        refuse(f"the alert proof {alert.name} holds other bytes than the ones phase 95 checked: "
+               f"sha256 {digest}, not {proof_sha}")
+    if not state["upgrade"]:
+        if gate_path or gate_sha:
+            refuse(f"the resume of a first install names the observation gate {gate_path or gate_sha}")
+        return None
+    gate_record = directory / f"observation-gate-{key}.json"
+    if not gate_path or Path(gate_path) != gate_record:
+        refuse(f"the resume of an upgrade names {gate_path or 'no observation gate'}, not {gate_record}")
+    gate, digest = hashed_record(gate_record, "the observation gate")
+    problem = gate_problem(gate, image, generation)
+    if problem or state["baselines"].get("1") != Path(gate["baseline_path"]).name:
+        refuse(f"the observation gate {gate_record.name} {problem or 'does not gate against the first-pass baseline of the continuation'}")
+    if not SHA256.fullmatch(gate_sha or ""):
+        refuse(f"the resume names no sha256 of the observation gate {gate_record.name} that phase 95 wrote")
+    if digest != gate_sha:
+        refuse(f"the observation gate {gate_record.name} holds other bytes than the ones phase 95 wrote: "
+               f"sha256 {digest}, not {gate_sha}")
+    return gate
+
+
+def stage(contents):
+    """CONTENTS in a new private file beside the records, flushed to disk."""
+    temporary = directory / (".resume-evidence-" + uuid.uuid4().hex)
+    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+        stream.write(contents)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return temporary
+
+
+def complete_resume(state, image, fields, gate):
+    """The completion record of the resume of IMAGE in the generation of
+    STATE, which resume_evidence checked with FIELDS and found GATE for. The
+    record names that evidence by its paths, the confirmation time and the
+    sha256 of the alert proof and of the gate. The archive of the generation
+    is written whole under a temporary name, flushed and linked into place,
+    which fails when the name exists. An archive already there is used only
+    when it is this resume's whole record and names this evidence: one that
+    does not parse, left by a cut write, is written again from this state;
+    any other refuses and stays for diagnosis. The resume mark, when there
+    is one, must name the same evidence, and it is cleared last, so any
+    refusal keeps it for the next launch."""
+    mark = state.get("resume_mark")
+    if mark is not None and mark != {"image": image, "generation": state["generation"], **fields}:
+        refuse("the resume mark names other evidence than this completion record; the mark is kept")
+    key = image_key(image)
+    commit = state["repository_head_commit"]
+    record = {"image_digest": image, "generation": state["generation"], "resumed": True,
+              "resumed_at": datetime.now(timezone.utc).isoformat(),
+              "alert_proof_record": fields["alert_proof_record"],
+              "alert_confirmed_at": fields["alert_confirmed_at"],
+              "alert_proof_sha256": fields["alert_proof_sha256"]}
+    if gate is not None:
+        record["observation_gate"] = gate
+        record["observation_gate_record"] = fields["observation_gate_record"]
+        record["observation_gate_sha256"] = fields["observation_gate_sha256"]
+    # The completed generation is the next upgrade's rollback anchor candidate.
+    # The ladder never writes rollback-anchor.txt; the operator does, at step 0.
+    record["next_anchor_candidate"] = {"anchor_digest": image, "anchor_source_commit": commit}
+    directory.mkdir(parents=True, exist_ok=True)
+    archive = directory / f"resume-evidence-{key}-{state['generation']}.json"
+    fresh = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if archive.is_symlink() or (archive.exists() and not archive.is_file()):
+        refuse(f"the completion archive {archive.name} is not a regular file")
+    if archive.exists():
+        contents = archive.read_bytes()
+        try:
+            kept = json.loads(contents)
+        except ValueError:
+            # A write cut before it ended; nothing of a record is in it.
+            stage(fresh).replace(archive)
+            contents = fresh
+        else:
+            problem = completion_problem(kept, image, state["generation"], commit, gate=gate is not None)
+            if not problem:
+                problem = evidence_problem(kept, fields, gate)
+                problem = problem and problem + " this resume names"
+            if problem:
+                refuse(f"the completion archive {archive.name} {problem}: it is not this resume's record, "
+                       "stays as it is for diagnosis, and the resume mark is kept")
+    else:
+        temporary = stage(fresh)
+        try:
+            os.link(temporary, archive)
+        except FileExistsError:
+            refuse(f"the completion archive {archive.name} appeared while it was written")
+        finally:
+            temporary.unlink(missing_ok=True)
+        contents = fresh
+    stage(contents).replace(directory / f"resume-evidence-{key}.json")
+    candidate = json.loads(contents)["next_anchor_candidate"]
+    print("next rollback anchor: before the next upgrade's step 0, write these lines to "
+          f"{directory / 'rollback-anchor.txt'} once the commit below is confirmed as the one this image was built from:")
+    print(f"anchor_digest={candidate['anchor_digest']}")
+    print(f"anchor_source_commit={candidate['anchor_source_commit']}")
+    if mark is not None:
+        del state["resume_mark"]
+        stage((json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8")).replace(path)
+
+
+def recorded_anchor():
+    """The image the Job ran before the upgrade, as both records name it:
+    previous-image.txt, which phase 25 wrote, and anchor_digest in
+    rollback-anchor.txt, which the operator wrote. None when either file is
+    missing, a link or unreadable, or the two differ."""
+    pointer, record = directory / "previous-image.txt", directory / "rollback-anchor.txt"
+    if any(item.is_symlink() or not item.is_file() for item in (pointer, record)):
+        return None
+    try:
+        image = pointer.read_text(encoding="utf-8").strip()
+        lines = record.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    values = {}
+    for line in lines:
+        key, separator, item = line.partition("=")
+        if separator:
+            if key.strip() in values:
+                return None
+            values[key.strip()] = item.strip()
+    if "@sha256:" not in image or any(c.isspace() for c in image) or values.get("anchor_digest") != image:
+        return None
+    return image
+
+
+def on_anchor(state, job_image):
+    """Whether the Job runs the recorded image from before the upgrade of the
+    unfinished upgrade generation STATE, and not that generation's own image."""
+    return (unfinished(state) and state["upgrade"] and bool(job_image)
+            and job_image != state["image_ref"] and job_image == recorded_anchor())
 
 
 def repository_head_commit():
@@ -730,14 +1376,77 @@ def product_tree():
     return tree
 
 
+# The build inputs of an image, as paths in the product root: what the
+# Dockerfile copies and the ignore files let through, the files that drive
+# the build and decide what git reports as ignored, and the deploy scripts,
+# checks and SQL (under src/) that run with the image. The deployments folder
+# is none of them and is never read. One list serves the check before a build,
+# the build record and the check before a reuse.
+BUILD_INPUTS = ("Dockerfile", ".dockerignore", ".gcloudignore", ".gitignore", "pyproject.toml", "uv.lock",
+                "README.md", "LICENSE", "NOTICE", "src", "deploy", ":(exclude)deploy/tests",
+                "scripts/number_check.py", "scripts/twin_diff.py")
+# Ignored entries that may sit among the inputs: bytecode, caches and local
+# environments, which no check reads as source.
+LOCAL_ONLY = {"__pycache__", ".venv", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+
+
+def local_only(entry):
+    parts = entry.rstrip("/").split("/")
+    return (any(part in LOCAL_ONLY or part.endswith(".egg-info") for part in parts)
+            or parts[-1].endswith(".pyc") or parts[-1] == ".DS_Store")
+
+
+def changed_inputs(strict=True):
+    """The build inputs that differ from HEAD: staged, unstaged and untracked
+    files, and ignored files other than bytecode, caches and local
+    environments, which an ignore rule of the operator's must not hide from a
+    build. Read-only: git takes no optional lock. A failed read refuses, or
+    without STRICT answers None."""
+    result = subprocess.run(["git", "-C", str(directory.parents[1]), "status", "--porcelain=v1", "-z",
+                             "--untracked-files=all", "--ignored=matching", "--no-renames", "--", *BUILD_INPUTS],
+                            capture_output=True, text=True, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    if result.returncode:
+        if not strict:
+            return None
+        refuse("cannot read the state of the build inputs of this checkout: git status failed")
+    changed = []
+    for entry in result.stdout.split("\0"):
+        if len(entry) < 4:
+            continue
+        status, name = entry[:2], entry[3:]
+        if status == "!!" and local_only(name):
+            continue
+        changed.append(name)
+    return changed
+
+
+def refuse_changed_inputs(when=""):
+    changed = changed_inputs()
+    if changed:
+        shown = ", ".join(changed[:10]) + (f" and {len(changed) - 10} more" if len(changed) > 10 else "")
+        refuse((f"{when}: " if when else "") +
+               f"build inputs of this checkout are changed, staged, untracked or ignored: {shown}. "
+               "On an upgrade the image is built and deployed only from committed build inputs (the "
+               "Dockerfile, its ignore files, pyproject.toml, uv.lock, README.md, LICENSE, NOTICE, src/, "
+               "deploy/ and the checkers in scripts/); commit or remove them and launch again")
+
+
 def save(state):
+    # Written whole, as the other records: under a private temporary name,
+    # flushed to disk, then renamed into place. A cut leaves the previous
+    # continuation or this one, never a part of either.
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory.chmod(0o700)
     temporary = directory / (".continuation-" + uuid.uuid4().hex)
-    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
-        json.dump(state, stream, indent=2, sort_keys=True)
-        stream.write("\n")
-    temporary.replace(path)
+    try:
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            json.dump(state, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def write_active(rows):
@@ -801,6 +1510,85 @@ def adopt_unrecorded_baseline(state):
     state["baselines"][number] = current.name
 
 
+def pending_deploy(state):
+    return (state.get("deploy_mark") or {}).get("state") == "pending"
+
+
+def chain_member(state, image):
+    """Whether IMAGE is one this upgrade deployed and never resumed: in the
+    list, or the deployed image of the generation that did not complete."""
+    if state is None or not image or completed(state):
+        return False
+    mark = state.get("deploy_mark") or {}
+    return image in state.get("chain_candidates", []) or (
+        mark.get("state") == "deployed" and mark.get("image") == image)
+
+
+def first_install_images(state):
+    """The images an unfinished first install bound: its own and those of its
+    earlier generations. Phase 50 binds before it deploys, so its Job runs
+    one of them."""
+    return [image for image in (state["image_ref"], *state.get("chain_candidates", [])) if image]
+
+
+def check_named_image(image, state=None):
+    """Refuse an image whose first-run record no unfinished first install
+    holds and no resume ended: whose launch it continues cannot be told. A
+    completion record that says the resume ended must be whole, as
+    completed() reads one: a regular file and every field of
+    completion_problem, its next anchor candidate at the source commit of
+    its generation, when that generation is the one STATE records."""
+    key = image_key(image)
+    resume = directory / f"resume-evidence-{key}.json"
+    if resume.exists() or resume.is_symlink():
+        record = regular_record(resume, "the resume completion evidence")
+        generation = record.get("generation")
+        candidate = record.get("next_anchor_candidate")
+        commit = candidate.get("anchor_source_commit") if isinstance(candidate, dict) else None
+        if state is not None and generation == state["generation"]:
+            commit = state.get("repository_head_commit") or ""
+        problem = ("names no ladder generation" if not re.fullmatch(r"[a-f0-9]{32}", str(generation or ""))
+                   else "names no source commit" if not isinstance(commit, str)
+                   else completion_problem(record, image, generation, commit))
+        if problem:
+            refuse(f"resume completion evidence is invalid for this digest: {resume.name} {problem}")
+        return
+    first = directory / f"first-run-evidence-{key}.json"
+    if first.exists() or first.is_symlink():
+        refuse(f"{first.name} names {image}, which no unfinished first install holds and which never resumed: "
+               "whether this launch continues a first install or upgrades cannot be told. Name another image "
+               "or build one with PMAX_FORCE_BUILD=1")
+
+
+def launch_origin(state, job_exists, job_image):
+    """1 for an upgrade, 0 for a first install, from the unfinished generation
+    and the Job, never from the image a launch names or a record an earlier
+    launch left. An unfinished first install stays one while the Job runs one
+    of its own images, also when a new image replaces it; None when that
+    needs JOB_IMAGE, the image the Job runs, and it was not read. Anything the
+    records cannot tell apart refuses."""
+    open_generation = unfinished(state)
+    if open_generation and not state["upgrade"]:
+        if not job_exists:
+            return 0
+        if not job_image:
+            return None
+        own = first_install_images(state)
+        if job_image not in own:
+            refuse(f"the Job runs {job_image}, no image of the unfinished first install "
+                   f"({', '.join(own) or 'none bound'}): whose Job it is cannot be told")
+        return 0
+    if not job_exists:
+        if open_generation:
+            refuse("an unfinished upgrade is recorded and the Job does not exist: "
+                   "whether this launch installs or upgrades cannot be told")
+        return 0
+    named = requested or (state["image_ref"] if open_generation and force != "1" else None)
+    if named:
+        check_named_image(named, state)
+    return 1
+
+
 def output(state):
     first = state["baselines"].get("1")
     first_path = str(directory / first) if first and state["image_ref"] else "NONE"
@@ -813,9 +1601,174 @@ if requested:
     image_key(requested)
 if force not in ("0", "1"):
     refuse("PMAX_FORCE_BUILD must be 0 or 1")
+if action == "check_inputs":
+    # On an upgrade, before phase 25 pauses the Scheduler and in phase 50
+    # before it builds or deploys: the build inputs are those at HEAD. Prints
+    # the product tree, which the build record then has to name.
+    refuse_changed_inputs()
+    print(product_tree())
+    raise SystemExit(0)
+if action in ("record_build", "check_build"):
+    # The build record of an image: phase 50 writes it right after its own
+    # build, with the product tree that build read. An image phase 50 did not
+    # build, named or carried on, is deployed on an upgrade only when its
+    # record names the product tree of this checkout and says the build inputs
+    # were committed, before the upload and after it.
+    build = directory / f"image-build-{image_key(value)}.json"
+    tree = product_tree()
+    if build.is_symlink():
+        refuse(f"{build.name} must not be a symlink")
+    if action == "record_build":
+        # The first extra is 1 on an upgrade, the second the product tree phase
+        # 50 found with committed build inputs right before the upload. The
+        # record lists the build inputs (clean_inputs) only when they were the
+        # committed ones of that tree before and after the upload. An upgrade
+        # refuses otherwise; a first install records the build either way.
+        upgrade_build, checked_tree = [*extras, "", ""][:2]
+        content = {"image": value, "product_tree": tree, "repository_head_commit": repository_head_commit(),
+                   "built_at": datetime.now(timezone.utc).isoformat()}
+        if upgrade_build == "1":
+            refuse_changed_inputs(f"the build of {value} is not recorded")
+            if not checked_tree or tree != checked_tree:
+                refuse(f"the build of {value} is not recorded: the product tree is {tree} and phase 50 checked "
+                       f"{checked_tree or 'none'} before the upload")
+            content["clean_inputs"] = list(BUILD_INPUTS)
+        elif checked_tree and tree == checked_tree and changed_inputs(strict=False) == []:
+            content["clean_inputs"] = list(BUILD_INPUTS)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = directory / (".image-build-" + uuid.uuid4().hex)
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            json.dump(content, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(build)
+        raise SystemExit(0)
+    try:
+        record = json.loads(build.read_text()) if build.exists() else None
+    except (OSError, ValueError):
+        record = None
+    built = record.get("product_tree") if isinstance(record, dict) and record.get("image") == value else None
+    if built != tree:
+        found = (f"{build.name} records a build from the product tree {built}" if built
+                 else f"no build record {build.name} names it")
+        refuse(f"{value} is not an image this checkout built: {found}, and this checkout's product tree is "
+               f"{tree}. On an upgrade phase 50 deploys only an image built from the product tree it runs "
+               "with. Launch from the commit that built it, or leave PMAX_IMAGE_REF unset and set "
+               "PMAX_FORCE_BUILD=1 once to build a replacement candidate from this checkout, unsigned")
+    if record.get("clean_inputs") != list(BUILD_INPUTS):
+        refuse(f"{value} is not an image this checkout built from committed build inputs: {build.name} does not "
+               "record that its build inputs were committed before and after the upload. Leave PMAX_IMAGE_REF "
+               "unset and set PMAX_FORCE_BUILD=1 once to build a replacement candidate from this checkout, "
+               "unsigned")
+    refuse_changed_inputs(f"{value} is not deployed")
+    raise SystemExit(0)
 state = load()
+if action in ("check_resume", "mark_resume", "complete_resume"):
+    # Phase 95 checks the continuation of this launch, in full as every
+    # launch reads it, and the evidence its resume names before the Scheduler
+    # gets its retries (check_resume), again when it marks the resume, and
+    # once more when the completion record is written: without a
+    # continuation, or with another one, nothing is marked and the Scheduler
+    # is not changed.
+    fields = dict(zip(RESUME_FIELDS, [*extras, *[""] * len(RESUME_FIELDS)][:len(RESUME_FIELDS)]))
+    gate = resume_evidence(state, value, generation, *fields.values())
+    if action == "check_resume":
+        raise SystemExit(0)
+    if action == "mark_resume":
+        if any(re.search(r"[|\n]", item) for item in fields.values()):
+            refuse("the resume mark cannot hold its records")
+        state["resume_mark"] = {"image": value, "generation": generation, **fields}
+        save(state)
+        raise SystemExit(0)
+    complete_resume(state, value, fields, gate)
+    raise SystemExit(0)
+if action == "origin":
+    # VALUE is 1 when the Job exists, the first extra the image it runs once
+    # read. "read" asks for that image. Read-only.
+    if value not in ("0", "1"):
+        refuse("whether the Job exists is not known")
+    origin = launch_origin(state, value == "1", extras[0] if extras else "")
+    print("read" if origin is None else origin)
+    raise SystemExit(0)
+if action == "chain_member":
+    print(int(chain_member(state, value)))
+    raise SystemExit(0)
+if action == "pending_marks":
+    # deploy pending|resume pending|rollback possible|the resume mark's
+    # fields. A resume mark whose completion record exists lost only its
+    # clearing: it is cleared. A rollback is possible once a candidate of an
+    # unfinished upgrade may have reached the Job: a deploy mark, a resume
+    # mark or an earlier candidate.
+    deploy_pending = resume_pending = rollback_possible = 0
+    fields = [""] * (2 + len(RESUME_FIELDS))
+    if state is not None:
+        deploy_pending = int(pending_deploy(state))
+        resume = state.get("resume_mark")
+        # Cleared only by a record that names the evidence the mark names.
+        if resume and completed(state, mark=resume):
+            del state["resume_mark"]
+            save(state)
+            resume = None
+        elif resume:
+            resume_pending = 1
+            fields = [resume[name] for name in ("image", "generation", *RESUME_FIELDS)]
+        rollback_possible = int(unfinished(state) and state["upgrade"] and bool(
+            state.get("deploy_mark") or resume or state.get("chain_candidates")))
+    print("|".join([str(deploy_pending), str(resume_pending), str(rollback_possible), *fields]))
+    raise SystemExit(0)
+if action == "on_anchor":
+    # VALUE is the image the Job runs. Read-only.
+    print(int(on_anchor(state, value)))
+    raise SystemExit(0)
+if action == "records":
+    # Read-only, for deploy/lib/rollback_inventory.py: the continuation as
+    # every launch reads it, so the inventory's marks rest on these checks and
+    # no second reader. null when no continuation is recorded.
+    summary = None
+    if state is not None:
+        summary = {name: state.get(name) for name in ("generation", "upgrade", "image_ref", "deploy_mark",
+                                                      "resume_mark", "abandoned")}
+        summary["chain_candidates"] = state.get("chain_candidates", [])
+        summary["completed"] = completed(state)
+    print(json.dumps(summary))
+    raise SystemExit(0)
+if action == "record_rollback":
+    # The rollback route's last launch: VALUE is the image the Job runs, the
+    # first extra the Scheduler's state, both read by this launch. An
+    # unfinished upgrade generation is recorded as abandoned, as when its marks
+    # show the rollback, only with the Job on the image from before the
+    # upgrade that previous-image.txt and rollback-anchor.txt both name and
+    # the Scheduler ENABLED. A paused Scheduler is also an upgrade that stopped
+    # before its deploy, so it records nothing.
+    scheduler = extras[0] if extras else ""
+    if state is None:
+        print("none")
+    elif completed(state):
+        print("completed")
+    elif abandoned(state):
+        if state["abandoned"]["anchor"] != value:
+            refuse(f"the generation is recorded as abandoned on {state['abandoned']['anchor']}, "
+                   f"and the Job runs {value or 'no image'}")
+        print("already")
+    else:
+        if not state["upgrade"]:
+            refuse("the unfinished generation is a first install: it has no image from before it to roll back to")
+        if scheduler != "ENABLED":
+            refuse(f"the Scheduler reads '{scheduler}', not ENABLED: the rollback is not finished, "
+                   "and nothing is recorded")
+        if not on_anchor(state, value):
+            refuse(f"the Job runs {value or 'no image'}, not the image from before the upgrade that "
+                   f"previous-image.txt and rollback-anchor.txt both name ({recorded_anchor() or 'not recorded'})")
+        state.pop("resume_mark", None)
+        if pending_deploy(state):
+            del state["deploy_mark"]
+        state["abandoned"] = {"anchor": value, "recorded_at": datetime.now(timezone.utc).isoformat()}
+        save(state)
+        print("recorded")
+    raise SystemExit(0)
 if action == "resolve":
-    if (state is not None and not completed(state)
+    if (unfinished(state)
             and (not requested or requested == state["image_ref"])
             and (requested or force != "1")):
         output(state)
@@ -823,7 +1776,23 @@ if action == "resolve":
         print("1|NONE|NONE|0|" + upgrade + "|NONE")
     raise SystemExit(0)
 if action == "prepare":
-    fresh = (state is None or completed(state)
+    if unfinished(state) and (pending_deploy(state) or state.get("resume_mark")):
+        refuse("the ladder continuation holds a pending deploy or resume mark; "
+               "the launch settles it against the Job and the Scheduler before phase 25 prepares")
+    # VALUE is phase 00's answer, the extras whether the Job exists and the
+    # image phase 00 read on it. The generation is prepared from the same rule
+    # on the same reading, and refuses before it writes anything when the
+    # answers differ.
+    job = [*extras, "", ""][:2]
+    if value not in ("0", "1") or job[0] not in ("0", "1"):
+        refuse("phase 00 has not told a first install from an upgrade; phase 25 prepares no generation")
+    origin = launch_origin(state, job[0] == "1", job[1])
+    if origin is None:
+        refuse("phase 00 did not read the image the Job runs; phase 25 prepares no generation")
+    if origin != int(value):
+        refuse(f"phase 25 reads this launch as {('a first install', 'an upgrade')[origin]} and phase 00 as "
+               f"{('a first install', 'an upgrade')[int(value)]}: no generation is prepared")
+    fresh = (not unfinished(state)
              or (requested and state["image_ref"] not in (None, requested))
              or (not requested and force == "1"))
     if not fresh:
@@ -832,11 +1801,26 @@ if action == "prepare":
     if fresh:
         if signed and upgrade == "1":
             refuse("signed upgrade lacks its pass-1 continuation and observation baseline")
+        # A generation that did not complete hands on its list and, when its
+        # candidate was deployed, that image: the Job may still run it, and the
+        # rollback pointer must keep the image from before the upgrade. A first
+        # install hands on the image it bound, which its own Job may run. A
+        # generation found rolled back hands on the same, though the Job runs
+        # the image from before. After a completed generation the list starts
+        # empty.
+        chain = []
+        if state is not None and not completed(state):
+            chain = list(state.get("chain_candidates", []))
+            mark = state.get("deploy_mark") or {}
+            if state["upgrade"] and mark.get("state") == "deployed" and mark["image"] not in chain:
+                chain.append(mark["image"])
+            if not state["upgrade"] and state["image_ref"] and state["image_ref"] not in chain:
+                chain.append(state["image_ref"])
         state = {"version": 1, "project": project, "region": region,
                  "generation": uuid.uuid4().hex, "pass_number": 1,
-                 "image_ref": requested or None, "upgrade": upgrade == "1",
+                 "image_ref": requested or None, "upgrade": bool(origin),
                  "baselines": {}, "repository_head_commit": repository_head_commit(),
-                 "product_tree": product_tree(),
+                 "product_tree": product_tree(), "chain_candidates": chain,
                  "started_at": datetime.now(timezone.utc).isoformat()}
     elif signed:
         if not requested or requested != state["image_ref"]:
@@ -866,19 +1850,46 @@ elif action == "archive_alert":
             or not re.fullmatch(r"[a-f0-9]{32}", str(record.get("generation", "")))):
         refuse("alert evidence archive requires the prior generation")
     if record["generation"] != generation:
+        # The archive is written whole under a temporary name, flushed and
+        # linked into place, which fails when the name exists. One already
+        # there is reused when it holds the record's bytes. One that holds a
+        # leading part of them, which a cut left, is written again from the
+        # record just read; any other, or a link, refuses and stays for
+        # diagnosis.
         archive = source.with_name(f"{source.stem}-{record['generation']}.json")
-        try:
-            descriptor = os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            try:
-                identical = not archive.is_symlink() and archive.is_file() and archive.read_bytes() == contents
-            except OSError:
-                identical = False
-            if not identical:
-                refuse("refusing to overwrite alert evidence archive: " + archive.name)
-        else:
-            with os.fdopen(descriptor, "wb") as stream:
+
+        def staged():
+            temporary = directory / (".alert-archive-" + uuid.uuid4().hex)
+            with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
                 stream.write(contents)
+                stream.flush()
+                os.fsync(stream.fileno())
+            return temporary
+
+        kept = f"refusing to overwrite alert evidence archive: {archive.name}; it is kept for diagnosis"
+        if archive.is_symlink() or (archive.exists() and not archive.is_file()):
+            refuse(kept + " (a link or not a file)")
+        if archive.exists():
+            try:
+                held = archive.read_bytes()
+            except OSError:
+                refuse(kept + " (unreadable)")
+            if held != contents:
+                if not contents.startswith(held):
+                    refuse(kept + " (it holds other bytes than the record it archives)")
+                temporary = staged()
+                try:
+                    temporary.replace(archive)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        else:
+            temporary = staged()
+            try:
+                os.link(temporary, archive)
+            except FileExistsError:
+                refuse(f"the alert evidence archive {archive.name} appeared while it was written")
+            finally:
+                temporary.unlink(missing_ok=True)
         archived = state.setdefault("archived_alert_records", [])
         if str(archive) not in archived:
             archived.append(str(archive))
@@ -921,8 +1932,73 @@ elif action == "bind":
             old.unlink()
     else:
         save(state)
+elif action == "mark_deploy":
+    # Only an upgrade generation's candidate can stand between the Job and the
+    # image from before the upgrade. pending goes in directly before the
+    # deploy with the image the Job ran before; deployed once the Job is read
+    # back on the candidate.
+    image = extras[0] if extras else ""
+    if image != state["image_ref"]:
+        refuse("the deploy mark must name the bound image")
+    if state["upgrade"]:
+        old = state.get("deploy_mark") or {}
+        if value == "pending":
+            previous = ""
+            try:
+                job = json.loads(extras[1]) if len(extras) > 1 and extras[1] else None
+                previous = job["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]["image"]
+            except (ValueError, KeyError, IndexError, TypeError):
+                previous = ""
+            if not isinstance(previous, str) or not previous or any(c.isspace() for c in previous):
+                previous = extras[2] if len(extras) > 2 else ""
+            if not previous or any(c.isspace() for c in previous):
+                previous = None
+            state["deploy_mark"] = {"state": "pending", "image": image, "previous": previous}
+        elif value == "deployed":
+            state["deploy_mark"] = {"state": "deployed", "image": image,
+                                    "previous": old.get("previous") if old.get("image") == image else None}
+        else:
+            refuse("unknown deploy mark")
+        save(state)
+elif action == "reconcile_deploy":
+    # VALUE is the image the Job runs now. On the image from before the
+    # upgrade, a rollback took the Job back: the deploy is not in effect, and
+    # the earlier candidates stay in the list.
+    mark = state.get("deploy_mark")
+    if pending_deploy(state):
+        if value == mark["image"]:
+            mark["state"] = "deployed"
+        elif mark["previous"] is not None and value == mark["previous"]:
+            del state["deploy_mark"]
+        elif on_anchor(state, value):
+            del state["deploy_mark"]
+        else:
+            refuse(f"the Job runs {value or 'no image'}: neither the candidate of the interrupted deploy "
+                   f"({mark['image']}), the image it ran before ({mark['previous'] or 'unknown'}) nor the "
+                   f"image from before the upgrade that previous-image.txt and rollback-anchor.txt both name "
+                   f"({recorded_anchor() or 'not recorded'})")
+        save(state)
+elif action == "abandon":
+    # VALUE is the image the Job runs, read with the Scheduler ENABLED: the
+    # rollback is done. The generation is recorded as abandoned, its pending
+    # marks go without a completion record, and the next prepare starts a new
+    # generation from it.
+    if not on_anchor(state, value):
+        refuse("only an unfinished upgrade whose Job runs the image from before the upgrade is abandoned")
+    state.pop("resume_mark", None)
+    if pending_deploy(state):
+        del state["deploy_mark"]
+    state["abandoned"] = {"anchor": value, "recorded_at": datetime.now(timezone.utc).isoformat()}
+    save(state)
+elif action == "clear_resume":
+    state.pop("resume_mark", None)
+    save(state)
 elif action == "validate_reuse":
-    if (state["image_ref"] or "") != value or completed(state):
+    # A generation phase 25 prepared before any image was bound takes the
+    # image PMAX_IMAGE_REF names once: phase 50 binds it, after the build
+    # record check_build reads and the same age and tree checks as below.
+    named_unbound = state["image_ref"] is None and bool(requested) and value == requested
+    if ((state["image_ref"] or "") != value and not named_unbound) or not unfinished(state):
         refuse("image reuse has no active generation; use PMAX_FORCE_BUILD=1")
     try:
         started = datetime.fromisoformat(state["started_at"].replace("Z", "+00:00"))
@@ -932,7 +2008,8 @@ elif action == "validate_reuse":
     # A generation recorded before the product tree was kept has no tree and
     # is refused, as a changed tree is.
     if state.get("product_tree") != product_tree() or not timedelta(0) <= age <= timedelta(days=7):
-        refuse("unfinished generation is stale or from a different product tree; use PMAX_FORCE_BUILD=1")
+        refuse("unfinished generation is stale or from a different product tree; use PMAX_FORCE_BUILD=1, "
+               "on a launch that names no PMAX_IMAGE_REF and no signed review: it builds a replacement candidate")
 else:
     refuse("unknown ladder continuation operation")
 output(state)
@@ -948,15 +2025,169 @@ load_ladder_observation_state() {
   export OBSERVATION_BASELINE_REQUIRED LADDER_ORIGIN_UPGRADE LADDER_GENERATION
 }
 
+# Whether IMAGE is one this upgrade deployed and never resumed: in the
+# continuation's chain_candidates, or the deployed image of its generation that
+# did not complete. Read-only.
+ladder_chain_member() {
+  local answer
+  answer="$(_ladder_continuation chain_member "$1")" || die "could not read the continuation's earlier candidates"
+  [[ "$answer" == 1 ]]
+}
+
+# The deploy mark of an upgrade generation: pending directly before the
+# deploy, with the image the Job ran before (from the describe in $2, else
+# phase 25's reading in $3), and deployed once the Job is read back on the
+# candidate. A first install keeps no mark.
+mark_ladder_deploy() {
+  if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  on an upgrade, mark the deploy of ${IMAGE_REF:-} $1 in the ladder continuation"
+    return 0
+  fi
+  _ladder_continuation mark_deploy "$1" "${IMAGE_REF:-}" "${2:-}" "${3:-}" >/dev/null || \
+    die "could not mark the deploy of ${IMAGE_REF:-} $1"
+}
+
+# Phase 95, before the Scheduler gets its retries: the continuation of this
+# launch and the evidence its resume will name, checked as the mark and the
+# completion record check them. Read-only.
+check_ladder_resume() {
+  if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  check the ladder continuation of ${IMAGE_REF:-} and the alert proof and observation gate its resume names, before the Scheduler is changed"
+    return 0
+  fi
+  _ladder_continuation check_resume "${IMAGE_REF:-}" "${ALERT_PROOF_RECORD:-}" "${ALERT_CONFIRMED_AT:-}" \
+    "${OBSERVATION_GATE_RECORD:-}" "${ALERT_PROOF_SHA256:-}" "${OBSERVATION_GATE_SHA256:-}" >/dev/null || \
+    die "could not mark the resume of ${IMAGE_REF:-}: the Scheduler was not changed"
+}
+
+# The resume mark, written directly before the Scheduler resumes, after the
+# same check; the completion record clears it.
+mark_ladder_resume() {
+  if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  mark the resume of ${IMAGE_REF:-} in the ladder continuation; the completion record clears it"
+    return 0
+  fi
+  _ladder_continuation mark_resume "${IMAGE_REF:-}" "${ALERT_PROOF_RECORD:-}" "${ALERT_CONFIRMED_AT:-}" \
+    "${OBSERVATION_GATE_RECORD:-}" "${ALERT_PROOF_SHA256:-}" "${OBSERVATION_GATE_SHA256:-}" >/dev/null || \
+    die "could not mark the resume of ${IMAGE_REF:-}"
+}
+
+# The record of a finished rollback, for the launch that ends the rollback
+# route of docs/migrations/v2.3.0.md (step 8): PMAX_ROLLED_BACK_TO names the
+# image the rollback put back on the Job. This launch reads the Job and the
+# Scheduler and records the unfinished upgrade generation as abandoned when the
+# Job runs that image, the one previous-image.txt and rollback-anchor.txt both
+# name, and the Scheduler is ENABLED; anything else stops it with nothing
+# written. Only a launch with no phase confirmed and standard input closed
+# takes it, so the input never rides along into an upgrade. Without it no
+# launch records a rollback that no mark shows.
+record_finished_rollback() {
+  local job_image scheduler_state="" answer
+  [[ -z "${PMAX_CONFIRMED_PHASES:-}" && ! -t 0 ]] || \
+    die "PMAX_ROLLED_BACK_TO is taken only by the launch that records a finished rollback, with no phase confirmed and standard input closed; unset it for an upgrade"
+  [[ "$PMAX_ROLLED_BACK_TO" == *@sha256:* && "$PMAX_ROLLED_BACK_TO" != *[[:space:]]* ]] || \
+    die "PMAX_ROLLED_BACK_TO must name the digest-pinned image the rollback put back on the Job"
+  capture_cmd job_image gcloud run jobs describe pmax-pack-daily --project="$PROJECT" \
+    --region="$REGION" --format="value(spec.template.spec.template.spec.containers[0].image)" --quiet
+  [[ "$job_image" == "$PMAX_ROLLED_BACK_TO" ]] || \
+    die "cannot record the rollback: the Job runs ${job_image:-no image}, not $PMAX_ROLLED_BACK_TO; nothing is recorded"
+  capture_cmd scheduler_state gcloud scheduler jobs describe pmax-pack-daily \
+    --project="$PROJECT" --location="$REGION" --format="value(state)" --quiet
+  answer="$(_ladder_continuation record_rollback "$job_image" "$scheduler_state")" || \
+    die "cannot record the rollback; nothing is recorded"
+  case "$answer" in
+    recorded) echo "the Job runs $job_image, the image from before the upgrade, and the Scheduler runs: the upgrade's unfinished generation is recorded as abandoned, with no completion record" ;;
+    already) echo "the upgrade's generation is already recorded as abandoned on $job_image" ;;
+    completed) echo "the generation in the ladder continuation completed: the next launch starts a new one, and nothing is recorded" ;;
+    none) echo "no ladder continuation is recorded: the next launch starts a new generation, and nothing is recorded" ;;
+    *) die "cannot record the rollback: unexpected answer '$answer'" ;;
+  esac
+}
+
+# A deploy or a resume that was cut short leaves its mark pending. Before
+# anything reads the continuation's generation, a pending deploy is settled
+# by the Job's image: on the candidate it was deployed; on the image from
+# before it, or on the image from before the upgrade that previous-image.txt
+# and rollback-anchor.txt both name, it is not, and the earlier candidates
+# stay listed; anything else refuses. A pending resume is settled by the
+# Scheduler and the Job together: enabled with the Job on the marked image,
+# the resume ran and its completion record is written now; paused, it did not
+# run and the mark is cleared; enabled with the Job on any other image
+# refuses. Once a candidate of an unfinished upgrade may have reached the Job,
+# a Job back on the image from before the upgrade with the Scheduler enabled
+# is a rollback that is done: the generation is recorded as abandoned, its
+# marks are cleared without a completion record, and phase 25 starts a new
+# generation. Nothing here writes the rollback pointer or credits a candidate
+# the Job does not run.
+reconcile_ladder_marks() {
+  if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  settle a pending deploy mark by the Job's image and a pending resume mark by the Scheduler's state and the Job's image, and record a finished rollback, before a generation is prepared"
+    [[ -z "${PMAX_ROLLED_BACK_TO:-}" ]] || \
+      echo "PLAN  with PMAX_ROLLED_BACK_TO, read the Job's image and the Scheduler's state and record the unfinished upgrade generation as abandoned only when the Job runs $PMAX_ROLLED_BACK_TO and the Scheduler is ENABLED"
+    return 0
+  fi
+  if [[ -n "${PMAX_ROLLED_BACK_TO:-}" ]]; then
+    record_finished_rollback
+    return 0
+  fi
+  local marks deploy_pending resume_pending rollback_possible image generation proof confirmed gate
+  local proof_sha gate_sha
+  local job_image anchored scheduler_state=""
+  marks="$(_ladder_continuation pending_marks)" || die "could not read the ladder continuation's marks"
+  IFS='|' read -r deploy_pending resume_pending rollback_possible image generation proof confirmed gate \
+    proof_sha gate_sha <<<"$marks"
+  [[ "$deploy_pending" == 1 || "$resume_pending" == 1 || "$rollback_possible" == 1 ]] || return 0
+  capture_cmd job_image gcloud run jobs describe pmax-pack-daily --project="$PROJECT" \
+    --region="$REGION" --format="value(spec.template.spec.template.spec.containers[0].image)" --quiet
+  anchored="$(_ladder_continuation on_anchor "$job_image")" || \
+    die "could not compare the Job's image with the image from before the upgrade"
+  if [[ "$resume_pending" == 1 || "$anchored" == 1 ]]; then
+    capture_cmd scheduler_state gcloud scheduler jobs describe pmax-pack-daily \
+      --project="$PROJECT" --location="$REGION" --format="value(state)" --quiet
+  fi
+  if [[ "$anchored" == 1 && "$scheduler_state" == ENABLED ]]; then
+    _ladder_continuation abandon "$job_image" >/dev/null || die "could not record the rollback of the ladder generation"
+    echo "the Job runs $job_image, the image from before the upgrade, and the Scheduler runs: the upgrade was rolled back; its generation is recorded as abandoned and no completion is recorded"
+    return 0
+  fi
+  if [[ "$deploy_pending" == 1 ]]; then
+    _ladder_continuation reconcile_deploy "$job_image" >/dev/null || \
+      die "could not settle the interrupted deploy of the ladder continuation"
+    echo "settled the interrupted deploy: the Job runs $job_image"
+  fi
+  if [[ "$resume_pending" == 1 ]]; then
+    case "$scheduler_state" in
+      ENABLED)
+        [[ "$job_image" == "$image" ]] || \
+          die "cannot settle the interrupted resume of $image: the Scheduler runs and the Job runs ${job_image:-no image}, neither that image nor the image from before the upgrade that previous-image.txt and rollback-anchor.txt both name"
+        echo "the Scheduler runs and the Job runs $image: the interrupted resume took effect; recording its completion"
+        ( IMAGE_REF="$image" LADDER_GENERATION="$generation" ALERT_PROOF_RECORD="$proof" \
+          ALERT_CONFIRMED_AT="$confirmed" OBSERVATION_GATE_RECORD="$gate" ALERT_PROOF_SHA256="$proof_sha" \
+          OBSERVATION_GATE_SHA256="$gate_sha" record_resume_completion ) || \
+          die "could not record the completion of the interrupted resume"
+        ;;
+      PAUSED)
+        _ladder_continuation clear_resume >/dev/null || die "could not clear the interrupted resume mark"
+        echo "the Scheduler is paused: the interrupted resume of $image did not take effect"
+        ;;
+      *) die "cannot settle the interrupted resume of $image: the Scheduler reads '${scheduler_state}'" ;;
+    esac
+  fi
+}
+
 prepare_ladder_continuation() {
   if [[ "$PLAN" -eq 1 ]]; then
     LADDER_PASS_NUMBER=1
     [[ -z "${PMAX_SIGNED_REVIEW:-}" ]] || LADDER_PASS_NUMBER=2
     LADDER_CONTINUATION_IMAGE_REF="${PMAX_IMAGE_REF:-}"
-    OBSERVATION_PASS1_RECORD="" OBSERVATION_BASELINE_REQUIRED=1 LADDER_ORIGIN_UPGRADE="${UPGRADE:-0}" LADDER_GENERATION="PLAN_GENERATION"
+    OBSERVATION_PASS1_RECORD="" OBSERVATION_BASELINE_REQUIRED=1 LADDER_ORIGIN_UPGRADE="${LADDER_LAUNCH_ORIGIN:-${UPGRADE:-0}}" LADDER_GENERATION="PLAN_GENERATION"
   else
     local state
-    state="$(_ladder_continuation prepare)" || die "could not prepare ladder continuation"
+    reconcile_ladder_marks
+    [[ -n "${LADDER_LAUNCH_ORIGIN:-}" ]] || detect_first_deploy_continuation
+    state="$(_ladder_continuation prepare "$LADDER_LAUNCH_ORIGIN" "${LADDER_LAUNCH_JOB_EXISTS:-}" \
+      "${LADDER_LAUNCH_JOB_IMAGE:-}")" || \
+      die "could not prepare ladder continuation"
     load_ladder_observation_state "$state"
   fi
   LADDER_PREPARED=1
@@ -984,7 +2215,76 @@ record_active_observation() {
 
 validate_ladder_image_reuse() {
   [[ "$PLAN" -eq 0 ]] || return 0
-  _ladder_continuation validate_reuse "$1" >/dev/null || die "cannot reuse unfinished image; use PMAX_FORCE_BUILD=1"
+  _ladder_continuation validate_reuse "$1" >/dev/null || \
+    die "${2:+$2: }cannot reuse unfinished image; use PMAX_FORCE_BUILD=1"
+}
+
+# The image phase 50 deploys without a build: PMAX_IMAGE_REF, else the
+# unfinished generation's image unless PMAX_FORCE_BUILD=1 asks for a build.
+# Nothing printed: phase 50 builds.
+ladder_reuse_image() {
+  if [[ -n "${PMAX_IMAGE_REF:-}" ]]; then
+    printf '%s\n' "$PMAX_IMAGE_REF"
+  elif [[ "${PMAX_FORCE_BUILD:-0}" != 1 && -n "${LADDER_CONTINUATION_IMAGE_REF:-}" ]]; then
+    printf '%s\n' "$LADDER_CONTINUATION_IMAGE_REF"
+  fi
+}
+
+# On an upgrade, before phase 25 pauses the Scheduler and again in phase 50
+# before it builds or deploys. The unfinished generation is at most seven days
+# old and of this product tree, also when PMAX_IMAGE_REF or a signed pass names
+# its image; the build inputs of this checkout are the committed ones
+# (LADDER_SOURCE_TREE keeps the tree that check read, for the build record);
+# and IMAGE, the image deployed without a build, has a record of a build of
+# this tree from committed inputs. WHERE, the second argument, starts the
+# message of a stop.
+check_ladder_sources() {
+  # The generation's age and tree answer first for the image it carries on;
+  # for an image PMAX_IMAGE_REF names, its build record does.
+  [[ -n "${PMAX_IMAGE_REF:-}" ]] || validate_ladder_image_reuse "$1" "${2:-}"
+  if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  on an upgrade, build or deploy only when no build input of this checkout (the Dockerfile, its ignore files, pyproject.toml, uv.lock, README.md, LICENSE, NOTICE, src/, deploy/ and the checkers in scripts/) is changed, staged or untracked"
+  else
+    LADDER_SOURCE_TREE="$(_ladder_continuation check_inputs)" || \
+      die "${2:-phase 50 stopped}: the build inputs of this checkout are not the committed ones"
+    export LADDER_SOURCE_TREE
+  fi
+  [[ -z "$1" ]] || check_ladder_build "$1" "${2:-}"
+  [[ -z "${PMAX_IMAGE_REF:-}" ]] || validate_ladder_image_reuse "$1" "${2:-}"
+}
+
+# A first install, before its own build: LADDER_SOURCE_TREE is the product
+# tree when the build inputs are the committed ones, else empty. Nothing
+# stops; the build record says which it was.
+read_ladder_sources() {
+  LADDER_SOURCE_TREE=""
+  [[ "$PLAN" -eq 1 ]] || LADDER_SOURCE_TREE="$(_ladder_continuation check_inputs 2>/dev/null)" || LADDER_SOURCE_TREE=""
+  export LADDER_SOURCE_TREE
+}
+
+# Phase 50, right after its own build: IMAGE was built from this checkout's
+# product tree; on an upgrade, from the committed build inputs of the tree
+# check_ladder_sources read right before the upload.
+record_ladder_build() {
+  if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  record in image-build-<digest>.json that the product tree of this checkout built $1"
+    return 0
+  fi
+  _ladder_continuation record_build "$1" "${LADDER_ORIGIN_UPGRADE:-${UPGRADE:-0}}" "${LADDER_SOURCE_TREE:-}" \
+    >/dev/null || die "could not record the build of $1"
+}
+
+# Phase 50 on an upgrade, before an image it did not build is deployed: a
+# named PMAX_IMAGE_REF, a signed continuation's or one an unfinished
+# generation carries on must be one this checkout's product tree built from
+# committed build inputs.
+check_ladder_build() {
+  if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  on an upgrade, deploy $1 only when image-build-<digest>.json records a build of it from the product tree of this checkout"
+    return 0
+  fi
+  _ladder_continuation check_build "$1" >/dev/null || \
+    die "${2:-phase 50 stopped}: the image to deploy has no build from this checkout"
 }
 
 bind_ladder_image() {
@@ -997,106 +2297,79 @@ bind_ladder_image() {
   load_ladder_observation_state "$state"
 }
 
+# Whether this launch installs or upgrades, from the unfinished generation in
+# the continuation and the image the Job runs, never from the image a launch
+# names or a record an earlier launch left. A first install that stopped after
+# phase 50 created its Job continues on the upgrade branch with no anchor,
+# also when a new image replaces its own; anything the records cannot tell
+# apart stops. Phase 00 asks once the Job is listed; phase 25 prepares its
+# generation from the same answer, and asks itself when it runs alone.
 detect_first_deploy_continuation() {
-  local image
-  image="$(ladder_image_ref)"
-  FIRST_DEPLOY_CONTINUATION=0
-  ANCHOR_REHEARSAL_REQUIRED="$UPGRADE"
-  if [[ "$UPGRADE" -eq 1 && -n "$image" ]]; then
-    FIRST_DEPLOY_CONTINUATION="$(uv run python - "$ROOT/deployments/$PROJECT" "$image" \
-      "${LADDER_ORIGIN_UPGRADE:-1}" "${LADDER_CONTINUATION_IMAGE_REF:-}" \
-      "${LADDER_GENERATION:-}" "$(image_record_key "$image")" <<'PY_CONTINUATION'
-import json
-import sys
-from pathlib import Path
-
-directory = Path(sys.argv[1])
-image = sys.argv[2]
-key = sys.argv[6]
-first = directory / f"first-run-evidence-{key}.json"
-resume = directory / f"resume-evidence-{key}.json"
-# A signed first-deploy pass remains retryable until its same-image resume succeeds.
-if sys.argv[5] not in ("", "NONE") and sys.argv[4] == image:
-    print(int(sys.argv[3] == "0"))
-elif resume.exists():
-    try:
-        completion = json.loads(resume.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raise SystemExit("ladder continuation state is malformed") from None
-    if (not isinstance(completion, dict) or completion.get("image_digest") != image
-            or completion.get("resumed") is not True):
-        raise SystemExit("resume completion evidence is invalid for this digest")
-    print(0)
-elif sys.argv[3] == "0" and sys.argv[4] == image:
-    # Phase 50 persists the validated origin before phase 70 can write evidence.
-    # A retry of that first deployment still has no pre-upgrade observation floor.
-    print(1)
-elif not first.exists():
-    print(0)
-else:
-    record = json.loads(first.read_text(encoding="utf-8"))
-    if not isinstance(record, dict):
-        raise SystemExit("first-deploy continuation evidence is invalid")
-    print(int(record.get("image_digest") == image
-              and record.get("status") == "SUCCESS"
-              and isinstance(record.get("run_id"), str)
-              and bool(record["run_id"])))
-PY_CONTINUATION
-)" || die "could not validate first-deploy continuation evidence"
-    [[ "$FIRST_DEPLOY_CONTINUATION" == 0 || "$FIRST_DEPLOY_CONTINUATION" == 1 ]] || \
-      die "invalid first-deploy continuation result"
-    [[ "$FIRST_DEPLOY_CONTINUATION" -eq 0 ]] || ANCHOR_REHEARSAL_REQUIRED=0
+  local job_image="" origin job_exists="${JOB_EXISTS:-$UPGRADE}"
+  origin="$(_ladder_continuation origin "$job_exists")" || \
+    die "could not tell a first install from an upgrade by the ladder continuation"
+  if [[ "$origin" == read ]]; then
+    job_image="$(gcloud run jobs describe pmax-pack-daily --project="$PROJECT" --region="$REGION" \
+      --format="value(spec.template.spec.template.spec.containers[0].image)" --quiet)" || \
+      die "could not read the image the Job runs; refusing to choose between a first install and an upgrade"
+    [[ -n "$job_image" ]] || die "the Job names no image; refusing to choose between a first install and an upgrade"
+    origin="$(_ladder_continuation origin "$job_exists" "$job_image")" || \
+      die "could not tell a first install from an upgrade by the ladder continuation and the Job"
   fi
-  export FIRST_DEPLOY_CONTINUATION ANCHOR_REHEARSAL_REQUIRED
+  [[ "$origin" == 0 || "$origin" == 1 ]] || die "invalid first-install or upgrade answer"
+  LADDER_LAUNCH_ORIGIN="$origin"
+  LADDER_LAUNCH_JOB_EXISTS="$job_exists"
+  LADDER_LAUNCH_JOB_IMAGE="$job_image"
+  ANCHOR_REHEARSAL_REQUIRED="$origin"
+  FIRST_DEPLOY_CONTINUATION=0
+  [[ "$job_exists" -eq 0 || "$origin" -eq 1 ]] || FIRST_DEPLOY_CONTINUATION=1
+  export FIRST_DEPLOY_CONTINUATION ANCHOR_REHEARSAL_REQUIRED LADDER_LAUNCH_ORIGIN LADDER_LAUNCH_JOB_EXISTS
+  export LADDER_LAUNCH_JOB_IMAGE
 }
 
 
+# The completion record of a resume that took effect: phase 95 writes it
+# after the resume command, phase 00 or 25 after finding the Scheduler
+# enabled and the Job on the marked image. It checks the continuation and the
+# evidence as the mark did, writes the archive of the generation whole under a
+# temporary name, flushed and linked into place, and uses an archive already
+# there only when it is this resume's whole record (the next anchor digest and
+# source commit, the alert proof and, on an upgrade, the observation gate, each
+# by its path and sha256, and the confirmation time): one
+# a cut left unreadable is written again, anything else or a link refuses and
+# stays. The resume mark is cleared last, so any failure keeps it for the next
+# launch (_ladder_continuation, complete_resume).
 record_resume_completion() {
   [[ "$PLAN" -eq 0 ]] || return 0
-  uv run python - "$ROOT/deployments/$PROJECT" "$IMAGE_REF" \
-    "${ALERT_PROOF_RECORD:-}" "${ALERT_CONFIRMED_AT:-}" "${OBSERVATION_GATE_RECORD:-}" \
-    "${LADDER_GENERATION:-}" "$(image_record_key "$IMAGE_REF")" <<'PY_RESUME_COMPLETION'
-from datetime import datetime, timezone
-import json
-from pathlib import Path
-import sys
+  _ladder_continuation complete_resume "${IMAGE_REF:-}" "${ALERT_PROOF_RECORD:-}" "${ALERT_CONFIRMED_AT:-}" \
+    "${OBSERVATION_GATE_RECORD:-}" "${ALERT_PROOF_SHA256:-}" "${OBSERVATION_GATE_SHA256:-}"
+}
 
-directory = Path(sys.argv[1])
-image = sys.argv[2]
-key = sys.argv[7]
-path = directory / f"resume-evidence-{key}.json"
-try:
-    state = json.loads((directory / "ladder-continuation.json").read_text())
-except (OSError, ValueError):
-    raise SystemExit("ladder continuation state is malformed") from None
-if not isinstance(state, dict):
-    raise SystemExit("ladder continuation state is malformed")
-if state.get("image_ref") != image or state.get("generation") != sys.argv[6]:
-    raise SystemExit("resume completion must match the active ladder generation")
-record = {"image_digest": image, "generation": state["generation"], "resumed": True,
-          "resumed_at": datetime.now(timezone.utc).isoformat(),
-          "alert_proof_record": sys.argv[3], "alert_confirmed_at": sys.argv[4]}
-if sys.argv[5]:
-    record["observation_gate"] = json.loads(Path(sys.argv[5]).read_text())
-# The completed generation is the next upgrade's rollback anchor candidate.
-# The ladder never writes rollback-anchor.txt; the operator does, at step 0.
-commit = state.get("repository_head_commit") or ""
-record["next_anchor_candidate"] = {"anchor_digest": image, "anchor_source_commit": commit}
-print("next rollback anchor: before the next upgrade's step 0, write these lines to "
-      f"{directory / 'rollback-anchor.txt'} once the commit below is confirmed as the one this image was built from:")
-print(f"anchor_digest={image}")
-print(f"anchor_source_commit={commit}")
-directory.mkdir(parents=True, exist_ok=True)
-archive = directory / f"resume-evidence-{key}-{state['generation']}.json"
-if not archive.exists():
-    with archive.open("x", encoding="utf-8") as stream:
-        stream.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
-    archive.chmod(0o600)
-temporary = path.with_suffix(".json.tmp")
-temporary.write_text(archive.read_text(encoding="utf-8"), encoding="utf-8")
-temporary.chmod(0o600)
-temporary.replace(path)
-PY_RESUME_COMPLETION
+# After a live phase 85: the persistent validation must hold the bytes phase 85
+# wrote to its private file in WORK_DIR. Their sha256 stays in this launch's
+# shell; phase 89 checks it before the retention apply and phase 95 before the
+# resume, each parsing the very bytes it hashed. Live passes only: a plan
+# validates nothing.
+bind_review_validation() {
+  [[ -n "${VALIDATION_TMP:-}" && -n "${VALIDATION_RECORD:-}" ]] || \
+    die "phase 85 left no validation to bind: VALIDATION_TMP and VALIDATION_RECORD are not set"
+  REVIEW_VALIDATION_SHA256="$(uv run python "$ROOT/deploy/lib/release_proof.py" review-bind \
+    --private "$VALIDATION_TMP" --record "$VALIDATION_RECORD")" || \
+    die "phase 85's validation record is not the validation it wrote"
+  export REVIEW_VALIDATION_SHA256
+  echo "phase 85 validation: $VALIDATION_RECORD (sha256 $REVIEW_VALIDATION_SHA256)"
+}
+
+# After a live phase 85 and its binding above: the review is recorded in the
+# ladder continuation, read from phase 85's private file. On an upgrade it is
+# kept with the pending review target and its parity, a GO of that rebuild and
+# start, and marks the target reviewed: phase 70's next rebuild becomes the
+# next target and phase 95 resumes only on the review of a later rebuild. It
+# is also the copy a cut validation is restored from (deploy/lib/review_binding.py).
+record_review_binding() {
+  uv run python "$ROOT/deploy/lib/review_binding.py" record-review --records "$ROOT/deployments/$PROJECT" \
+    --image "${IMAGE_REF:-}" --generation "${LADDER_GENERATION:-}" --validation "$VALIDATION_TMP" || \
+    die "phase 85's review could not be recorded in the ladder continuation"
 }
 
 PHASE_SPECS=(
@@ -1132,6 +2405,8 @@ for spec in "${PHASE_SPECS[@]}"; do
   script="$PHASE_ROOT/$phase.sh"
   [[ -f "$script" ]] || die "missing phase script: $script"
   printf '\nPHASE %s [%s]\n' "$phase" "$owner"
+  # The clock runs from before the confirmation to after the phase's hooks.
+  timing_begin "$phase"
   [[ "$owner" == "human-run" ]] && confirm_human_phase "$phase"
   # Source phases so validated state and immutable digests flow forward without
   # persisting credential material or shell-evaluating command output.
@@ -1140,9 +2415,17 @@ for spec in "${PHASE_SPECS[@]}"; do
   if [[ "$phase" == 75-lease-drill ]]; then
     record_pass1_skipped_execution
   fi
+  if [[ "$phase" == 85-review && "$PLAN" -eq 0 ]]; then
+    bind_review_validation
+  fi
+  if [[ "$phase" == 85-review && "$PLAN" -eq 0 ]]; then
+    record_review_binding
+  fi
   if [[ "$phase" == 95-resume ]]; then
     record_resume_completion
   fi
+  timing_end "$phase" ok
 done
 
 echo "Deployment phases complete. Review the recorded deployment evidence."
+LADDER_END_REACHED=1

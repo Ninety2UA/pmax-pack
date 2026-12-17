@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -13,6 +15,7 @@ from pmax_pack.config import parse_config
 from pmax_pack.extract import (
     FACT_FAMILIES,
     QUERY_FAMILIES,
+    query_tables,
     all_query_texts,
     backfill_plan,
     checkpoint_hash_for,
@@ -162,7 +165,7 @@ def test_stage_rows_tracks_bounds_and_null_fact_dates_as_rows_arrive():
         close_staging(staging)
 
 
-def test_two_accounts_one_partition_failure_leaves_partition_untouched():
+def test_two_accounts_one_partition_failure_leaves_partition_untouched(families_a_to_d_only):
     """A failure on the second account issues no load for that day.
 
     Drives the real extract-then-load stage sequence with staged rows
@@ -819,11 +822,18 @@ def test_extract_and_load_use_no_garf_writer_and_one_load_primitive(monkeypatch)
 
 
 def test_every_gaql_fixture_through_report_to_rows():
-    """Every family fixture must survive report_to_rows (video_id is STRING)."""
-    from conftest import load_gaql_fixture
-    from pmax_pack.schema import RAW_TABLES
+    """Every family A to D fixture must survive report_to_rows (video_id is STRING).
 
-    for name in sorted(RAW_TABLES):
+    Family E rows and a family D query with a contract go through their
+    contracts instead, and the coverage table has no query.
+    """
+    from conftest import load_gaql_fixture
+    from pmax_pack.extract import CONTRACTS, POOLED_FAMILIES
+
+    tables = {t for f in POOLED_FAMILIES for q in QUERY_FAMILIES[f] for t in query_tables(q)
+              if q not in CONTRACTS}
+    assert len(tables) == 17
+    for name in sorted(tables):
         rows = load_gaql_fixture(name)
         adapted = report_to_rows(rows, RUN_ID, NOW, QUERY_HASH)
         assert len(adapted) == len(rows)
@@ -1251,9 +1261,11 @@ def test_all_queries_use_bounded_workers_with_distinct_real_fetchers(monkeypatch
     from threading import Barrier, Lock, get_ident
     from types import SimpleNamespace
 
+    from fakes import full_answer_row
     from gaarf.report_fetcher import AdsReportFetcher
-    from pmax_pack.extract import extract_accounts
+    from pmax_pack.extract import CONTRACTS, QUERY_FAMILIES, extract_accounts, load_query, query_tables
 
+    by_text = {load_query(name): name for names in QUERY_FAMILIES.values() for name in names}
     barrier = Barrier(8, timeout=2)
     lock = Lock()
     seen = []
@@ -1269,7 +1281,12 @@ def test_all_queries_use_bounded_workers_with_distinct_real_fetchers(monkeypatch
         try:
             if first_wave:
                 barrier.wait()
-            return [{"account_id": ACCOUNT, "date": "2026-08-20"}]
+            # A query with a contract, or split over two raw tables, answers
+            # every column it selects: the extractor refuses a missing one.
+            name = by_text[query]
+            if name in CONTRACTS or len(query_tables(name)) > 1:
+                return FakeReport([full_answer_row(name, ACCOUNT, "2026-08-20")])
+            return FakeReport([{"account_id": ACCOUNT, "date": "2026-08-20"}])
         finally:
             with lock:
                 active -= 1
@@ -1283,15 +1300,15 @@ def test_all_queries_use_bounded_workers_with_distinct_real_fetchers(monkeypatch
         window_start=date(2026, 8, 1), window_end=date(2026, 8, 26),
         run_id=RUN_ID, loaded_at=NOW, staging=staging,
     )
-    # The asset and asset-group-asset tables share one query (17 -> 16).
-    assert len(seen) == 16
+    # The asset and asset-group-asset tables share one query (19 -> 18).
+    assert len(seen) == 18
     assert peak == 8
     assert len({id(worker) for _, worker, _ in seen}) == 8
     assert all(worker is not original for _, worker, _ in seen)
     for thread in {thread for thread, _, _ in seen}:
         assert len({id(worker) for tid, worker, _ in seen if tid == thread}) == 1
     assert original._parse_batch == original_parser
-    assert len(staging) == 17
+    assert len(staging) == 19
     for spool in staging.values():
         spool.close()
 
@@ -1675,7 +1692,7 @@ def test_run_terminated_does_not_join_running_extraction_streams(monkeypatch):
     stalled = threading.Event()
     first = QUERY_FAMILIES["A"][0]
 
-    def fetch(fetcher, sql, account, macros):
+    def fetch(fetcher, sql, account, macros, **kwargs):
         if sql == first:
             stalled.set()
             release.wait(timeout=30)
@@ -1717,7 +1734,8 @@ def test_run_terminated_does_not_join_running_extraction_streams(monkeypatch):
 def test_one_asset_link_query_lands_both_tables_with_their_old_rows():
     """The asset and asset-group-asset tables come from one Google Ads
     call; each spool holds exactly the columns and values the two former
-    queries produced for the same links."""
+    queries produced for the same links. The link table also gets the policy
+    summary and the collected marker; the asset table gets none of them."""
     from pmax_pack.extract import (
         close_staging, extract_accounts, iter_report_rows, load_query, query_tables,
     )
@@ -1731,14 +1749,17 @@ def test_one_asset_link_query_lands_both_tables_with_their_old_rows():
          "source": "ADVERTISER", "asset_name": "", "asset_type": "TEXT",
          "orientation": "UNSPECIFIED", "text": "Hello", "image_url": "",
          "image_height_pixels": "", "image_width_pixels": "", "video_id": "",
-         "video_title": ""},
+         "video_title": "", "policy_approval_status": "APPROVED_LIMITED",
+         "policy_review_status": "REVIEWED",
+         "policy_topic_entries": [{"topic": "TRADEMARKS", "type": "LIMITED"}]},
         {**link, "asset_id": "34", "field_type": "MARKETING_IMAGE",
          "status": "ENABLED", "primary_status": "ELIGIBLE",
          "primary_status_reasons": [], "source": "ADVERTISER",
          "asset_name": "img", "asset_type": "IMAGE", "orientation": "LANDSCAPE",
          "text": "", "image_url": "https://example.invalid/a.png",
          "image_height_pixels": "628", "image_width_pixels": "1200",
-         "video_id": "", "video_title": ""},
+         "video_id": "", "video_title": "", "policy_approval_status": None,
+         "policy_review_status": None, "policy_topic_entries": []},
     ]
     merged = load_query("entities_asset_group_asset")
     calls = []
@@ -1746,7 +1767,7 @@ def test_one_asset_link_query_lands_both_tables_with_their_old_rows():
     class Fetcher:
         def fetch(self, query, **kwargs):
             calls.append(query)
-            return [dict(row) for row in links] if query == merged else []
+            return FakeReport([dict(row) for row in links] if query == merged else [])
 
     staging = {}
     extract_accounts(
@@ -1764,7 +1785,176 @@ def test_one_asset_link_query_lands_both_tables_with_their_old_rows():
         landed = list(staging[(table, date(2026, 8, 26))])
         assert [set(row) for row in landed] == [columns, columns]
         for row, source in zip(landed, full):
-            for key in columns - {"query_hash", "snapshot_date"}:
+            for key in columns - {"query_hash", "snapshot_date", "policy_summary_collected"}:
                 assert row[key] == source[key], (table, key)
             assert row["snapshot_date"] == "2026-08-26"
+            if table == "entities_asset_group_asset":
+                assert row["policy_summary_collected"] is True
+    policy = {"policy_approval_status", "policy_review_status", "policy_topic_entries",
+              "policy_summary_collected"}
+    assert policy <= {field.name for field in RAW_TABLES["entities_asset_group_asset"].fields}
+    assert not policy & {field.name for field in RAW_TABLES["entities_asset"].fields}
     close_staging(staging)
+
+
+def test_the_backfill_never_fetches_family_e(monkeypatch):
+    """Family E is fetched only by the night's own landing: the monthly
+    backfill refuses it, and an existing ledger with nothing pending fetches
+    nothing and writes no family E checkpoint."""
+    cfg = parse_config(_valid_raw(start_date="2026-06-01"))
+    ledger = ChunkLedger(pending={ACCOUNT: []})
+    common = dict(config=cfg, run_date=date(2026, 8, 26), ledger=ledger, fetcher=object(),
+                  bq_client=RecordingBQ(), accounts=[ACCOUNT], run_id=RUN_ID, loaded_at=NOW,
+                  checkpoint_hash="precomputed", now_fn=lambda: NOW, include_entities=False)
+    with pytest.raises(ValueError, match="never fetches family E"):
+        run_backfill(families=(*FACT_FAMILIES, "E"), **common)
+    fetched: list = []
+    monkeypatch.setattr("pmax_pack.extract.extract_accounts",
+                        lambda **kwargs: fetched.append(kwargs["families"]))
+    run_backfill(families=FACT_FAMILIES, **common)
+    assert fetched == []
+    assert backfill_plan(cfg, date(2026, 8, 26), ledger).pending == []
+    assert not [done for done in ledger.done if done[2] == "E"]
+
+
+def test_the_country_list_carries_the_account_of_each_request():
+    """A family D query with a contract: no account field in the answer, the
+    account each request went to on every row, and an undeclared column fails."""
+    from pmax_pack.extract import extract_accounts, load_query
+
+    geo = load_query("entities_geo_target_country")
+    answers = {ACCOUNT: [{"country_criterion_id": 2276, "country_name": "Germany",
+                          "country_code": "DE", "target_type": "Country", "status": "ENABLED"}],
+               ACCOUNT_B: [{"country_criterion_id": 2756, "country_name": "Schweiz",
+                            "country_code": "CH", "target_type": "Country", "status": "ENABLED"}]}
+
+    class Fetcher:
+        def fetch(self, query, customer_ids=None, args=None, **kwargs):
+            account = customer_ids if isinstance(customer_ids, str) else customer_ids[0]
+            return FakeReport([dict(r) for r in answers[str(account)]] if query == geo else [])
+
+    staging: dict = {}
+    extract_accounts(
+        fetcher=Fetcher(), accounts=[ACCOUNT, ACCOUNT_B], window_start=date(2026, 8, 1),
+        window_end=date(2026, 8, 25), run_id=RUN_ID, loaded_at=NOW, staging=staging,
+        families=("D",),
+    )
+    try:
+        (spool,) = [s for (table, _), s in staging.items() if table == "entities_geo_target_country"]
+        rows = sorted(spool, key=lambda row: row["account_id"])
+    finally:
+        for spool in staging.values():
+            spool.close()
+    assert [(r["account_id"], r["country_criterion_id"], r["snapshot_date"]) for r in rows] == [
+        (int(ACCOUNT), 2276, "2026-08-25"), (int(ACCOUNT_B), 2756, "2026-08-25")]
+    answers[ACCOUNT][0]["customer_id"] = 1
+    with pytest.raises(AccountExtractionError, match="undeclared column"):
+        extract_accounts(
+            fetcher=Fetcher(), accounts=[ACCOUNT], window_start=date(2026, 8, 1),
+            window_end=date(2026, 8, 25), run_id=RUN_ID, loaded_at=NOW, staging={},
+            families=("D",),
+        )
+
+
+def test_the_product_contract_takes_the_account_of_the_request_and_keeps_google_values():
+    """No account field in the product answer: every row carries the account
+    the request went to. The item id stays text, an unset brand stays NULL, an
+    empty brand stays empty, the channel keeps the name Google returned, and
+    another channel type than Performance Max fails the extract."""
+    from pmax_pack.extract import CONTRACTS, ExtractionContractError, contract_rows
+
+    base = {"campaign_id": 10, "advertising_channel_type": "PERFORMANCE_MAX",
+            "date": "2026-08-20", "ad_network_type": "SEARCH", "product_merchant_id": 500,
+            "product_channel": "UNSPECIFIED", "product_language": "languageConstants/1001",
+            "product_feed_label": "DE", "product_title": "Title", "product_type_l1": None,
+            "product_type_l2": None, "product_type_l3": None, "product_type_l4": None,
+            "product_type_l5": None, "impressions": 4, "clicks": 0, "cost_micros": 0,
+            "conversions": None, "conversions_value": None, "all_conversions": None,
+            "all_conversions_value": None}
+    answer = [{**base, "product_item_id": "00123", "product_brand": None},
+              {**base, "product_item_id": "SKU-42A", "product_brand": ""}]
+    contract = CONTRACTS["breakdown_product"]
+    rows = [r["breakdown_product"] for r in contract_rows(
+        FakeReport(answer), "breakdown_product", contract, account=ACCOUNT, run_id=RUN_ID,
+        loaded_at=NOW, query_hash="h", chunk=(date(2026, 8, 1), date(2026, 8, 25)))]
+    assert [(r["account_id"], r["product_item_id"], r["product_brand"]) for r in rows] == [
+        (int(ACCOUNT), "00123", None), (int(ACCOUNT), "SKU-42A", "")]
+    assert {r["product_channel"] for r in rows} == {"UNSPECIFIED"}
+    assert (rows[0]["clicks"], rows[0]["cost_micros"], rows[0]["conversions"]) == (0, 0, None)
+    assert "advertising_channel_type" not in rows[0]
+    with pytest.raises(ExtractionContractError, match="advertising_channel_type is 'SHOPPING'"):
+        list(contract_rows(
+            FakeReport([{**answer[0], "advertising_channel_type": "SHOPPING"}]),
+            "breakdown_product", contract, account=ACCOUNT, run_id=RUN_ID, loaded_at=NOW,
+            query_hash="h"))
+
+
+@pytest.mark.parametrize("answer, message", [
+    (None, "entities_asset_group_asset: no answer for account"),
+    ("surplus", "a row of 22 values under 21 column names"),
+    ("fraction", "asset_id: not an integer: 7.5"),
+    ("no group", "entities_asset_group_asset: row without asset_group_id"),
+], ids=["no answer", "a surplus value", "a fractional asset id", "no asset group"])
+def test_a_split_answer_google_could_not_have_sent_stops_the_run(answer, message):
+    """The asset and link split stages two tables from one answer. No answer
+    would stage no asset and no link, a surplus value would be dropped, a
+    fractional id stored truncated and a link without its group as group 0."""
+    from fakes import full_answer_row
+    from pmax_pack.extract import extract_accounts, load_query
+
+    row = full_answer_row("entities_asset_group_asset", ACCOUNT, "2026-08-20")
+    report: Any = None
+    if answer == "surplus":
+        report = SimpleNamespace(column_names=list(row), results=[[*row.values(), "extra"]])
+    elif answer == "fraction":
+        report = FakeReport([dict(row, asset_id=7.5)])
+    elif answer == "no group":
+        report = FakeReport([dict(row, asset_group_id=None)])
+    link_query = load_query("entities_asset_group_asset")
+
+    class Fetcher:
+        def fetch(self, query, **kwargs):
+            return report if query == link_query else FakeReport([])
+
+    staging: dict = {}
+    with pytest.raises(Exception, match=re.escape(message)):
+        extract_accounts(fetcher=Fetcher(), accounts=[ACCOUNT], window_start=date(2026, 8, 1),
+                         window_end=date(2026, 8, 20), run_id=RUN_ID, loaded_at=NOW,
+                         staging=staging, families=("D",))
+    for spool in staging.values():
+        spool.close()
+
+
+@pytest.mark.parametrize("change, message", [
+    ("drop", "row without column(s) policy_approval_status, policy_review_status, policy_topic_entries"),
+    ("extra", "undeclared column(s) stray"),
+    ("account", "row of account"),
+], ids=["policy columns missing", "a stray column", "another account"])
+def test_a_split_answer_is_checked_against_both_tables_before_it_is_projected(change, message):
+    """The link query lands in two raw tables. A row without the policy
+    columns would be stored with the marker saying they were asked for, and
+    a stray column would be dropped by the projection."""
+    from fakes import full_answer_row
+    from pmax_pack.extract import extract_accounts, load_query
+
+    row = full_answer_row("entities_asset_group_asset", ACCOUNT, "2026-08-20")
+    if change == "drop":
+        for column in ("policy_approval_status", "policy_review_status", "policy_topic_entries"):
+            del row[column]
+    elif change == "extra":
+        row["stray"] = 1
+    else:
+        row["account_id"] = int(ACCOUNT_B)
+    link_query = load_query("entities_asset_group_asset")
+
+    class Fetcher:
+        def fetch(self, query, **kwargs):
+            return FakeReport([dict(row)] if query == link_query else [])
+
+    staging: dict = {}
+    with pytest.raises(Exception, match=re.escape(message)):
+        extract_accounts(fetcher=Fetcher(), accounts=[ACCOUNT], window_start=date(2026, 8, 1),
+                         window_end=date(2026, 8, 20), run_id=RUN_ID, loaded_at=NOW,
+                         staging=staging, families=("D",))
+    for spool in staging.values():
+        spool.close()

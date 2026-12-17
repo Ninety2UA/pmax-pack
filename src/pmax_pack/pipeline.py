@@ -609,12 +609,58 @@ def bind_extract_stage(
     staging: Any,
     loaded_at_fn: Callable[[], datetime],
     api_version: str = "v25",
+    bq_client: Any | None = None,
+    project: str | None = None,
+    dataset: str | None = None,
+    location: str = "EU",
+    env: str = "prod",
+    lease: Any | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    breakdowns: dict[str, Any] | None = None,
 ) -> Stage:
-    """Thin extract stage: fetch every resolved account into staging."""
+    """Extract stage: family E landed first, then every resolved account into staging.
 
-    def _fn(ctx: RunContext) -> None:
-        from pmax_pack.extract import extract_accounts
+    Family E is fetched and landed in bounded parts before families A to D
+    open their first spool, so the two memory peaks do not add up. Its result
+    goes into ``breakdowns["landed"]`` for the load stage's swap. With a
+    lease, every part load first renews it.
+    """
 
+    def _fn(ctx: RunContext) -> dict[str, Any]:
+        from pmax_pack.extract import (
+            POOLED_FAMILIES,
+            extract_accounts,
+            land_breakdowns,
+            memory_peak,
+        )
+        from pmax_pack.schema import BREAKDOWN_TABLES
+
+        clock = now_fn or _default_now
+        detail: dict[str, Any] = {}
+        landed = None
+        if BREAKDOWN_TABLES:
+            if bq_client is None or project is None or dataset is None:
+                raise ValueError("the breakdown reports need the BigQuery client and raw dataset")
+            landed = land_breakdowns(
+                fetcher=fetcher,
+                client=bq_client,
+                accounts=list(ctx.accounts_resolved),
+                window_start=ctx.window_start,
+                window_end=ctx.window_end,
+                run_id=ctx.run_id,
+                loaded_at=loaded_at_fn(),
+                project=project,
+                dataset=dataset,
+                location=location,
+                env=env,
+                before_load=(lambda: lease.renew(clock())) if lease is not None else None,
+                now_fn=clock,
+                api_version=api_version,
+            )
+            if breakdowns is not None:
+                breakdowns["landed"] = landed
+            if landed is not None:
+                detail["breakdowns"] = landed.stats
         extract_accounts(
             fetcher=fetcher,
             accounts=list(ctx.accounts_resolved),
@@ -623,10 +669,24 @@ def bind_extract_stage(
             run_id=ctx.run_id,
             loaded_at=loaded_at_fn(),
             staging=staging,
+            families=POOLED_FAMILIES,
             api_version=api_version,
         )
+        spooled = sum(_file_size(rows) for rows in staging.values())
+        detail["memory"] = memory_peak(
+            max(spooled, landed.peak_spool_bytes if landed is not None else 0)
+        )
+        return detail
 
     return Stage("extract", _fn)
+
+
+def _file_size(rows: Any) -> int:
+    handle = getattr(rows, "file", None)
+    try:
+        return handle.seek(0, 2) if handle is not None else 0
+    except (OSError, ValueError):
+        return 0
 
 
 def bind_load_stage(
@@ -643,23 +703,47 @@ def bind_load_stage(
     location: str = "EU",
     lease: Any | None = None,
     rejected_rows: dict[str, int] | None = None,
+    breakdowns: dict[str, Any] | None = None,
 ) -> Stage:
-    """Sweep orphan landings, flush all tables, and record load-path jobs.
+    """Sweep orphan landings, swap family E, flush all tables, check the night's coverage.
 
     With a lease, every raw replacement first renews it, so a run whose lease
-    was taken over replaces nothing.
+    was taken over replaces nothing. The family E swap runs before
+    flush_staged, so before the complete-day marker of family D is written and
+    also when flush_staged has nothing else to load. A ``run`` then reads
+    breakdown_coverage once and fails unless every breakdown table, resolved
+    account and day of the window has exactly one coverage row of this run.
     """
 
-    def _fn(ctx: RunContext) -> dict[str, int]:
-        from pmax_pack.extract import close_staging
-        from pmax_pack.loader import flush_staged, sweep_landing_tables
-        from pmax_pack.schema import RAW_TABLES
+    def _fn(ctx: RunContext) -> dict[str, Any]:
+        from pmax_pack.extract import close_staging, memory_peak
+        from pmax_pack.loader import (
+            check_night_coverage,
+            flush_staged,
+            swap_family_e,
+            sweep_landing_tables,
+        )
+        from pmax_pack.schema import BREAKDOWN_TABLES, RAW_TABLES
 
         clock = now_fn or _default_now
         rejected: dict[str, int] = {}
+        renew = (lambda: lease.renew(clock())) if lease is not None else None
         try:
             sweep_landing_tables(
                 bq_client, project=project, dataset=dataset, run_id=ctx.run_id,
+            )
+            swapped = swap_family_e(
+                bq_client,
+                (breakdowns or {}).get("landed"),
+                project=project,
+                dataset=dataset,
+                run_id=ctx.run_id,
+                as_of=ctx.as_of,
+                storage=storage,
+                env=env,
+                before_swap=renew,
+                now_fn=clock,
+                timeout_seconds=timeout_seconds,
             )
             n = flush_staged(
                 bq_client,
@@ -668,7 +752,7 @@ def bind_load_stage(
                 dataset=dataset,
                 window_start=ctx.window_start,
                 window_end=ctx.window_end,
-                specs=RAW_TABLES,
+                specs={k: v for k, v in RAW_TABLES.items() if k not in BREAKDOWN_TABLES},
                 run_id=ctx.run_id,
                 as_of=ctx.as_of,
                 env=env,
@@ -676,13 +760,28 @@ def bind_load_stage(
                 maximum_bytes_billed=maximum_bytes_billed,
                 timeout_seconds=timeout_seconds,
                 now_fn=clock,
-                before_swap=(
-                    (lambda: lease.renew(clock())) if lease is not None else None
-                ),
+                before_swap=renew,
                 location=location,
                 rejected=rejected,
             )
-            return {"load_path_jobs": n, "rejected_rows": rejected}
+            detail: dict[str, Any] = {
+                "load_path_jobs": n + swapped, "rejected_rows": rejected,
+            }
+            if ctx.mode == "run":
+                detail |= check_night_coverage(
+                    bq_client,
+                    project=project,
+                    dataset=dataset,
+                    run_id=ctx.run_id,
+                    tables=BREAKDOWN_TABLES,
+                    accounts=ctx.accounts_resolved,
+                    window_start=ctx.window_start,
+                    window_end=ctx.window_end,
+                    env=env,
+                    maximum_bytes_billed=maximum_bytes_billed,
+                )
+            detail["memory"] = memory_peak()
+            return detail
         finally:
             # Counts of tables that loaded before a later table failed stay
             # in the report.

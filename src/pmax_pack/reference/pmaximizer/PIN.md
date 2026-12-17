@@ -14,6 +14,18 @@
 The SQL files under this directory are byte-identical copies from that commit.
 They are reference inputs, not production transformations.
 
+## Mapping-only files
+
+Two more files are copied byte for byte from the same commit into
+`mapping_only/`. They ground the placements row of the data model's mapping
+table and are not parity inputs: the integrity hash above, the parity query
+lists and `audit_reference_rewrites()` do not read them.
+
+| File | SHA-256 |
+|---|---|
+| `mapping_only/google_ads_queries/pmax_placement_view.sql` | `a6bae23ddc4c69fdefc69d915a2cfbcc803ea9376f31c1340410bd8205d124f6` |
+| `mapping_only/bq_queries/20-placements_view.sql` | `e70b75ee938d247e12de4fd8287d9ea51e21700bea159592df0ac8d384c71f7b` |
+
 ## Harness API version
 
 The parity harness pins Google Ads API `v25`, the newest version against which

@@ -247,7 +247,7 @@ def test_reporting_freshness_matches_manifest_ddl_order() -> None:
         if step.target_dataset == "reporting" and step.kind == "ddl"
     )
 
-    assert cli._REPORTING_FRESHNESS == reporting_tables
+    assert (*cli._REPORTING_FRESHNESS, *cli._REPORTING_SNAPSHOTS) == reporting_tables
 
 
 @pytest.mark.parametrize(
@@ -1028,6 +1028,33 @@ def test_rebuild_window_start_override_and_wall(monkeypatch, start, expected):
     assert cli.main(["rebuild", "--as-of", "2026-08-27", "--target-dataset",
                      "pmax_marts", "--window-start", start]) == 0
     assert harness.run_calls[0]["ctx"].window_start == expected
+
+
+@pytest.mark.parametrize(("start", "expected"), [
+    # The incremental config accepts a first-of-month start six days before
+    # the run; the history rebuild then starts at the nightly floor.
+    (date(2026, 8, 1), date(2026, 5, 9)),
+    (date(2026, 5, 1), date(2026, 5, 1)),
+    (date(2020, 1, 1), date(2023, 7, 7)),
+], ids=["start after the floor", "start before the floor", "start before the wall"])
+def test_the_history_rebuild_starts_where_the_rebuild_accepts_it(start, expected):
+    as_of = date(2026, 8, 7)
+    config = SimpleNamespace(reporting_window_days=90)
+    history = cli.history_window_start(as_of, start, 90)
+    assert history == expected
+    # The rebuild takes it as it is, the wall included.
+    assert cli._transform_window_start(config, as_of, history) == expected
+    if start > as_of - timedelta(days=90):
+        with pytest.raises(ValueError, match="replaces the whole reporting window"):
+            cli._transform_window_start(config, as_of, start)
+
+
+def test_a_history_rebuild_that_cannot_exist_is_refused():
+    with pytest.raises(ValueError, match="after the run day"):
+        cli.history_window_start(date(2026, 8, 7), date(2026, 9, 1), 90)
+    # A window deeper than the wall leaves no start the rebuild accepts.
+    with pytest.raises(ValueError, match="the wall starts at"):
+        cli.history_window_start(date(2026, 8, 7), date(2020, 1, 1), 2000)
 
 
 def test_rebuild_future_window_start_refused(monkeypatch):

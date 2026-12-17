@@ -30,6 +30,7 @@ from jinja2 import Environment, StrictUndefined
 
 from pmax_pack.labels import label_value
 from pmax_pack.ledger import DEFAULT_MAXIMUM_BYTES_BILLED
+from pmax_pack import schema
 from pmax_pack.schema import RAW_LATEST_KEYS, RAW_TABLES
 from pmax_pack.statements import UnvalidatedConstruct, dry_run_statements, statements
 from pmax_pack.termination import (
@@ -81,6 +82,11 @@ class JobAccounting:
         self.env = env
         self._stage = "startup"
         self._counts: dict[str, dict[str, int]] = {}
+        self._steps: dict[str, dict[str, int]] = {}
+        # Stages and steps with a finished job that reported no billed
+        # bytes: their sum is unavailable, never a count of 0.
+        self._unbilled: set[str] = set()
+        self._unbilled_steps: set[str] = set()
         self._lock = Lock()
 
     def set_stage(self, stage: str) -> None:
@@ -111,28 +117,71 @@ class JobAccounting:
             counts = self._counts.setdefault(stage, dict.fromkeys(self._FIELDS, 0))
             counts["rows_loaded"] += rows
 
-    def measured(self, stage: str, *, bytes_billed: int, child_jobs: int) -> None:
-        """Add one finished query job's billed bytes and child jobs."""
+    def measured(self, stage: str, *, bytes_billed: int | None, child_jobs: int) -> None:
+        """Add one finished query job's billed bytes and child jobs; billed
+        bytes the job did not report make the stage's sum unavailable."""
         with self._lock:
             counts = self._counts.setdefault(stage, dict.fromkeys(self._FIELDS, 0))
-            counts["bytes_billed"] += bytes_billed
+            if bytes_billed is None:
+                self._unbilled.add(stage)
+            else:
+                counts["bytes_billed"] += bytes_billed
             counts["child_jobs"] += child_jobs
             counts["measured_jobs"] += 1
 
-    def snapshot(self, stage: str | None = None) -> dict[str, int]:
-        """Return a copied stage counter map, or totals over every stage."""
+    def step_measured(self, step: str, *, bytes_billed: int | None, cap: int | None) -> None:
+        """Add one finished job's billed bytes to the step that submitted it,
+        with the step's byte cap, so each step's headroom can be read."""
+        with self._lock:
+            entry = self._steps.setdefault(step, {"bytes_billed": 0, "jobs": 0, "cap": 0})
+            if bytes_billed is None:
+                self._unbilled_steps.add(step)
+            else:
+                entry["bytes_billed"] += bytes_billed
+            entry["jobs"] += 1
+            if cap:
+                entry["cap"] = max(entry["cap"], cap)
+
+    def steps(self) -> dict[str, dict[str, int | None]]:
+        """Billed bytes, finished jobs and the byte cap of every measured step;
+        billed bytes are None when a job of the step reported none."""
+        with self._lock:
+            return {name: {**entry, "bytes_billed": None if name in self._unbilled_steps
+                           else entry["bytes_billed"]}
+                    for name, entry in self._steps.items()}
+
+    def step_of(self, job_id_prefix: Any) -> str | None:
+        """The step a job id prefix names: the pack prefixes a step's jobs
+        with ``pmax_<run id>_<step>_``; a bare run prefix names no step."""
+        if not isinstance(job_id_prefix, str):
+            return None
+        base = f"pmax_{self.run_id}_"
+        if not job_id_prefix.startswith(base):
+            return None
+        step = job_id_prefix[len(base):].rstrip("_")
+        return step or None
+
+    def _stage_view(self, stage: str, counts: dict[str, int]) -> dict[str, int | None]:
+        return {**counts, "bytes_billed": None if stage in self._unbilled else counts["bytes_billed"]}
+
+    def snapshot(self, stage: str | None = None) -> dict[str, int | None]:
+        """Return a copied stage counter map, or totals over every stage;
+        billed bytes are None when a finished job reported none."""
         with self._lock:
             if stage is not None:
-                return dict(self._counts.get(stage, dict.fromkeys(self._FIELDS, 0)))
-            return {
+                return self._stage_view(stage, self._counts.get(stage, dict.fromkeys(self._FIELDS, 0)))
+            totals: dict[str, int | None] = {
                 field: sum(counts[field] for counts in self._counts.values())
                 for field in self._FIELDS
             }
+            if self._unbilled:
+                totals["bytes_billed"] = None
+            return totals
 
-    def stages(self) -> dict[str, dict[str, int]]:
+    def stages(self) -> dict[str, dict[str, int | None]]:
         """Return independent snapshots of all observed stages."""
         with self._lock:
-            return {name: dict(counts) for name, counts in self._counts.items()}
+            return {name: self._stage_view(name, counts) for name, counts in self._counts.items()}
 
 
 class InstrumentedClient:
@@ -218,7 +267,9 @@ class InstrumentedClient:
 
         record(job)
         if timeout is not None:
-            self._meter(job, stage)
+            cap = getattr(config, "maximum_bytes_billed", None)
+            self._meter(job, stage, step=self.accounting.step_of(kwargs.get("job_id_prefix")),
+                        cap=cap if isinstance(cap, int) else None)
         retry_query = getattr(job, "_retry_do_query", None)
         if callable(retry_query):
             # The pinned SDK's QueryJob.result replaces failed jobs through
@@ -238,7 +289,8 @@ class InstrumentedClient:
             job._retry_do_query = counted_retry
         return job
 
-    def _meter(self, job: Any, stage: str) -> None:
+    def _meter(self, job: Any, stage: str, *, step: str | None = None,
+               cap: int | None = None) -> None:
         """Read billed bytes and child jobs once the job's own wait ends.
 
         The statistics come with the job resource that ``result()`` already
@@ -263,11 +315,15 @@ class InstrumentedClient:
                 measured = True
             billed = getattr(job, "total_bytes_billed", None)
             children = getattr(job, "num_child_jobs", None)
+            # A job that reports no billed bytes leaves them unavailable.
+            billed_bytes = int(billed) if isinstance(billed, int) and not isinstance(billed, bool) else None
             self.accounting.measured(
                 stage,
-                bytes_billed=int(billed) if isinstance(billed, int) else 0,
+                bytes_billed=billed_bytes,
                 child_jobs=int(children) if isinstance(children, int) else 0,
             )
+            if step is not None:
+                self.accounting.step_measured(step, bytes_billed=billed_bytes, cap=cap)
 
         def result(*args: Any, **kwargs: Any) -> Any:
             try:
@@ -684,6 +740,17 @@ def _render_context(step: Step, config: Any, ctx: Any) -> dict[str, Any]:
         context["raw_latest"] = _raw_latest_reader(
             project, str(datasets["raw"]), window_days
         )
+        context["raw_latest_load"] = _raw_latest_load_reader(
+            project, str(datasets["raw"]), window_days, reporting_window_days,
+        )
+        context["breakdown_raw_counts"] = _breakdown_raw_counts(
+            project, str(datasets["raw"]), window_days, reporting_window_days,
+        )
+    context["breakdown_tables"] = list(schema.BREAKDOWN_TABLES)
+    context["reconcile"] = _reconcile(tolerances)
+    if "marts" in datasets:
+        context["campaign_as_of"] = _campaign_as_of(project, str(datasets["marts"]))
+        context["customer_as_of"] = _customer_as_of(project, str(datasets["marts"]))
     return context
 
 
@@ -706,10 +773,12 @@ def _raw_latest_reader(project: str, raw_dataset: str, window_days: int) -> Any:
     The returned subquery reads one raw table inside the scope's partition
     range and keeps only the latest load per natural key (RAW_LATEST_KEYS):
     newest ``loaded_at``, then the greatest ``run_id``. It selects every raw
-    column, with ``run_id`` renamed to ``source_run_id``.
+    column, with ``run_id`` renamed to ``source_run_id``; given ``columns``,
+    only those columns and ``source_run_id``, so a reader of a long history
+    is billed for the columns it uses.
     """
 
-    def raw_latest(table: str, scope: str) -> str:
+    def raw_latest(table: str, scope: str, columns: list[str] | None = None) -> str:
         spec = RAW_TABLES.get(table)
         key = RAW_LATEST_KEYS.get(table)
         if spec is None or key is None:
@@ -722,9 +791,17 @@ def _raw_latest_reader(project: str, raw_dataset: str, window_days: int) -> Any:
                 f"raw_latest: scope {scope!r} needs a {column} table, "
                 f"{table} is partitioned by {spec.partition_field}"
             )
+        if columns is None:
+            selected = "* EXCEPT (run_id)"
+        else:
+            known = {field.name for field in spec.fields}
+            unknown = [name for name in columns if name not in known or name == "run_id"]
+            if unknown or not columns:
+                raise ManifestError(f"raw_latest: {table} has no columns {unknown or columns!r}")
+            selected = ", ".join(columns)
         return (
             "(\n"
-            "  SELECT * EXCEPT (run_id), run_id AS source_run_id\n"
+            f"  SELECT {selected}, run_id AS source_run_id\n"
             f"  FROM `{project}.{raw_dataset}.{table}`\n"
             f"  WHERE {predicate.format(window_days=window_days)}\n"
             "  QUALIFY ROW_NUMBER() OVER (\n"
@@ -735,6 +812,241 @@ def _raw_latest_reader(project: str, raw_dataset: str, window_days: int) -> Any:
         )
 
     return raw_latest
+
+
+# Read range of a breakdown table: "window" is the build window, "published"
+# the published window (the day before as_of and the reporting window before it).
+_LOAD_READ_SCOPES = {
+    "window": "{alias}date BETWEEN DATE_SUB(@as_of, INTERVAL {window_days} DAY) AND @as_of",
+    "published": (
+        "{alias}date BETWEEN DATE_SUB(@as_of, INTERVAL {reporting_window_days} DAY) "
+        "AND DATE_SUB(@as_of, INTERVAL 1 DAY)"
+    ),
+}
+
+
+def _raw_latest_load_reader(
+    project: str, raw_dataset: str, window_days: int, reporting_window_days: int,
+) -> Any:
+    """Bind ``raw_latest_load(table, scope)`` for one render.
+
+    The returned subquery reads the raw rows of one breakdown table whose
+    ``run_id`` is the run the committed coverage row of that table, account
+    and day names. Every such row is kept, also two that share every key: the
+    mart sums them. A raw row without such a coverage row is never read (the
+    HARD coverage assertion fails on it). It selects every raw column, with
+    ``run_id`` renamed to ``source_run_id``.
+    """
+
+    def raw_latest_load(table: str, scope: str) -> str:
+        if table not in schema.BREAKDOWN_TABLES:
+            raise ManifestError(f"raw_latest_load: {table!r} is not a breakdown table")
+        if scope not in _LOAD_READ_SCOPES:
+            raise ManifestError(f"raw_latest_load: unknown scope {scope!r}")
+        predicate = _LOAD_READ_SCOPES[scope]
+
+        def where(alias: str) -> str:
+            return predicate.format(
+                alias=alias, window_days=window_days,
+                reporting_window_days=reporting_window_days,
+            )
+
+        return (
+            "(\n"
+            "  SELECT r.* EXCEPT (run_id), r.run_id AS source_run_id\n"
+            f"  FROM `{project}.{raw_dataset}.{table}` AS r\n"
+            "  JOIN (\n"
+            "    SELECT account_id, date, run_id\n"
+            f"    FROM `{project}.{raw_dataset}.{schema.BREAKDOWN_COVERAGE}`\n"
+            f"    WHERE table_name = '{table}' AND {where('')}\n"
+            "  ) AS c\n"
+            "    ON c.account_id = r.account_id AND c.date = r.date AND c.run_id = r.run_id\n"
+            f"  WHERE {where('r.')}\n"
+            ")"
+        )
+
+    return raw_latest_load
+
+
+def _breakdown_raw_counts(
+    project: str, raw_dataset: str, window_days: int, reporting_window_days: int,
+) -> Any:
+    """Bind ``breakdown_raw_counts(scope)``: raw rows per table, account, day and run.
+
+    One relation with ``table_name, account_id, date, run_id, raw_count`` over
+    every breakdown table, read inside the scope's range; with no breakdown
+    table it is an empty relation of the same columns.
+    """
+
+    def breakdown_raw_counts(scope: str) -> str:
+        if scope not in _LOAD_READ_SCOPES:
+            raise ManifestError(f"breakdown_raw_counts: unknown scope {scope!r}")
+        where = _LOAD_READ_SCOPES[scope].format(
+            alias="", window_days=window_days, reporting_window_days=reporting_window_days,
+        )
+        parts = [
+            f"  SELECT '{table}' AS table_name, account_id, date, run_id, COUNT(*) AS raw_count\n"
+            f"  FROM `{project}.{raw_dataset}.{table}`\n"
+            f"  WHERE {where}\n"
+            "  GROUP BY account_id, date, run_id"
+            for table in schema.BREAKDOWN_TABLES
+        ] or [
+            "  SELECT CAST(NULL AS STRING) AS table_name, CAST(NULL AS INT64) AS account_id,\n"
+            "    CAST(NULL AS DATE) AS date, CAST(NULL AS STRING) AS run_id,\n"
+            "    CAST(NULL AS INT64) AS raw_count\n"
+            "  FROM UNNEST([1]) AS no_table\n"
+            "  WHERE FALSE"
+        ]
+        return "(\n" + "\n  UNION ALL\n".join(parts) + "\n)"
+
+    return breakdown_raw_counts
+
+
+def _reconcile(tolerances: Mapping[str, Any]) -> Any:
+    """Bind ``reconcile(left, right, keys, exact, tolerant)``: one HARD check.
+
+    ``left`` and ``right`` name two relations that hold the key columns and
+    the compared columns, for example a mart and the raw rows it was built
+    from. They are joined on every key column null-safe: NULL meets NULL and
+    never a value. BigQuery runs a FULL OUTER JOIN only on plain equalities
+    of the two sides, so each side carries, per key column, whether the key is
+    NULL and its value as text ('' for NULL), and the join compares both; a
+    key column holds one type on both sides. A row on one side
+    only fails; an ``exact`` column (counts, NUMERIC cost, text) fails on
+    any difference, NULL against 0 included; a ``tolerant`` column (a FLOAT64
+    conversion sum) fails when only one side is NULL or the two differ by
+    more than the floating-point summation tolerance (the cohort relative
+    tolerance, with the cohort floor). Both sides sum the same rows, so only
+    the order of the additions may differ. The text is one SELECT returning passed, observed, expected
+    and detail, so a step can put its two relations in a WITH before it.
+    """
+    fraction = float(tolerances["cohort_rel_tol"])
+    floor = float(tolerances["cohort_abs_floor"])
+
+    def reconcile(
+        left: str, right: str, keys: list[str], exact: list[str],
+        tolerant: list[str] | None = None,
+    ) -> str:
+        for name in (left, right, *keys, *exact, *(tolerant or [])):
+            if not _IDENTIFIER_RE.fullmatch(name):
+                raise ManifestError(f"reconcile: {name!r} is not a name")
+        if not keys:
+            raise ManifestError("reconcile: a reconciliation needs its key columns")
+        # Two columns per key, named after its place in ``keys``: NULL and a
+        # value never share a pair, and two NULLs or two equal values do.
+        split = ", ".join(
+            f"{k} IS NULL AS _reconcile_null_{i}, IFNULL(CAST({k} AS STRING), '') AS _reconcile_key_{i}"
+            for i, k in enumerate(keys)
+        )
+        on = "\n    AND ".join(
+            f"l._reconcile_null_{i} = r._reconcile_null_{i} AND l._reconcile_key_{i} = r._reconcile_key_{i}"
+            for i in range(len(keys))
+        )
+        kinds = [
+            "    WHEN l.present IS NULL OR r.present IS NULL THEN 'a row on one side only'",
+            *(f"    WHEN l.{c} IS DISTINCT FROM r.{c} THEN '{c} differs'" for c in exact),
+            *(
+                f"    WHEN (l.{c} IS NULL) != (r.{c} IS NULL)\n"
+                f"      OR ABS(l.{c} - r.{c}) > GREATEST({floor!r}, {fraction!r} * ABS(r.{c}))"
+                f" THEN '{c} differs'"
+                for c in tolerant or []
+            ),
+        ]
+        return (
+            "SELECT\n"
+            "  COUNTIF(kind IS NOT NULL) = 0 AS passed,\n"
+            "  COUNTIF(kind IS NOT NULL) AS observed,\n"
+            "  0 AS expected,\n"
+            f"  CONCAT('{left} must equal {right} on every key',\n"
+            "    IF(COUNTIF(kind IS NOT NULL) = 0, '',\n"
+            "      CONCAT('; found: ', STRING_AGG(DISTINCT kind, ', ')))) AS detail\n"
+            "FROM (\n"
+            "  SELECT CASE\n" + "\n".join(kinds) + "\n  END AS kind\n"
+            f"  FROM (SELECT *, TRUE AS present, {split} FROM {left}) AS l\n"
+            f"  FULL OUTER JOIN (SELECT *, TRUE AS present, {split} FROM {right}) AS r\n"
+            f"    ON {on}\n"
+            ") AS compared"
+        )
+
+    return reconcile
+
+
+def _campaign_as_of(project: str, marts_dataset: str) -> Any:
+    """Bind ``campaign_as_of(facts)``: campaign attributes on a small spine.
+
+    ``facts`` names a relation with ``date``, ``account_id`` and
+    ``campaign_id``. The subquery takes its distinct days and campaigns and
+    picks one campaign snapshot for each, by the pack's order (the newest
+    snapshot at or before the day, else the earliest later one), never one
+    after @as_of. A breakdown mart left-joins its summed facts to it on the
+    three columns, so every fact row is kept exactly once and the join does
+    not multiply the largest tables by the snapshot days.
+
+    The provenance is ``unavailable`` without a snapshot, ``assumed-current``
+    for a day before the campaign's first day seen, ``carried`` for an
+    observation of an earlier snapshot than the day, and otherwise the
+    snapshot's own (``observed`` on the day, ``inferred-removed`` for a
+    removal). Only the five breakdown marts call it; the campaign view and
+    the existing performance tables keep labelling an earlier observation
+    ``observed``.
+    """
+
+    def campaign_as_of(facts: str) -> str:
+        if not _IDENTIFIER_RE.fullmatch(facts):
+            raise ManifestError(f"campaign_as_of: {facts!r} is not a relation name")
+        return (
+            "(\n"
+            "  SELECT s.date, s.account_id, s.campaign_id, e.campaign_name,\n"
+            "    e.status AS campaign_status,\n"
+            "    CASE\n"
+            "      WHEN e.first_seen_date IS NULL THEN 'unavailable'\n"
+            "      WHEN s.date < e.first_seen_date THEN 'assumed-current'\n"
+            "      WHEN e.attribute_provenance = 'observed' AND e.snapshot_date < s.date THEN 'carried'\n"
+            "      ELSE e.attribute_provenance\n"
+            "    END AS attribute_provenance\n"
+            f"  FROM (SELECT DISTINCT date, account_id, campaign_id FROM {facts}) AS s\n"
+            f"  LEFT JOIN `{project}.{marts_dataset}.v_int_entities_campaign` AS e\n"
+            "    ON e.account_id = s.account_id AND e.campaign_id = s.campaign_id\n"
+            "    AND e.snapshot_date <= @as_of\n"
+            "  QUALIFY ROW_NUMBER() OVER (\n"
+            "    PARTITION BY s.date, s.account_id, s.campaign_id\n"
+            "    ORDER BY IF(e.snapshot_date <= s.date, 0, 1),\n"
+            "      IF(e.snapshot_date <= s.date, e.snapshot_date, NULL) DESC,\n"
+            "      e.snapshot_date ASC\n"
+            "  ) = 1\n"
+            ")"
+        )
+
+    return campaign_as_of
+
+
+def _customer_as_of(project: str, marts_dataset: str) -> Any:
+    """Bind ``customer_as_of(facts)``: the account currency on a small spine.
+
+    ``facts`` names a relation with ``date`` and ``account_id``. Each day and
+    account takes one customer snapshot by the order of ``campaign_as_of``,
+    never one after ``@as_of``: the currency the run of that day gave.
+    """
+
+    def customer_as_of(facts: str) -> str:
+        if not _IDENTIFIER_RE.fullmatch(facts):
+            raise ManifestError(f"customer_as_of: {facts!r} is not a relation name")
+        return (
+            "(\n"
+            "  SELECT s.date, s.account_id, c.currency_code\n"
+            f"  FROM (SELECT DISTINCT date, account_id FROM {facts}) AS s\n"
+            f"  LEFT JOIN `{project}.{marts_dataset}.v_int_entities_customer` AS c\n"
+            "    ON c.account_id = s.account_id AND c.snapshot_date <= @as_of\n"
+            "  QUALIFY ROW_NUMBER() OVER (\n"
+            "    PARTITION BY s.date, s.account_id\n"
+            "    ORDER BY IF(c.snapshot_date <= s.date, 0, 1),\n"
+            "      IF(c.snapshot_date <= s.date, c.snapshot_date, NULL) DESC,\n"
+            "      c.snapshot_date ASC\n"
+            "  ) = 1\n"
+            ")"
+        )
+
+    return customer_as_of
 
 
 def _target(step: Step, config: Any) -> str:

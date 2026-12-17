@@ -21,6 +21,9 @@ from pmax_pack.loader import (
     load_rows,
 )
 from pmax_pack.schema import RAW_TABLES, TableSpec
+from pmax_pack.schema import BREAKDOWN_COVERAGE, BREAKDOWN_TABLES
+
+FAMILY_E_RAW = (*BREAKDOWN_TABLES, BREAKDOWN_COVERAGE)
 
 NOW = datetime(2026, 8, 26, 12, 0, 0, tzinfo=timezone.utc)
 RUN_ID = "run-1"
@@ -69,8 +72,16 @@ def _row(day: str, conversions: float, account_id: int = 1234567890):
     }
 
 
-def test_raw_tables_cover_four_families():
+def test_raw_tables_cover_the_families_and_the_breakdown_coverage():
     expected = {
+        "breakdown_coverage",
+        "breakdown_placement",
+        "breakdown_search_term",
+        "breakdown_country",
+        "breakdown_product",
+        "breakdown_product_group",
+        "entities_geo_target_country",
+        "entities_listing_group_filter",
         "volume_campaign",
         "volume_asset_group",
         "volume_asset",
@@ -399,7 +410,7 @@ def test_gaql_fixtures_aliases_match_schema_and_load():
     queries = Path(__file__).resolve().parents[2] / "src" / "pmax_pack" / "queries"
     client = SwapRunningBQ()
     macros = {"start_date": "2026-08-01", "end_date": "2026-08-31", "api_version": "v25"}
-    from pmax_pack.extract import QUERY_FAMILIES, query_tables
+    from pmax_pack.extract import CONTRACTS, QUERY_FAMILIES, query_tables
 
     covered = set()
     for name in (name for names in QUERY_FAMILIES.values() for name in names):
@@ -417,11 +428,15 @@ def test_gaql_fixtures_aliases_match_schema_and_load():
             fixture = load_gaql_fixture(table)
             assert fixture, table
             fixture_keys |= set(fixture[0].keys())
+        # A contract's unstored columns are selected, checked and dropped.
+        contract = CONTRACTS.get(name)
+        fixture_keys |= {column for column, _ in (contract.unstored if contract else ())}
         assert aliases == fixture_keys, (
             name, sorted(aliases - fixture_keys), sorted(fixture_keys - aliases),
         )
         covered.update(query_tables(name))
-    assert covered == set(RAW_TABLES)
+    # The coverage table has no query: land_breakdowns writes it.
+    assert covered | {"breakdown_coverage"} == set(RAW_TABLES)
     for name, spec in RAW_TABLES.items():
         fixture_keys = set(load_gaql_fixture(name)[0].keys())
         schema_names = {f.name for f in spec.fields}
@@ -432,6 +447,18 @@ def test_gaql_fixtures_aliases_match_schema_and_load():
         assert last["job_config"].ignore_unknown_values is False
         _ = json.dumps(last["rows"])
 
+
+
+def test_a_contracted_fixture_loads_by_column_type_with_the_account_of_the_request():
+    """The product fixture has no account and a text item id: the shared loader
+    reads it through its contract, so the id stays text and the account is the
+    one the request went to."""
+    from conftest import load_gaql_fixture, load_gaql_fixture_through_adapter_and_loader
+
+    (row,) = load_gaql_fixture_through_adapter_and_loader(SwapRunningBQ(), "breakdown_product")
+    assert row["product_item_id"] == "SKU-42A"
+    assert row["account_id"] == load_gaql_fixture("breakdown_coverage")[0]["account_id"]
+    assert "advertising_channel_type" not in row
 
 def test_entity_spool_uploads_as_written_without_a_second_file():
     """An entity partition uploads the extraction spool's own file; the
@@ -573,7 +600,7 @@ def test_ae5_paused_snapshot_preserves_history():
     assert hist["rows"][0]["campaign_id"] == 11122233344
 
 
-def test_bind_load_stage_records_load_job_count_in_ledger():
+def test_bind_load_stage_records_load_job_count_in_ledger(families_a_to_d_only):
     from fakes import FakeBQClient, FakeStorageClient
     from pmax_pack.ledger import Ledger, Lease
     from pmax_pack.pipeline import RunContext, bind_load_stage, run_stages
@@ -628,6 +655,8 @@ def test_bind_load_stage_records_load_job_count_in_ledger():
     for detail in parsed:
         duration = detail.pop("duration_seconds")
         assert isinstance(duration, (int, float)) and duration >= 0
+        memory = detail.pop("memory", None)
+        assert memory is None or memory["source"]
     assert any(
         detail == {"load_path_jobs": 2, "rejected_rows": {"volume_campaign": 0}}
         for detail in parsed
@@ -764,7 +793,9 @@ def test_one_landing_one_swap_per_fact_table(window_days):
     start = end - timedelta(days=window_days - 1)
     staging = {
         (name, end): [{"date": start.isoformat()}, {"date": end.isoformat()}]
-        for name, spec in RAW_TABLES.items() if spec.partition_field == "date"
+        for name, spec in RAW_TABLES.items()
+        # Families A to C: family E has its own landing and swap.
+        if spec.partition_field == "date" and name not in FAMILY_E_RAW
     }
     for name, _ in staging:
         target = Table(f"example-project.pmax_raw.{name}", schema=RAW_TABLES[name].fields)
@@ -1097,7 +1128,9 @@ def test_bind_load_defaults_match_config_defaults():
     assert params["env"].default == Config.__dataclass_fields__["env"].default == "prod"
 
 
-def test_bind_load_sweeps_before_loading_and_propagates_runtime_config(monkeypatch):
+def test_bind_load_sweeps_before_loading_and_propagates_runtime_config(
+    monkeypatch, families_a_to_d_only,
+):
     from pmax_pack.pipeline import RunContext, bind_load_stage
 
     events = []
@@ -1113,7 +1146,11 @@ def test_bind_load_sweeps_before_loading_and_propagates_runtime_config(monkeypat
         env="ci", storage="window", maximum_bytes_billed=17, timeout_seconds=9,
         now_fn=clock,
     )
-    assert bound.fn(ctx) == {"load_path_jobs": 2, "rejected_rows": {}}
+    detail = bound.fn(ctx)
+    memory = detail.pop("memory")
+    assert detail == {"load_path_jobs": 2, "rejected_rows": {}}
+    # The load stage records its own memory peak and where the figure comes from.
+    assert memory["peak_bytes"] > 0 and memory["source"]
     assert [e[0] for e in events] == ["sweep", "flush"]
     opts = events[1][1]
     assert opts["as_of"] == NOW.date()
@@ -1278,8 +1315,10 @@ def test_scale_factor_ten_spools_under_one_gib_with_flat_jobs():
             def to_list(self, row_type="dict"):
                 return [dict(zip(self.column_names, r)) for r in self.results]
         class Fetcher:
+            # Every row is of the account the request names.
             def fetch(self, query, *, customer_ids, args):
-                return Report(fixtures[names[query]])
+                return Report([dict(row, account_id=int(customer_ids)) if "account_id" in row else row
+                               for row in fixtures[names[query]]])
         class Job:
             def result(self, timeout=None):
                 return []
@@ -1354,8 +1393,10 @@ def test_scale_factor_ten_spools_under_one_gib_with_flat_jobs():
         evidence.append(measured)
     print(json.dumps(evidence))
     assert all(item["spooled"] for item in evidence), evidence
-    assert [item["jobs"] for item in evidence] == [25, 25]
-    assert all(item["loads"] == 17 and item["queries"] == 8 for item in evidence)
+    # The country list and the listing group tree are snapshot tables: a load
+    # job each.
+    assert [item["jobs"] for item in evidence] == [27, 27]
+    assert all(item["loads"] == 19 and item["queries"] == 8 for item in evidence)
     assert evidence[1]["rows"] == 10 * evidence[0]["rows"]
     assert all(item["fact_spools_reused"] for item in evidence), evidence
     assert all(item["peak_spool_bytes"] > 0 for item in evidence), evidence
@@ -1470,3 +1511,67 @@ def test_rejected_counts_include_dateless_rows_and_zero_for_clean_tables():
     finally:
         close_staging(staging)
     assert rejected == {"volume_campaign": 1, "conv_campaign": 0}
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("ordinary", "lease", "LeaseLost"),
+        ("lease", "ordinary", "LeaseLost"),
+        ("ordinary", "stop", "RunTerminated"),
+        ("stop", "lease", "RunTerminated"),
+        ("lease", "stop", "RunTerminated"),
+    ],
+)
+def test_the_load_pool_leaves_as_a_stop_then_a_lost_lease_then_the_error(
+    monkeypatch, first, second, expected,
+):
+    """Two entity loads fail; the order they fail in never decides the exit."""
+    from pmax_pack import loader
+    from pmax_pack.ledger import LeaseLost
+    from pmax_pack.pipeline import _run_failure_hook
+    from pmax_pack.termination import RunTerminated
+
+    errors = {
+        "ordinary": lambda: RuntimeError("load failed"),
+        "lease": lambda: LeaseLost("lease taken over by another run"),
+        "stop": lambda: RunTerminated(),
+    }
+    by_table = {"entities_campaign": first, "entities_asset_group": second}
+
+    def failing_load(client, table_ref, *args, **kwargs):
+        raise errors[by_table[table_ref.rsplit(".", 1)[1]]]()
+
+    monkeypatch.setattr(loader, "_load_partition", failing_load)
+    day = NOW.date()
+    staging = {
+        (table, day): [_entity_row(table, day)] for table in by_table
+    }
+    with pytest.raises(BaseException) as raised:
+        flush_staged(
+            SwapRunningBQ(), staging, project="example-project",
+            dataset="pmax_raw", window_start=day,
+        )
+    assert type(raised.value).__name__ == expected
+    hook_calls = []
+    _run_failure_hook(hook_calls.append, raised.value)
+    assert hook_calls == []
+
+
+def test_a_load_pool_with_only_ordinary_errors_leaves_with_the_first(monkeypatch):
+    from pmax_pack import loader
+
+    def failing_load(client, table_ref, *args, **kwargs):
+        raise RuntimeError(table_ref.rsplit(".", 1)[1])
+
+    monkeypatch.setattr(loader, "_load_partition", failing_load)
+    day = NOW.date()
+    staging = {
+        (table, day): [_entity_row(table, day)]
+        for table in ("entities_campaign", "entities_asset_group")
+    }
+    with pytest.raises(RuntimeError, match="^entities_campaign$"):
+        flush_staged(
+            SwapRunningBQ(), staging, project="example-project",
+            dataset="pmax_raw", window_start=day,
+        )

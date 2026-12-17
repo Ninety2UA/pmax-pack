@@ -17,22 +17,50 @@ if [[ -n "${PMAX_IMAGE_REF:-}" ]]; then
   [[ "$PMAX_IMAGE_REF" == "$IMAGE_BASE@sha256:"* ]] || \
     die "PMAX_IMAGE_REF must be a digest-pinned image in $IMAGE_BASE"
 fi
+# Before the Scheduler is paused: phase 50 builds or deploys only from the
+# committed build inputs, and an image it deploys without a build is one this
+# checkout built from them in a generation of this tree at most seven days old.
+check_ladder_sources "$(ladder_reuse_image)" "phase 25 stopped before the Scheduler is paused"
 echo "upgrade: cost dry-run runs after phase 68 schema migration, before phase 70"
 
-run_cmd gcloud scheduler jobs pause pmax-pack-daily \
-  --project="$PROJECT" --location="$REGION" --quiet
-
-OBSERVATION_SQL="SELECT COUNT(*) AS row_count, COUNT(DISTINCT observed_date) AS observed_days, MAX(observed_date) AS latest_observed_day FROM \`${PROJECT}.${DATASET_RAW}.raw_observations\`"
+# The image the Job runs is recorded before the Scheduler is paused: a launch
+# that stops after the pause leaves previous-image.txt naming the image from
+# before the upgrade, which the record of a finished rollback reads.
 capture_cmd PREVIOUS_IMAGE gcloud run jobs describe pmax-pack-daily \
   --project="$PROJECT" --region="$REGION" \
   --format="value(spec.template.spec.template.spec.containers[0].image)" --quiet
 PREVIOUS_IMAGE_RECORD="$ROOT/deployments/$PROJECT/previous-image.txt"
 if [[ "$PLAN" -eq 1 ]]; then
+  PREVIOUS_IMAGE="PLAN_PREVIOUS_DIGEST"
+  echo "PLAN  record previous immutable image at $PREVIOUS_IMAGE_RECORD before the Scheduler is paused, on a real transition"
+  echo "PLAN  same-digest redeploy keeps the recorded rollback image"
+  echo "PLAN  a Job on an earlier candidate of this upgrade that never resumed keeps the recorded rollback image"
+else
+  [[ "$PREVIOUS_IMAGE" == *@sha256:* ]] || die "existing job is not digest-pinned"
+  gcloud artifacts docker images describe "$PREVIOUS_IMAGE" \
+    --project="$PROJECT" --format="value(image_summary.digest)" --quiet >/dev/null
+  if [[ "${PMAX_IMAGE_REF:-${LADDER_CONTINUATION_IMAGE_REF:-}}" == "$PREVIOUS_IMAGE" && \
+    -s "$PREVIOUS_IMAGE_RECORD" ]]; then
+    echo "same-digest redeploy: keeping recorded rollback image $(<"$PREVIOUS_IMAGE_RECORD")"
+  elif ladder_chain_member "$PREVIOUS_IMAGE"; then
+    # The pointer is never written by hand: without it the image is unknown.
+    [[ -s "$PREVIOUS_IMAGE_RECORD" && ! -L "$PREVIOUS_IMAGE_RECORD" ]] || \
+      die "the Job runs $PREVIOUS_IMAGE, an earlier candidate of this upgrade that never resumed, and previous-image.txt is missing, empty or a link: the pre-upgrade image is unknown"
+    echo "replacement candidate: the Job runs the earlier candidate $PREVIOUS_IMAGE; keeping recorded rollback image $(<"$PREVIOUS_IMAGE_RECORD")"
+  else
+    printf '%s\n' "$PREVIOUS_IMAGE" >"$PREVIOUS_IMAGE_RECORD"
+    chmod 600 "$PREVIOUS_IMAGE_RECORD"
+    echo "recorded previous immutable image $PREVIOUS_IMAGE"
+  fi
+fi
+
+run_cmd gcloud scheduler jobs pause pmax-pack-daily \
+  --project="$PROJECT" --location="$REGION" --quiet
+
+OBSERVATION_SQL="SELECT COUNT(*) AS row_count, COUNT(DISTINCT observed_date) AS observed_days, MAX(observed_date) AS latest_observed_day FROM \`${PROJECT}.${DATASET_RAW}.raw_observations\`"
+if [[ "$PLAN" -eq 1 ]]; then
   print_command bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
     --use_legacy_sql=false "$OBSERVATION_SQL"
-  PREVIOUS_IMAGE="PLAN_PREVIOUS_DIGEST"
-  echo "PLAN  record previous immutable image at $PREVIOUS_IMAGE_RECORD before phase 50 on a real transition"
-  echo "PLAN  same-digest redeploy keeps the recorded rollback image"
   echo "PLAN  refresh regular observation-before.json; preserve observation-before-<digest>-<generation>-pass${LADDER_PASS_NUMBER}.json"
 else
   OBSERVATION_BEFORE="$(bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
@@ -43,19 +71,8 @@ else
     record_active_observation "$OBSERVATION_BEFORE"
     echo "continuation pass $LADDER_PASS_NUMBER: keeping the recorded observation baseline"
   fi
-  [[ "$PREVIOUS_IMAGE" == *@sha256:* ]] || die "existing job is not digest-pinned"
-  gcloud artifacts docker images describe "$PREVIOUS_IMAGE" \
-    --project="$PROJECT" --format="value(image_summary.digest)" --quiet >/dev/null
   [[ "${PMAX_MIGRATION_REVIEWED:-0}" == 1 ]] || \
     die "upgrade requires PMAX_MIGRATION_REVIEWED=1 after reviewing phase 68 migration and phase 89 retention"
-  if [[ "${PMAX_IMAGE_REF:-${LADDER_CONTINUATION_IMAGE_REF:-}}" == "$PREVIOUS_IMAGE" && \
-    -s "$PREVIOUS_IMAGE_RECORD" ]]; then
-    echo "same-digest redeploy: keeping recorded rollback image $(<"$PREVIOUS_IMAGE_RECORD")"
-  else
-    printf '%s\n' "$PREVIOUS_IMAGE" >"$PREVIOUS_IMAGE_RECORD"
-    chmod 600 "$PREVIOUS_IMAGE_RECORD"
-    echo "recorded previous immutable image $PREVIOUS_IMAGE"
-  fi
 fi
 export RUN_DAY PREVIOUS_IMAGE PREVIOUS_IMAGE_RECORD OBSERVATION_SQL
 

@@ -13,11 +13,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlglot import exp, parse
+from sqlglot import exp
 
 from pmax_pack.pipeline import RunContext
 from pmax_pack.runner import Manifest, load_manifest, render
-from harness import render_inputs
+from harness import parse_bigquery, render_inputs
 
 PRODUCT_ROOT = Path(__file__).parents[2]
 MANIFEST = PRODUCT_ROOT / "src" / "pmax_pack" / "manifest.yaml"
@@ -58,7 +58,7 @@ def _ddl_columns(manifest: Manifest) -> dict[str, list[str]]:
     for step in manifest.steps:
         if step.kind != "ddl":
             continue
-        create = parse(render(step, config, ctx), read="bigquery")[0]
+        create = parse_bigquery(render(step, config, ctx))[0]
         assert isinstance(create, exp.Create), step.name
         columns[step.name] = [str(name) for name in _projected(create.expression)]
     return columns
@@ -68,7 +68,7 @@ def _inserts(manifest: Manifest, config: SimpleNamespace, ctx: RunContext):
     for step in manifest.steps:
         if step.kind != "table":
             continue
-        for statement in parse(render(step, config, ctx), read="bigquery"):
+        for statement in parse_bigquery(render(step, config, ctx)):
             if isinstance(statement, (exp.Insert, exp.Merge)):
                 yield step.name, statement
 
@@ -111,9 +111,11 @@ def test_every_insert_projects_its_target_columns_in_order() -> None:
     positional = [item for item in inserts
                   if isinstance(item[1], exp.Insert) and not isinstance(item[1].this, exp.Schema)]
     listed = [item for item in inserts if isinstance(item[1].this, exp.Schema)]
-    # 19 snapshot MERGEs, 7 positional inserts (the window tables) and
-    # 14 inserts with a column list.
-    assert (len(merges), len(positional), len(listed)) == (19, 7, 14)
+    # 21 snapshot MERGEs (the listing group int table among them), 7
+    # positional inserts (the window tables) and 25 inserts with a column
+    # list: 14, per breakdown report its mart build and its publish insert,
+    # and the asset approvals publish insert.
+    assert (len(merges), len(positional), len(listed)) == (21, 7, 25)
     assert _mismatches(manifest, config, ctx) == []
 
 

@@ -24,6 +24,24 @@ fail() {
   exit 1
 }
 
+# start_suite_ledger HARNESS: every suite that passes writes one line to the
+# ledger (parallel_cases.py), and check_suite_ledger needs each one once. A
+# shard child writes none.
+start_suite_ledger() {
+  if [[ -n "${PMAX_TEST_SHARD_RESULT:-}" ]]; then
+    unset PMAX_TEST_LEDGER
+  else
+    export PMAX_TEST_LEDGER="$TMP/suite-ledger"
+    : >"$PMAX_TEST_LEDGER"
+  fi
+  export PMAX_TEST_HARNESS="$ROOT/deploy/tests/$1"
+}
+
+check_suite_ledger() {
+  uv run python "$ROOT/deploy/tests/parallel_cases.py" ledger "$PMAX_TEST_LEDGER" "$@" || \
+    fail "a suite did not finish exactly once"
+}
+
 assert_contains() {
   local path="$1"
   local needle="$2"
@@ -107,6 +125,25 @@ cat >"$TMP/bin/gcloud" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$FAKE_GCLOUD_LOG"
+# fake_execution_record FILE ARG...: the execution an execute starts, as its
+# JSON describe shows it: the job's image (FAKE_EXECUTION_IMAGE, else the
+# phase's IMAGE_REF), the --args and the --update-env-vars it gave.
+fake_execution_record() {
+  local file="$1"
+  shift
+  mkdir -p "$(dirname "$file")"
+  python3 - "$file" "${FAKE_EXECUTION_IMAGE:-${IMAGE_REF:-}}" "$@" <<'PYEXECUTION'
+import json
+import sys
+path, image, *args = sys.argv[1:]
+arguments = next((a.split("=", 1)[1].split(",") for a in args if a.startswith("--args=")), [])
+env = [dict(zip(("name", "value"), pair.split("=", 1))) for a in args if a.startswith("--update-env-vars=")
+       for pair in a.split("=", 1)[1].split(",") if pair]
+with open(path, "w") as stream:
+    json.dump({"spec": {"template": {"spec": {"containers": [{"image": image, "args": arguments, "env": env}]}}}},
+              stream)
+PYEXECUTION
+}
 [[ -z "${FAKE_PROMPT_LOG:-}" ]] || printf '%s\n' "${CLOUDSDK_CORE_DISABLE_PROMPTS:-unset}" >>"$FAKE_PROMPT_LOG"
 case "$*" in
   "projects get-ancestors "*)
@@ -198,8 +235,11 @@ case "$*" in
         printf '%s\n' "$FAKE_JOB_JSON"
       else
         # The volume-source key is an argument so the scrub gate sees no key/value pair.
-        printf '{"spec":{"template":{"spec":{"template":{"spec":{"volumes":[{"name":"vol-1","%s":{"secretName":"%s","items":[{"key":"%s","path":"google-ads.yaml"}]}}],"containers":[{"volumeMounts":[{"name":"vol-1","mountPath":"/secrets"}]}]}}}}}}\n' \
-          "secret" "${SECRET_NAME:-pmax-google-ads}" "${SECRET_VERSION:-7}"
+        # The image is the one the last deploy set, as Cloud Run reports it.
+        job_image="${FAKE_JOB_IMAGE:-europe-west1-docker.pkg.dev/test/repo/image@sha256:current}"
+        [[ ! -s "$FAKE_GCLOUD_LOG.job-image" ]] || job_image="$(<"$FAKE_GCLOUD_LOG.job-image")"
+        printf '{"metadata":{"name":"pmax-pack-daily"},"spec":{"template":{"spec":{"template":{"spec":{"volumes":[{"name":"vol-1","%s":{"secretName":"%s","items":[{"key":"%s","path":"google-ads.yaml"}]}}],"containers":[{"image":"%s","volumeMounts":[{"name":"vol-1","mountPath":"/secrets"}]}]}}}}}}\n' \
+          "secret" "${SECRET_NAME:-pmax-google-ads}" "${SECRET_VERSION:-7}" "$job_image"
       fi
       exit 0
     fi
@@ -244,6 +284,9 @@ case "$*" in
       printf 'ERROR: (gcloud.run.jobs.deploy) Cannot update mount [/secrets] because its mounted volume is of a different source type.\n' >&2
       exit 1
     fi
+    for argument in "$@"; do
+      [[ "$argument" != --image=* ]] || printf '%s\n' "${argument#--image=}" >"$FAKE_GCLOUD_LOG.job-image"
+    done
     exit 0
     ;;
   "run jobs execute "*)
@@ -253,8 +296,18 @@ case "$*" in
       [[ ! -f "$count_file" ]] || count="$(<"$count_file")"
       count=$((count + 1))
       printf '%s\n' "$count" >"$count_file"
-      sed -n "${count}p" "$FAKE_EXECUTION_NAME_SEQUENCE"
+      name="$(sed -n "${count}p" "$FAKE_EXECUTION_NAME_SEQUENCE")"
+      printf '%s\n' "$name"
+      # The execution as the job runs it, for its JSON describe below.
+      [[ -z "${FAKE_EXECUTIONS_DIR:-}" || -z "$name" ]] || fake_execution_record "$FAKE_EXECUTIONS_DIR/$name.json" "$@"
     fi
+    ;;
+  # The execution's spec: the job's image, the arguments and the env
+  # overrides the execute gave it (or a case's fixture of an adopted one).
+  "run jobs executions describe "*" --format=json "*)
+    execution="${FAKE_EXECUTIONS_DIR:-/nonexistent}/$5.json"
+    [[ -f "$execution" ]] || { echo "ERROR: (gcloud.run.jobs.executions.describe) NOT_FOUND: $5" >&2; exit 1; }
+    cat "$execution"
     ;;
   "run jobs executions describe "*)
     if [[ -n "${FAKE_DESCRIBE_FAIL_CALLS:-}" || \
@@ -351,18 +404,63 @@ elif [[ " $* " == *" show "* ]]; then
   printf '{"labels":{"app":"pmax","env":"%s","keep":"yes"}}\n' "${FAKE_LABEL_ENV:-prod}"
   exit 0
 fi
+answer=""
 if [[ -n "${FAKE_BQ_SEQUENCE:-}" ]]; then
   count_file="${FAKE_BQ_COUNT_FILE:?}"
   count=0
   [[ ! -f "$count_file" ]] || count="$(<"$count_file")"
   count=$((count + 1))
   printf '%s\n' "$count" >"$count_file"
-  sed -n "${count}p" "$FAKE_BQ_SEQUENCE"
+  answer="$(sed -n "${count}p" "$FAKE_BQ_SEQUENCE")"
 elif [[ -n "${FAKE_BQ_RESPONSE:-}" ]]; then
-  printf '%s\n' "$FAKE_BQ_RESPONSE"
+  answer="$FAKE_BQ_RESPONSE"
+else
+  exit 0
+fi
+if [[ "$*" == *"WITH latest AS"* ]]; then
+  # Phase 70's run ledger read: the answer is the ledger since the execution started.
+  uv run python "$FAKE_LEDGER_READ" "$answer" "$@"
+else
+  printf '%s\n' "$answer"
 fi
 SH
 chmod +x "$TMP/bin/bq"
+
+# The fake answer to phase 70's run ledger read. Its answer line lists the
+# exit rows since the execution started, oldest first. A run id written with
+# {tag} is the run of the execution the read asks about, named with the
+# execution's tag as the job names it; any other run id is a run that
+# execution did not make, such as one started by hand. With a run tag
+# parameter the read gives the runs whose id ends with the tag, as
+# ENDS_WITH(run_id, CONCAT('-', @run_tag)) does; a run_id cell that is not a
+# string (the malformed-cell cases) is passed on for the phase to refuse.
+# {day} is the run day of the launch (RUN_DAY), as the job writes the day a
+# rebuild was asked for into its run id.
+# Without one it gives the newest row, as the read before run tags did. An
+# answer that is not a list of rows is passed on as it is.
+cat >"$TMP/fake_ledger_read.py" <<'PY'
+import json
+import os
+import sys
+
+answer, args = sys.argv[1], sys.argv[2:]
+tags = [arg.split("::", 1)[1] for arg in args if arg.startswith("--parameter=run_tag::")]
+answer = answer.replace("{tag}", tags[0] if tags else "").replace("{day}", os.environ.get("RUN_DAY", ""))
+try:
+    rows = json.loads(answer)
+except json.JSONDecodeError:
+    rows = None
+if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+    print(answer)
+    raise SystemExit(0)
+if tags:
+    rows = [row for row in rows
+            if not isinstance(row.get("run_id"), str) or row["run_id"].endswith("-" + tags[0])]
+else:
+    rows = rows[-1:]
+print(json.dumps(rows))
+PY
+export FAKE_LEDGER_READ="$TMP/fake_ledger_read.py"
 
 cat >"$TMP/bin/docker" <<'SH'
 #!/usr/bin/env bash

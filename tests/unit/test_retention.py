@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 from dataclasses import replace
@@ -81,7 +82,11 @@ def _review_evidence(directory, *, image=IMAGE, **updates):
     path = directory / "signed-review-validation.json"
     path.write_text(json.dumps({
         "validated": True, "decision": "GO", "image_digest": image,
-        "run_id": "first-run-fixture", **updates,
+        "run_id": "first-run-fixture",
+        "report_uri": "gs://report-bucket/reports/fixture-project/first-run-fixture.md",
+        "parity_run_id": "parity-1234567890-2026-09-17", "reviewer": "operator@example.test",
+        "reviewed_at": "2026-09-18T12:00:00+00:00", "recorded_run_started_at": "2026-09-18T10:00:00+00:00",
+        "validated_at": "2026-09-18T12:01:00+00:00", **updates,
     }))
     return path
 
@@ -95,9 +100,12 @@ def _gates(directory, config, *, lease=None):
     directory = directory / "ladder-evidence"
     directory.mkdir(parents=True, exist_ok=True)
     store = {} if lease is None else {"lease.json": {"data": json.dumps(lease), "generation": 1}}
+    rehearsal = _rehearsal_evidence(directory, config)
     return {
         "digest": IMAGE,
-        "phase_88_record": str(_rehearsal_evidence(directory, config)),
+        "phase_88_record": str(rehearsal),
+        # The sha256 phase 88 printed for the record it finalized.
+        "phase_88_record_sha256": hashlib.sha256(rehearsal.read_bytes()).hexdigest(),
         "review_record": str(_review_evidence(directory)),
         "storage_client": FakeStorageClient(store),
     }
@@ -147,9 +155,10 @@ def test_expected_map_covers_all_partition_classes(
     partitions[_table("marts", "int_lag_prefix_campaign")] = ("marts", "click_date")
     partitions[_table("marts", "int_lag_prefix_asset_group")] = ("marts", "click_date")
     assert set(expected) == set(partitions)
-    # 8 raw fact tables, 6 marts tables, 5 reporting tables and the fixture
-    # (the 8 staged fact copies and the two copy marts are gone).
-    assert len([p for p in partitions.values() if p[1] == "date"]) == 20
+    # 8 raw fact tables, the breakdown coverage and the 5 breakdown tables,
+    # 11 marts tables, 10 reporting tables and the fixture (the 8 staged fact
+    # copies and the two copy marts are gone).
+    assert len([p for p in partitions.values() if p[1] == "date"]) == 36
     assert len([p for p in partitions.values() if p[1] == "click_date"]) == 10
     for table, (key, column) in partitions.items():
         expiring = key in {"raw", "marts"} and column in {"date", "click_date"}
@@ -602,7 +611,9 @@ def test_cli_preview_apply_and_incremental_confirmation(
     assert len([sql for sql in bq_client.queries if sql.startswith("ALTER")]) == 1
 
 
-def test_runtime_drift_after_sweep_is_read_only(monkeypatch, bq_client, storage_client):
+def test_runtime_drift_after_sweep_is_read_only(
+    monkeypatch, bq_client, storage_client, families_a_to_d_only,
+):
     from test_cli_modes import _runtime_harness
     from pmax_pack import loader, pipeline
     from pmax_pack import runner
@@ -898,6 +909,8 @@ def _apply_args(path, confirmed="91", **extra):
         str(_review_evidence(evidence)),
         "--phase-88-record",
         str(rehearsal),
+        "--phase-88-record-sha256",
+        hashlib.sha256(rehearsal.read_bytes()).hexdigest(),
     ]
     for key, value in extra.items():
         args.extend(["--" + key.replace("_", "-"), str(value)])
@@ -1291,6 +1304,40 @@ def test_phase88_evidence_required_in_both_modes(
     assert not bq_client.queries
 
 
+def test_the_cli_apply_needs_the_sha256_phase_88_printed_for_its_record(
+    config, bq_client, tmp_path, monkeypatch, caplog,
+):
+    _cli_dependencies(monkeypatch, config, bq_client)
+    args = _apply_args(tmp_path / "retention-fixture.json")
+    flag = args.index("--phase-88-record-sha256")
+    assert cli.main(args[:flag] + args[flag + 2:]) == 1
+    assert "names --phase-88-record-sha256" in caplog.text
+    caplog.clear()
+    assert cli.main(args[:flag + 1] + ["0" * 64] + args[flag + 2:]) == 1
+    assert "sha256 differs" in caplog.text
+    assert not bq_client.queries
+
+
+def test_the_cli_apply_checks_the_review_record_against_the_sha256_it_is_given(
+    retention, config, manifest, bq_client, tmp_path, monkeypatch, caplog,
+):
+    _cli_dependencies(monkeypatch, config, bq_client)
+    live = retention.expected_retention(config, manifest)
+    live[_table("marts", "mart_performance_campaign")] = 30
+    _seed_options(bq_client, live)
+    path = tmp_path / "retention-fixture.json"
+    args = _apply_args(path)
+    review = path.parent / "ladder-evidence" / "signed-review-validation.json"
+    assert args[args.index("--review-record") + 1] == str(review)
+    assert cli.main(args + ["--review-record-sha256", "0" * 64]) == 1
+    assert "sha256 differs" in caplog.text
+    assert not any(sql.startswith("ALTER TABLE") for sql in bq_client.queries)
+    assert not path.exists()
+    sha256 = hashlib.sha256(review.read_bytes()).hexdigest()
+    assert cli.main(args + ["--review-record-sha256", sha256]) == 0
+    assert any(sql.startswith("ALTER TABLE") for sql in bq_client.queries)
+
+
 @pytest.mark.parametrize("dataset", ["raw", "marts", "ops", "reporting"])
 def test_unknown_expiring_tables_reported_in_all_datasets(
     retention, config, manifest, dataset
@@ -1372,7 +1419,7 @@ def test_cli_preview_never_expire_fail_message(
 
 
 def test_equal_runtime_options_are_silent_end_to_end(
-    retention, config, manifest, bq_client, storage_client, monkeypatch
+    retention, config, manifest, bq_client, storage_client, monkeypatch, families_a_to_d_only,
 ):
     from pmax_pack import pipeline, runner, loader
     from test_cli_modes import _runtime_harness

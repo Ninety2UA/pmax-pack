@@ -2,7 +2,7 @@
 
 <img src="diagrams/section-looker.png" width="72" height="72" alt="A reporting window with a restricted reader boundary">
 
-Connect the report to the eight materialized tables in `pmax_reporting` using
+Connect the report to the materialized tables in `pmax_reporting` using
 the dedicated `pmax-looker` service account. The pack publishes a complete
 validated window before readers see it. Looker calculates ratios from
 additive measures at the chart's selected grain.
@@ -257,6 +257,199 @@ above. Legacy NULL counting rows require a separate historical comparison.
 |---|---|---|---|
 | `cohort_cpa` | `click_day_cost` | `cohorted_conversions` | `CASE WHEN SUM(cohorted_conversions) != 0 THEN SUM(click_day_cost) / SUM(cohorted_conversions) END` |
 | `cohort_roas` | `cohorted_value` | `click_day_cost` | `CASE WHEN SUM(click_day_cost) != 0 THEN SUM(cohorted_value) / SUM(click_day_cost) END` |
+
+### `pmax_reporting.placements`
+
+Date control: `date`. Grain: Campaign, network, placement type, placement,
+display name and target URL, for Performance Max campaigns.
+`cohort_counting` and `metric_basis` do not apply to this source.
+
+Google reports impressions only for placements, so this source has no CTR,
+CPA or ROAS: build them from `campaign_truth`. `SUM(impressions)` is valid
+over any of the dimensions. Google lists only part of a campaign's
+impressions by placement, so do not compare the sum with `campaign_truth`
+as a total. A row whose `placement` is NULL holds impressions Google
+reported without naming the placement; keep it, or label a chart that
+filters it out. `campaign_name` and `campaign_status` are the campaign's as
+of the day, and `attribute_provenance` says where they come from:
+`observed` from the day's own snapshot, `carried` from the latest earlier
+snapshot (a day the pack took no snapshot of the campaign),
+`inferred-removed` from the snapshot that records the campaign gone,
+`assumed-current` for a day before the pack's first snapshot of the
+campaign, which takes that first snapshot, and `unavailable`, with no name
+or status, when no snapshot holds the campaign. The five breakdown reports
+(placements, search terms, countries, products and product groups) use these
+labels; the existing performance tables still label a carried snapshot
+`observed`.
+The table keeps campaigns of every status: filter `campaign_status =
+'ENABLED'` for enabled campaigns only. An empty table with the run report
+note "the source returned no rows" means Google listed no placement in the
+window.
+
+### `pmax_reporting.search_terms`
+
+Date control: `date`. Grain: Campaign, network and search term, for
+Performance Max campaigns; retain `account_id` and `currency_code` when
+rolling up. `cohort_counting` and `metric_basis` do not apply to this source.
+
+| Field | Numerator | Denominator | Formula after aggregation |
+|---|---|---|---|
+| `ctr` | `clicks` | `impressions` | `CASE WHEN SUM(impressions) != 0 THEN SUM(clicks) / SUM(impressions) END` |
+| `cpa` | `cost` | `conversions` | `CASE WHEN SUM(conversions) != 0 THEN SUM(cost) / SUM(conversions) END` |
+| `roas` | `conversions_value` | `cost` | `CASE WHEN SUM(cost) != 0 THEN SUM(conversions_value) / SUM(cost) END` |
+
+Google lists only part of the searches behind a campaign, so the terms of a
+campaign usually add up to less than its cost and conversions. To show the
+covered share, put `search_terms` beside `campaign_truth` in a blend joined
+on `date`, `account_id`, `campaign_id` and `ad_network_type`, and divide
+`SUM(cost)` of the terms by `SUM(cost)` of `campaign_truth`; never add the two
+sources. No row stands for the searches Google does not list. Terms keep the
+case and spacing Google returned, so `Red Shoes` and `red shoes` are two
+rows. A measure Google did not report is NULL, not 0. `campaign_name` and
+`campaign_status` follow the rule of `placements`. A run whose terms cost more
+than the campaign on a day and network warns in the run report and still
+publishes: Google documents no bound between the two reports.
+
+### `pmax_reporting.countries`
+
+Date control: `date`. Grain: Campaign, network, user country and
+`location_targeted`, for Performance Max campaigns; retain `account_id` and
+`currency_code` when rolling up. `cohort_counting` and `metric_basis` do not
+apply to this source.
+
+| Field | Numerator | Denominator | Formula after aggregation |
+|---|---|---|---|
+| `ctr` | `clicks` | `impressions` | `CASE WHEN SUM(impressions) != 0 THEN SUM(clicks) / SUM(impressions) END` |
+| `cpa` | `cost` | `conversions` | `CASE WHEN SUM(conversions) != 0 THEN SUM(cost) / SUM(conversions) END` |
+| `roas` | `conversions_value` | `cost` | `CASE WHEN SUM(cost) != 0 THEN SUM(conversions_value) / SUM(cost) END` |
+
+Set `country_code` to the Country geo type for a geo chart. A user country
+can appear twice on a day: once with `location_targeted = true`, a country
+the campaign targets, and once with `false`, so filter on
+`location_targeted = false` to see the spend outside the targets. A row
+whose `country_criterion_id` or `location_targeted` is NULL holds measures
+Google reported without that value; it is neither country 0 nor untargeted.
+A row with an id and no `country_code` or `country_name` is a country
+Google's list did not name for that account on the run day. Google does not
+document that countries add up to the campaign total, so compare them with
+`campaign_truth` only as a share, never as a total. Campaign and currency
+follow `search_terms`.
+
+### `pmax_reporting.products`
+
+Date control: `date`. Grain: Campaign, network and product, for Performance
+Max campaigns; retain `account_id` and `currency_code` when rolling up.
+`cohort_counting` and `metric_basis` do not apply to this source.
+
+| Field | Numerator | Denominator | Formula after aggregation |
+|---|---|---|---|
+| `ctr` | `clicks` | `impressions` | `CASE WHEN SUM(impressions) != 0 THEN SUM(clicks) / SUM(impressions) END` |
+| `cpa` | `cost` | `conversions` | `CASE WHEN SUM(conversions) != 0 THEN SUM(cost) / SUM(conversions) END` |
+| `roas` | `conversions_value` | `cost` | `CASE WHEN SUM(cost) != 0 THEN SUM(conversions_value) / SUM(cost) END` |
+
+Not yet checked against a real retail account: the pack's account has no
+product feed, so this table was built and tested on invented rows only, and
+it stays empty for an account without a feed.
+
+A product is `product_merchant_id`, `product_channel`, `product_language`,
+`product_feed_label` and `product_item_id`, so one item id in two feeds or
+under two merchants is two rows. Title, brand and the five type levels are the
+values Google had when the ad was shown, so a product whose title changed
+during a day has a row per title; group by the item id and its four
+companions to count a product once. `product_item_id` is text and keeps its
+letters and leading zeros. `product_language` is Google's language constant
+as returned, not a language name. A product field Google left unset is NULL,
+and an empty brand stays empty.
+
+Google spreads the cost and conversions of an interaction with the ad as a
+whole evenly across the products in that ad, and gives a click on one product
+to that product; the pack keeps the values as Google reported them. Every
+product in an ad counts an impression and only product clicks count as
+clicks, so product impressions and clicks do not add up to the campaign's:
+never compare them with `campaign_truth`. Product cost and conversions do not
+exceed the campaign's, so compare them as a share. A run whose products cost
+more than the campaign on a day and network warns in the run report and still
+publishes. Before 2026-06-15 Google's product report did not hold every
+Performance Max network, so earlier days are lower. The view has no asset
+group: Google splits products by campaign only. Campaign and currency follow
+`search_terms`.
+
+### `pmax_reporting.product_groups`
+
+Date control: `date`. Grain: Campaign, asset group, network and leaf listing
+group of the Shopping source, for Performance Max campaigns; retain
+`account_id` and `currency_code` when rolling up. `cohort_counting` and
+`metric_basis` do not apply to this source.
+
+| Field | Numerator | Denominator | Formula after aggregation |
+|---|---|---|---|
+| `ctr` | `clicks` | `impressions` | `CASE WHEN SUM(impressions) != 0 THEN SUM(clicks) / SUM(impressions) END` |
+| `cpa` | `cost` | `conversions` | `CASE WHEN SUM(conversions) != 0 THEN SUM(cost) / SUM(conversions) END` |
+| `roas` | `conversions_value` | `cost` | `CASE WHEN SUM(cost) != 0 THEN SUM(conversions_value) / SUM(cost) END` |
+
+Not yet checked against a real retail account: the pack's account has no
+product feed, so this table was built and tested on invented rows only, and
+it stays empty for an account without a feed.
+
+Each row is a unit of a listing group tree, the node every product falls into
+exactly once, so the rows of an asset group add up without double counting.
+`listing_group_type` says whether the unit includes or excludes its products.
+Subdivisions, nodes Google returned without a type, and the units of the
+webpage and retail sources are not published: the run report counts them with
+their cost. An empty table with the run report note "the loaded rows hold no
+Shopping leaf" means rows were loaded for the published days but none of them
+is a published unit. `listing_group_path` lists the node's conditions from the top of
+the tree, such as `PRODUCT_BRAND: Acme > PRODUCT_TYPE LEVEL1: shoes`, with
+`everything else` for the node that takes the products no sibling names. A
+single-node tree publishes its root with an empty path and `is_root = true`.
+`listing_group_provenance` is `observed` when the path is the one of the
+day's snapshot, `carried` when it comes from the latest earlier snapshot
+(a day without its own snapshot, or a node removed after serving, which keeps
+the path of its last snapshot), `assumed-current` when the day comes before
+the node's first snapshot, and `unavailable`, with no path, when no snapshot
+holds the node. `asset_group_provenance` follows the same rule for the asset
+group name, and keeps `inferred-removed` for a group gone on a complete day.
+The campaign's `attribute_provenance` follows `search_terms`. A run whose product groups cost more than the
+campaign on a day and network warns in the run report and still publishes.
+Campaign and currency follow `search_terms`.
+
+### `pmax_reporting.asset_approvals`
+
+Date control: none; the table holds the asset links of the `as_of` snapshot
+only, every link and not only the disapproved ones. Grain: Asset link
+(campaign, asset group, `asset_id` and `field_type`). `cohort_counting` and
+`metric_basis` do not apply, and the table has no measures to add.
+
+Each of `primary_status`, `policy_approval_status` and `policy_review_status`
+has a `*_since` date and a `*_basis`. The date is the first day the pack
+stored the current value, not the day Google changed it. Read it with its
+basis: `change-observed`, `first-reported` and `link-first-seen` are exact
+to the daily snapshot; `coverage-start` and `after-gap` are lower bounds,
+since the pack could not see the day before; `not-collected` and
+`not-reported` have no date. Show the basis beside the date, or filter to
+the exact three, before reading a date as the day of a change.
+
+`policy_state` says what the policy columns rest on: `collected` (Google
+sent a policy summary), `not-reported` (the pack asked and Google sent
+none), `not-collected` (a snapshot from before the pack asked). Filter on
+`policy_state = 'collected'` before counting approved or disapproved links.
+A clean asset is `collected` with an empty `policy_topics_text` and a
+`policy_topic_count` of 0. `policy_topics_text` lists each topic with its
+type as `topic: type`; `primary_status_reasons_text` joins the reasons.
+A topic Google sent as empty text stays empty; an entry Google sent without
+a topic stops the nightly extraction instead of reading as an empty one.
+Campaign, asset group and asset text or name come from the same snapshot.
+`asset_text_or_name` is the asset's text, else its name. An asset without
+text has no label (NULL, never empty text) when its name is empty or Google
+did not send one: the extraction stores both cases as empty text, so the
+table cannot tell them apart.
+The table is built only when the links of the `as_of` snapshot come from the
+load the complete-day marker names, and so do the asset rows and asset group
+rows that give their text and names: a run whose links, assets or asset
+groups were reloaded without their customer and campaign rows stops at a
+HARD check instead of publishing a status or a label nobody verified.
+Policy statuses exist only from the first night the pack asked for them,
+so no link has a policy date before that night.
 
 ## Verify the connection before sharing
 

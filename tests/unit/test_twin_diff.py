@@ -74,6 +74,29 @@ def test_float_beyond_tolerance_is_a_change_with_its_sum(tmp_path):
     assert len(changed["examples"]) == 2
 
 
+def test_a_decimal_cost_compares_exactly(tmp_path):
+    """Two NUMERIC costs one millionth apart differ: the float tolerance is
+    for float columns, and money is compared as stored."""
+    result = _diff(tmp_path, [_row(cost="1000.000000")], [_row(cost="1000.000001")])
+    changed = result["tables"]["performance_campaign"]["changed_columns"]
+    assert changed["network_cost"]["rows"] == 1
+    assert result["identical"] is False
+
+
+def test_a_decimal_difference_is_printed_and_summed_exactly(tmp_path):
+    """Two large costs one micro apart: the examples keep every digit and the
+    difference is one micro, in the result and in the text."""
+    result = _diff(tmp_path, [_row(cost="123456789012.123456")], [_row(cost="123456789012.123457")])
+    changed = result["tables"]["performance_campaign"]["changed_columns"]["network_cost"]
+    assert changed["sum_diff"] == Decimal("0.000001")
+    (example,) = changed["examples"]
+    assert Decimal(example["a"]) == Decimal("123456789012.123456")
+    assert Decimal(example["b"]) == Decimal("123456789012.123457")
+    text = td.render_text(json.loads(json.dumps(result, default=td._plain)))
+    assert "sum of differences 0.000001" in text, text
+    assert "123456789012.123456" in text and "123456789012.123457" in text, text
+
+
 def test_tolerances_are_configurable(tmp_path):
     result = _diff(tmp_path, [_row(conv=1.0)], [_row(conv=1.0001)], rtol=1e-3)
     assert result["identical"] is True
@@ -289,7 +312,8 @@ def test_default_table_lists():
     assert td.PUBLISHED_TABLES == (
         "performance_campaign", "performance_asset_group", "performance_asset",
         "asset_performance", "campaign_truth", "cohort_campaign",
-        "cohort_asset_group", "cohort_asset",
+        "cohort_asset_group", "cohort_asset", "placements", "search_terms", "countries",
+        "products", "product_groups", "asset_approvals",
     )
     assert "mart_cohort_asset" in td.mart_tables()
     assert td.key_for("mart_cohort_campaign", ["click_date", "account_id", "campaign_id",
@@ -303,3 +327,38 @@ def test_snapshot_cli_needs_a_project(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("PMAX_CONFIG", raising=False)
     assert td.main(["snapshot", "--out", str(tmp_path / "s")]) == 2
     assert "project" in capsys.readouterr().err
+
+
+def test_the_breakdown_tables_and_their_marts_share_one_key():
+    """A snapshot of the fourteen tables is one command, and a breakdown mart
+    is compared on the key of the table it publishes."""
+    assert len(td.PUBLISHED_TABLES) == 14
+    assert all(table in td.KEYS for table in td.PUBLISHED_TABLES)
+    columns = ["date", "account_id", "campaign_id", "asset_group_id", "ad_network_type",
+               "listing_group_filter_id", "listing_group_type", "listing_source", "node_scope",
+               "cost"]
+    assert td.key_for("mart_product_group", columns) == td.key_for("product_groups", columns) == [
+        "date", "account_id", "campaign_id", "asset_group_id", "ad_network_type",
+        "listing_group_filter_id", "listing_group_type", "listing_source"]
+    assert {"mart_placement", "mart_search_term", "mart_country", "mart_product",
+            "mart_product_group", "mart_asset_approvals"} <= set(td.mart_tables())
+    assert td.key_for("mart_asset_approvals", ["snapshot_date", "account_id", "campaign_id",
+                                               "asset_group_id", "asset_id", "field_type"]) == [
+        "snapshot_date", "account_id", "campaign_id", "asset_group_id", "asset_id", "field_type"]
+
+
+def test_the_counts_in_help_and_docs_follow_the_code():
+    import re
+
+    words = {7: "seven", 8: "eight", 14: "fourteen"}
+    published = words[len(td.PUBLISHED_TABLES)]
+    snap = next(action for action in td.build_parser()._subparsers._group_actions[0].choices["snapshot"]._actions
+                if "--tables" in action.option_strings)
+    assert f"the {published} published tables" in snap.help
+    operations = (PRODUCT / "docs" / "operations.md").read_text()
+    assert f"`snapshot` copies the {published} published tables" in operations
+    views = words[len(list((PRODUCT / "src" / "pmax_pack" / "sql" / "views").glob("v_int_entities_*.sql")))]
+    model = " ".join((PRODUCT / "docs" / "data-model.md").read_text().split())
+    assert f"{views.capitalize()} internal helper views in" in model
+    assert f"The {views} `v_int_entities_*` helper views" in model
+    assert not re.search(r"\b(?:Seven|seven) (?:internal helper|`v_int_entities_\*` helper) views", model)

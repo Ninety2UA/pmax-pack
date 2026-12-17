@@ -355,6 +355,8 @@ def _seed_entity_marts(con: duckdb.DuckDBPyConnection) -> None:
         ("mart_entities_campaign_asset", "campaign_id BIGINT, "
                                          "asset_resource_name VARCHAR, field_type VARCHAR"),
         ("mart_entities_conversion_action", "conversion_action_id BIGINT"),
+        ("int_entities_listing_group_filter", "campaign_id BIGINT, asset_group_id BIGINT, "
+                                              "listing_group_filter_id BIGINT"),
     ):
         con.execute(
             f"CREATE TABLE {table} (snapshot_date DATE, account_id BIGINT, "
@@ -395,6 +397,19 @@ def test_family_coherence_uses_relative_tolerance_on_published_days() -> None:
         "INSERT INTO mart_entities_campaign VALUES "
         "(?, 1, 7, FALSE), (?, 1, 7, TRUE)", [_RUN_DAY, _RUN_DAY],
     )
+    assert _result(con, "assert_family_coherence") is False
+
+
+def test_family_coherence_refuses_a_listing_group_observed_and_removed_on_one_day() -> None:
+    con = duckdb.connect()
+    _seed_performance(con)
+    _seed_entity_marts(con)
+    con.execute("INSERT INTO int_entities_listing_group_filter VALUES "
+                "(?, 1, 7, 20, 300, FALSE), (?, 1, 7, 20, 300, TRUE)",
+                [_OLDER_PUBLISHED, _OLDER_PUBLISHED])
+    assert _result(con, "assert_family_coherence") is True
+    con.execute("INSERT INTO int_entities_listing_group_filter VALUES "
+                "(?, 1, 7, 20, 300, FALSE), (?, 1, 7, 20, 300, TRUE)", [_RUN_DAY, _RUN_DAY])
     assert _result(con, "assert_family_coherence") is False
 
 

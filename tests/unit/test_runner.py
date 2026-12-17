@@ -752,7 +752,7 @@ def test_pool_sizes_cover_the_widest_ready_set() -> None:
     from pmax_pack.schema import RAW_TABLES
 
     assert DEFAULT_MAX_WORKERS == 24
-    assert loader.POOL_SIZE == len(RAW_TABLES) == 17
+    assert loader.POOL_SIZE == len(RAW_TABLES) == 25
     assert loader._LOAD_POOL._max_workers == loader.POOL_SIZE
 
 
@@ -1217,9 +1217,15 @@ def test_ledger_failure_drains_submitted_jobs_before_borrowed_pool_returns(
 
 
 def test_raw_latest_keys_cover_every_raw_table_with_real_columns() -> None:
-    from pmax_pack.schema import RAW_LATEST_KEYS, RAW_TABLES
+    from pmax_pack.schema import (
+        BREAKDOWN_COVERAGE, BREAKDOWN_TABLES, RAW_LATEST_KEYS, RAW_TABLES,
+    )
 
-    assert set(RAW_LATEST_KEYS) == set(RAW_TABLES)
+    # The latest-per-key tables and the breakdown tables with their coverage
+    # split the raw tables between the two readers.
+    load_tables = {*BREAKDOWN_TABLES, BREAKDOWN_COVERAGE}
+    assert set(RAW_LATEST_KEYS) | load_tables == set(RAW_TABLES)
+    assert not set(RAW_LATEST_KEYS) & load_tables
     for table, key in RAW_LATEST_KEYS.items():
         columns = {field.name for field in RAW_TABLES[table].fields}
         assert {"run_id", "loaded_at"} <= columns, table
@@ -1497,6 +1503,93 @@ def test_finished_query_jobs_add_billed_bytes_and_child_jobs_per_stage(monkeypat
     assert (totals["bytes_billed"], totals["child_jobs"]) == (31457280, 3)
 
 
+def test_each_step_records_its_billed_bytes_against_its_byte_cap(monkeypatch):
+    """A step's jobs carry the prefix pmax_<run>_<step>_: their billed bytes
+    add up per step beside the step's cap, so the headroom of a capped step
+    can be read from the run report. A job with only the run prefix names
+    no step."""
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud import bigquery
+
+    from pmax_pack.report import _budget_lines
+    from pmax_pack.runner import InstrumentedClient, JobAccounting
+
+    class Done:
+        project, location, state, num_child_jobs = "fixture-project", "EU", "DONE", 0
+
+        def __init__(self, job_id, billed):
+            self.job_id, self.total_bytes_billed = job_id, billed
+
+        def result(self, *args, **kwargs):
+            return []
+
+    sdk_client = bigquery.Client(
+        project="fixture-project", credentials=AnonymousCredentials(), location="EU",
+    )
+    billed = iter([1073741824, 10485760, 5])
+    monkeypatch.setattr(sdk_client, "query",
+                        lambda sql, **kwargs: Done(f"job-{sql}", next(billed)))
+    accounting = JobAccounting("billing-run", "ci")
+    client = InstrumentedClient(sdk_client, accounting)
+    accounting.set_stage("build")
+    capped = bigquery.QueryJobConfig(maximum_bytes_billed=2147483648)
+    for sql, prefix in (("a", "pmax_billing-run_build_mart_asset_approvals_"),
+                        ("b", "pmax_billing-run_build_mart_asset_approvals_"),
+                        ("c", "pmax_billing-run_")):
+        client.query(sql, job_config=capped, job_id_prefix=prefix).result()
+    assert accounting.steps() == {"build_mart_asset_approvals": {
+        "bytes_billed": 1084227584, "jobs": 2, "cap": 2147483648}}
+    lines = _budget_lines({"step_billing": accounting.steps()})
+    assert "| Step | Bytes billed | Byte cap | Share of cap |" in lines
+    assert "| build_mart_asset_approvals | 1,084,227,584 | 2,147,483,648 | 50.5% |" in lines
+    assert "| Step | Bytes billed | Byte cap | Share of cap |" not in _budget_lines({})
+
+
+def test_billed_bytes_a_finished_job_does_not_report_stay_unavailable(monkeypatch):
+    """A done job without billed bytes is not a job that billed 0: its stage,
+    the totals and its step read unavailable, and the step has no share of
+    its cap. A job that reports 0 still counts 0."""
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud import bigquery
+
+    from pmax_pack.report import _budget_lines
+    from pmax_pack.runner import InstrumentedClient, JobAccounting
+
+    class Done:
+        project, location, state, num_child_jobs = "fixture-project", "EU", "DONE", 0
+
+        def __init__(self, job_id, billed):
+            self.job_id, self.total_bytes_billed = job_id, billed
+
+        def result(self, *args, **kwargs):
+            return []
+
+    sdk_client = bigquery.Client(
+        project="fixture-project", credentials=AnonymousCredentials(), location="EU",
+    )
+    billed = iter([None, 0])
+    monkeypatch.setattr(sdk_client, "query", lambda sql, **kwargs: Done(f"job-{sql}", next(billed)))
+    accounting = JobAccounting("billing-run", "ci")
+    client = InstrumentedClient(sdk_client, accounting)
+    capped = bigquery.QueryJobConfig(maximum_bytes_billed=2147483648)
+    accounting.set_stage("build")
+    client.query("a", job_config=capped, job_id_prefix="pmax_billing-run_build_mart_products_").result()
+    accounting.set_stage("validate")
+    client.query("b", job_config=capped, job_id_prefix="pmax_billing-run_validate_assert_x_").result()
+    assert accounting.snapshot("build")["bytes_billed"] is None
+    assert accounting.snapshot("build")["measured_jobs"] == 1
+    assert accounting.snapshot("validate")["bytes_billed"] == 0
+    assert accounting.snapshot()["bytes_billed"] is None
+    assert accounting.stages()["build"]["bytes_billed"] is None
+    steps = accounting.steps()
+    assert steps["build_mart_products"]["bytes_billed"] is None
+    assert steps["validate_assert_x"]["bytes_billed"] == 0
+    lines = _budget_lines({"bytes_billed": accounting.snapshot()["bytes_billed"], "step_billing": steps})
+    assert "| build_mart_products | unavailable | 2,147,483,648 | unavailable |" in lines
+    assert "| validate_assert_x | 0 | 2,147,483,648 | 0.0% |" in lines
+    assert any(line.startswith("- Bytes billed: unavailable") for line in lines)
+
+
 def test_budget_block_adds_billing_lines_and_keeps_every_existing_line():
     """Billing lines are additive: the lines of a budget without billing keys
     appear unchanged and in order once the keys are present."""
@@ -1669,3 +1762,16 @@ def test_single_statement_dry_run_sends_the_rendered_sql_unchanged(
     )
     assert client.queries == [sql]
     assert _params(client.job_configs[0]) == {"as_of": ctx.as_of, "run_id": ctx.run_id}
+
+
+def test_raw_latest_reads_only_the_columns_it_is_given():
+    from pmax_pack.runner import ManifestError, _raw_latest_reader
+
+    raw_latest = _raw_latest_reader("p", "pmax_raw", 92)
+    narrow = raw_latest("entities_asset_group_asset", "history", ["snapshot_date", "account_id"])
+    assert "SELECT snapshot_date, account_id, run_id AS source_run_id" in narrow
+    assert "*" not in narrow
+    assert "SELECT * EXCEPT (run_id)" in raw_latest("entities_asset_group_asset", "history")
+    for columns in (["snapshot_date", "no_such_column"], ["run_id"], []):
+        with pytest.raises(ManifestError, match="has no columns"):
+            raw_latest("entities_asset_group_asset", "history", columns)

@@ -263,3 +263,57 @@ def test_collectors_read_the_kept_marts_with_unchanged_results(monkeypatch):
     assert new_participation == old_participation
     assert new_details == old_details
     assert any("1111111111" in line for line in new_details["anomalies"])
+
+
+def _empty_breakdown_notes(coverage, mart_rows=()):
+    """The note each empty breakdown table gets from coverage rows of
+    (table_name, date, row_count) and product group mart rows of
+    (date, node_scope, listing_source)."""
+    connection = duckdb.connect()
+    connection.execute("CREATE TABLE breakdown_coverage (table_name VARCHAR, date DATE, row_count BIGINT)")
+    for row in coverage:
+        connection.execute("INSERT INTO breakdown_coverage VALUES (?, ?, ?)", list(row))
+    connection.execute("CREATE TABLE mart_product_group (date DATE, node_scope VARCHAR, listing_source VARCHAR)")
+    for row in mart_rows:
+        connection.execute("INSERT INTO mart_product_group VALUES (?, ?, ?)", list(row))
+    config = SimpleNamespace(deployment=SimpleNamespace(project="fixture-project"),
+                             datasets=SimpleNamespace(raw="pmax_raw", marts="pmax_marts"),
+                             reporting_window_days=90)
+    rows = [{"table_name": f"pmax_reporting.{name}", "row_count": 0}
+            for name in ("placements", "product_groups")]
+    rows += [{"table_name": "mart_placement", "row_count": 0}]
+    original = cli._query_rows
+    cli._query_rows = _duckdb_runner(connection)
+    try:
+        cli._explain_empty_breakdowns(object(), config, CTX, rows)
+    finally:
+        cli._query_rows = original
+    return {row["table_name"].rsplit(".", 1)[-1]: row.get("expectation_note") for row in rows}
+
+
+def test_an_empty_published_breakdown_reads_the_coverage_of_its_published_days():
+    # Coverage on the run day only: the marts are built from it, the
+    # published tables, which end the day before, were never loaded.
+    notes = _empty_breakdown_notes([("breakdown_placement", AS_OF, 4),
+                                    ("breakdown_product_group", AS_OF, 4)])
+    assert notes == {"placements": "not loaded: no coverage in the window",
+                     "product_groups": "not loaded: no coverage in the window",
+                     "mart_placement": None}
+    # Published days covered with no rows: the source returned none; the
+    # mart, whose run day holds rows, gets no note.
+    yesterday = AS_OF - timedelta(days=1)
+    notes = _empty_breakdown_notes([("breakdown_placement", yesterday, 0),
+                                    ("breakdown_placement", AS_OF, 3)])
+    assert notes["placements"] == "the source returned no rows"
+    assert notes["mart_placement"] is None
+
+
+def test_an_empty_product_groups_table_says_when_no_shopping_leaf_was_loaded():
+    yesterday = AS_OF - timedelta(days=1)
+    coverage = [("breakdown_product_group", yesterday, 3)]
+    notes = _empty_breakdown_notes(coverage, [(yesterday, "subdivision", "SHOPPING"),
+                                              (yesterday, "leaf", "WEBPAGE")])
+    assert notes["product_groups"] == "the loaded rows hold no Shopping leaf"
+    # A Shopping leaf in the mart leaves the empty table unexplained.
+    notes = _empty_breakdown_notes(coverage, [(yesterday, "leaf", "SHOPPING")])
+    assert notes["product_groups"] is None

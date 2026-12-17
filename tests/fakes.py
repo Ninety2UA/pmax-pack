@@ -331,6 +331,10 @@ class FakeBQClient:
     match google.cloud.bigquery.Client positionally. job_config is recorded
     so tests can pin maximum_bytes_billed and query parameters. A query
     answers `query_rows`, or the rows of the first marker its text contains.
+
+    The breakdown path is modelled too: a load job reports the rows it read,
+    the family E swap moves the coverage landing rows into `breakdown_coverage`,
+    and the night's coverage read is answered from them.
     """
 
     def __init__(self) -> None:
@@ -346,6 +350,8 @@ class FakeBQClient:
         self.extract_hangs: bool = False
         self.query_jobs: list[FakeQueryJob] = []
         self.calls: list[tuple[str, Any]] = []
+        self.coverage_landing: list[dict[str, Any]] = []
+        self.breakdown_coverage: list[dict[str, Any]] = []
 
     def insert_rows_json(
         self,
@@ -386,6 +392,22 @@ class FakeBQClient:
             if marker in query:
                 rows = list(marked)
                 break
+        if job_id_prefix and "_swap_family_e_" in job_id_prefix:
+            covered = {(row["table_name"], row["date"]) for row in self.coverage_landing}
+            self.breakdown_coverage = [
+                row for row in self.breakdown_coverage
+                if (row["table_name"], row["date"]) not in covered
+            ] + self.coverage_landing
+            self.coverage_landing = []
+        if "LOGICAL_AND(run_id = @run_id)" in query:
+            run_id = next(p.value for p in job_config.query_parameters if p.name == "run_id")
+            grouped: dict[tuple, list[str]] = {}
+            for row in self.breakdown_coverage:
+                key = (row["table_name"], row["account_id"], row["date"])
+                grouped.setdefault(key, []).append(row["run_id"])
+            rows = [{"table_name": t, "account_id": a, "date": d, "copies": len(runs),
+                     "this_run": all(run == run_id for run in runs)}
+                    for (t, a, d), runs in grouped.items()]
         job = FakeQueryJob(
             rows,
             hang=is_export and self.extract_hangs,
@@ -440,10 +462,13 @@ class FakeBQClient:
         self, file_obj: Any, destination: str, job_config: Any = None, **kwargs: Any,
     ) -> FakeQueryJob:
         """Consume the upload and model the job's result(timeout=...) surface."""
-        for _ in file_obj:
-            pass
+        rows = _jsonl_rows(file_obj)
         self.calls.append(("load_table_from_file", destination))
-        return FakeQueryJob([])
+        if "breakdown_coverage" in str(destination):
+            self.coverage_landing.extend(rows)
+        job = FakeQueryJob([])
+        job.output_rows = len(rows)
+        return job
 
     def create_table(
         self,
@@ -707,6 +732,146 @@ class SwapRunningBQ:
         self.data.pop(key, None)
 
 
+class TableKeepingBQ:
+    """A client that keeps tables and their rows in DuckDB and runs the
+    family E swap script there, its ASSERT statements included.
+
+    Each loaded row is inserted as the load job would append it; a load job
+    reports `output_rows` (or `report_rows`, when a test sets it). An ASSERT
+    is evaluated as `SELECT <condition>` and raises its message when false;
+    `CURRENT_DATE('UTC')` is `server_date`. `fail_statement` names the
+    1-based statement of a script that raises. A failure inside BEGIN ..
+    COMMIT rolls back. `delete_error` makes every drop raise.
+    """
+
+    def __init__(self) -> None:
+        self.connection = duckdb.connect(":memory:", config={"threads": 1})
+        self.datasets: set[str] = set()
+        self.tables: dict[str, Any] = {}
+        self.loads: list[dict[str, Any]] = []
+        self.queries: list[dict[str, Any]] = []
+        self.deleted: list[str] = []
+        self.server_date: date | None = None
+        self.fail_statement: int | None = None
+        self.report_rows: int | None = None
+        self.delete_error: Exception | None = None
+        self.load_hook: Any = None
+
+    @staticmethod
+    def _local(reference: str) -> str:
+        return str(reference).rsplit(".", 1)[-1]
+
+    def get_dataset(self, dataset_id: Any, **kwargs: Any) -> Any:
+        if str(dataset_id) not in self.datasets:
+            raise NotFound(str(dataset_id))
+        return object()
+
+    def create_dataset(self, dataset: Any, exists_ok: bool = False) -> Any:
+        project = getattr(dataset, "project", None)
+        name = getattr(dataset, "dataset_id", None)
+        self.datasets.add(f"{project}.{name}" if project and name else str(dataset))
+        return dataset
+
+    def get_table(self, table_id: Any, **kwargs: Any) -> Any:
+        if str(table_id) not in self.tables:
+            raise NotFound(str(table_id))
+        return self.tables[str(table_id)]
+
+    def create_table(self, table: Any, exists_ok: bool = False) -> Any:
+        reference = f"{table.project}.{table.dataset_id}.{table.table_id}"
+        if reference not in self.tables:
+            self.tables[reference] = table
+            harness.create_table_from_fields(self.connection, table.table_id, table.schema)
+        return self.tables[reference]
+
+    def rows(self, reference: str) -> list[dict[str, Any]]:
+        return harness.rows(self.connection, f'SELECT * FROM "{self._local(reference)}"')
+
+    def load_table_from_file(self, file_obj: Any, destination: Any, job_config: Any = None,
+                             **kwargs: Any) -> Any:
+        if self.load_hook is not None:
+            self.load_hook(str(destination))
+        rows = _jsonl_rows(file_obj)
+        self.loads.append({"destination": str(destination), "rows": rows,
+                           "job_config": job_config, "kwargs": kwargs})
+        fields = self.tables[str(destination)].schema
+        if rows:
+            placeholders = ", ".join("?" for _ in fields)
+            self.connection.executemany(
+                f'INSERT INTO "{self._local(destination)}" VALUES ({placeholders})',
+                [[row.get(field.name) for field in fields] for row in rows],
+            )
+        reported = len(rows) if self.report_rows is None else self.report_rows
+        return SimpleNamespace(result=lambda timeout=None: None, output_rows=reported)
+
+    def query(self, sql: str, job_config: Any = None, job_id_prefix: str | None = None,
+              **kwargs: Any) -> Any:
+        self.queries.append({"sql": sql, "job_config": job_config, "job_id_prefix": job_id_prefix})
+        client = self
+
+        class Job:
+            total_bytes_processed = 0
+            job_id = f"{job_id_prefix or 'job_'}fake"
+
+            def result(self, timeout: Any = None) -> list[dict[str, Any]]:
+                return client._run(sql, job_config)
+
+        return Job()
+
+    def _run(self, sql: str, job_config: Any) -> list[dict[str, Any]]:
+        params = {name: harness._Literal(text)
+                  for name, text in harness.job_parameters(job_config).items()}
+        statements = [part.strip() for part in re.split(r";\s*\n", sql) if part.strip()]
+        in_transaction = False
+        result: list[dict[str, Any]] = []
+        try:
+            for number, statement in enumerate(statements, start=1):
+                if self.fail_statement == number:
+                    raise duckdb.Error(f"injected failure of statement {number}")
+                assertion = re.match(r"ASSERT\s+(.*)\s+AS\s+'([^']*)';?$", statement,
+                                     flags=re.DOTALL)
+                if assertion:
+                    condition = assertion[1]
+                    if self.server_date is not None:
+                        condition = condition.replace(
+                            "CURRENT_DATE('UTC')", f"DATE '{self.server_date}'")
+                    (passed,) = self.connection.execute(
+                        harness.duckdb_sql(f"SELECT {condition}", params)).fetchone()
+                    if not passed:
+                        raise RuntimeError(assertion[2])
+                    continue
+                if statement.startswith("BEGIN"):
+                    self.connection.execute("BEGIN TRANSACTION")
+                    in_transaction = True
+                    continue
+                if statement.startswith("COMMIT"):
+                    self.connection.execute("COMMIT")
+                    in_transaction = False
+                    continue
+                for translated in harness.duckdb_statements(statement, params):
+                    cursor = self.connection.execute(translated)
+                    result = ([] if cursor.description is None else [
+                        dict(zip([item[0] for item in cursor.description], values))
+                        for values in cursor.fetchall()])
+        except Exception:
+            if in_transaction:
+                self.connection.execute("ROLLBACK")
+            raise
+        return result
+
+    def list_tables(self, dataset: str) -> list[Any]:
+        return [table for reference, table in self.tables.items()
+                if reference.startswith(f"{dataset}.")]
+
+    def delete_table(self, table: Any, not_found_ok: bool = False) -> None:
+        if self.delete_error is not None:
+            raise self.delete_error
+        reference = str(table)
+        self.deleted.append(reference)
+        if self.tables.pop(reference, None) is not None:
+            self.connection.execute(f'DROP TABLE IF EXISTS "{self._local(reference)}"')
+
+
 class CheckpointBQ(harness.DuckDBQueryClient):
     """The ledger's client over DuckDB: runs the checkpoint and stage SQL,
     including the reset transaction, against local load_checkpoints and
@@ -761,10 +926,23 @@ class CheckpointBQ(harness.DuckDBQueryClient):
 
 
 class FakeReport:
-    """A fetched Ads report: rows as dicts, or the same dicts as a list."""
+    """A fetched Ads report: rows as dicts, or the same dicts as a list, and,
+    as a gaarf report holds them, column names with one value list per row
+    when every row has the same columns in the same order (None otherwise:
+    the strict reader of a contracted or split query then refuses it)."""
 
     def __init__(self, rows: list[dict]):
         self._rows = rows
+
+    @property
+    def column_names(self) -> list[str] | None:
+        names = list(self._rows[0]) if self._rows else []
+        return names if all(list(row) == names for row in self._rows) else None
+
+    @property
+    def results(self) -> list[list] | None:
+        names = self.column_names
+        return None if names is None else [list(row.values()) for row in self._rows]
 
     def to_list(self, row_type: str = "list", **kwargs):
         if row_type == "dict":
@@ -773,6 +951,41 @@ class FakeReport:
 
 
 # --- Ledgers -----------------------------------------------------------------
+
+
+def full_answer_row(name: str, account: str, day: str) -> dict[str, Any]:
+    """One answer row of a query with every column it selects: the columns
+    of its raw tables but those the extractor writes, the unstored columns
+    with their required value, the account and the day; a column any of its
+    tables requires gets a stand-in, every other column is None."""
+    from pmax_pack import extract
+    from pmax_pack.schema import RAW_TABLES
+
+    tables = extract.query_tables(name)
+    fields = {f.name: f for table in tables for f in RAW_TABLES[table].fields}
+    required = {f.name for table in tables for f in RAW_TABLES[table].fields if f.mode == "REQUIRED"}
+    contract = extract.CONTRACTS.get(name)
+    if contract is not None:
+        snapshot = RAW_TABLES[tables[0]].partition_field == "snapshot_date"
+        skip = extract.contract_filled(contract, snapshot=snapshot)
+    else:
+        skip = {"run_id", "loaded_at", "query_hash", "snapshot_date",
+                extract.COLLECTED_MARKERS.get(name)}
+    row: dict[str, Any] = {}
+    for column, field in fields.items():
+        if column in skip:
+            continue
+        if column == "account_id":
+            row[column] = int(account)
+        elif field.field_type == "DATE":
+            row[column] = day
+        elif column in required:
+            row[column] = 1 if field.field_type in ("INT64", "INTEGER") else "x"
+        else:
+            row[column] = None
+    for column, required in (contract.unstored if contract is not None else ()):
+        row[column] = required
+    return row
 
 
 class ChunkLedger:

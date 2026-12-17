@@ -11,8 +11,8 @@ Two subcommands:
               differences (B minus A).
 
 Floats are never compared bit for bit: FLOAT64 sums move in the last bit
-between runs. A numeric pair is equal when |a - b| <= atol + rtol * max(|a|, |b|).
-Integers, text, dates and lists compare exactly; NULL equals NULL.
+between runs. A float pair is equal when |a - b| <= atol + rtol * max(|a|, |b|).
+Integers, NUMERIC money, text, dates and lists compare exactly; NULL equals NULL.
 
 Exit codes: 0 identical (or every difference inside --expect), 1 different,
 2 usage or input error.
@@ -52,6 +52,12 @@ PUBLISHED_TABLES = (
     "cohort_campaign",
     "cohort_asset_group",
     "cohort_asset",
+    "placements",
+    "search_terms",
+    "countries",
+    "products",
+    "product_groups",
+    "asset_approvals",
 )
 
 # The identifying columns of each published table. The reporting views group
@@ -63,6 +69,10 @@ _ASSET_KEY = ["date", "account_id", "campaign_id", "asset_group_id", "asset_id",
               "metric_basis", "ad_network_type", "conversion_action_id"]
 _COHORT_TAIL = ["ad_network_type", "metric_basis", "conversion_action_id", "cohort_day",
                 "is_window_rung", "cohort_counting"]
+_BREAKDOWN_KEY = ["date", "account_id", "campaign_id", "ad_network_type"]
+_PRODUCT_KEY = ["product_merchant_id", "product_channel", "product_language", "product_feed_label",
+                "product_item_id", "product_title", "product_brand", "product_type_l1",
+                "product_type_l2", "product_type_l3", "product_type_l4", "product_type_l5"]
 KEYS: dict[str, list[str]] = {
     "performance_campaign": _PERFORMANCE_KEY,
     "performance_asset_group": _PERFORMANCE_KEY[:3] + ["asset_group_id"] + _PERFORMANCE_KEY[3:],
@@ -73,7 +83,20 @@ KEYS: dict[str, list[str]] = {
     "cohort_asset_group": ["click_date", "account_id", "campaign_id", "asset_group_id"] + _COHORT_TAIL,
     "cohort_asset": ["click_date", "account_id", "campaign_id", "asset_group_id", "asset_id",
                      "field_type"] + _COHORT_TAIL,
+    # The breakdown reports: every returned dimension is part of the key.
+    "placements": _BREAKDOWN_KEY + ["placement_type", "placement", "display_name", "target_url"],
+    "search_terms": _BREAKDOWN_KEY + ["search_term"],
+    "countries": _BREAKDOWN_KEY + ["country_criterion_id", "location_targeted"],
+    "products": _BREAKDOWN_KEY + _PRODUCT_KEY,
+    "product_groups": ["date", "account_id", "campaign_id", "asset_group_id", "ad_network_type",
+                       "listing_group_filter_id", "listing_group_type", "listing_source"],
+    "asset_approvals": ["snapshot_date", "account_id", "campaign_id", "asset_group_id", "asset_id",
+                        "field_type"],
 }
+# The marts behind them, by the name the mart prefix leaves.
+KEYS.update({"placement": KEYS["placements"], "search_term": KEYS["search_terms"],
+             "country": KEYS["countries"], "product": KEYS["products"],
+             "product_group": KEYS["product_groups"]})
 DEFAULT_IGNORE = ("run_id",)
 DEFAULT_ATOL = 1e-9
 DEFAULT_RTOL = 1e-9
@@ -273,8 +296,11 @@ def _kind(data_type: str) -> str:
     upper = data_type.upper()
     if upper in _INTEGER_TYPES:
         return "integer"
-    if upper in _APPROX_TYPES or upper.startswith("DECIMAL"):
+    if upper in _APPROX_TYPES:
         return "approx"
+    if upper.startswith("DECIMAL"):
+        # Money is NUMERIC: two decimals are equal only when they are equal.
+        return "decimal"
     return "exact"
 
 
@@ -284,7 +310,9 @@ def _plain(value: Any) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
     if isinstance(value, Decimal):
-        return float(value)
+        # A NUMERIC keeps every digit: as a float, two costs one micro apart
+        # would print as the same number.
+        return str(value)
     if isinstance(value, (date, datetime, time)):
         return value.isoformat()
     if isinstance(value, (list, tuple)):
@@ -315,8 +343,9 @@ def _diff_table(
     }
     key = key_for(table, common, keys)
     if not key:
-        key = [c for c in common if c not in ignore and _kind(cols_a[c]) != "approx"
-               and _kind(cols_b[c]) != "approx"]
+        key = [c for c in common if c not in ignore
+               and _kind(cols_a[c]) not in ("approx", "decimal")
+               and _kind(cols_b[c]) not in ("approx", "decimal")]
     compared = [c for c in common if c not in key and c not in ignore]
     result["key"] = key
     q = _quote
@@ -354,7 +383,7 @@ def _diff_table(
     for c in compared:
         a, b = q("a_" + c), q("b_" + c)
         kinds = {_kind(cols_a[c]), _kind(cols_b[c])}
-        numeric = kinds <= {"integer", "approx"}
+        numeric = kinds <= {"integer", "approx", "decimal"}
         if numeric and "approx" in kinds:
             da, db = f"CAST({a} AS DOUBLE)", f"CAST({b} AS DOUBLE)"
             differs = (f"NOT (({a} IS NULL AND {b} IS NULL) OR ({a} IS NOT NULL AND {b} IS NOT NULL"
@@ -364,7 +393,13 @@ def _diff_table(
         else:
             differs = f"CAST({a} AS VARCHAR) IS DISTINCT FROM CAST({b} AS VARCHAR)"
         where = f"__in_a AND __in_b AND ({differs})"
-        if numeric:
+        # Without a float column the difference is summed exactly, as the
+        # columns are compared; with one, as a float.
+        exact = numeric and "approx" not in kinds
+        if exact:
+            rows, total = con.execute(
+                f"SELECT COUNT(*), SUM({b} - {a}) FROM __joined WHERE {where}").fetchone()
+        elif numeric:
             rows, total = con.execute(
                 f"SELECT COUNT(*), SUM(CAST({b} AS DOUBLE) - CAST({a} AS DOUBLE)) FROM __joined WHERE {where}"
             ).fetchone()
@@ -374,7 +409,10 @@ def _diff_table(
             continue
         entry: dict[str, Any] = {"rows": rows}
         ranking = [q("k_" + k) + " NULLS FIRST" for k in key] or ["1"]
-        if numeric:
+        if exact:
+            entry["sum_diff"] = total if total is not None else 0
+            ranking.insert(0, f"ABS(COALESCE({b}, 0) - COALESCE({a}, 0)) DESC")
+        elif numeric:
             entry["sum_diff"] = float(total or 0.0)
             ranking.insert(0, f"ABS(COALESCE(CAST({b} AS DOUBLE), 0) - COALESCE(CAST({a} AS DOUBLE), 0)) DESC")
         cursor = con.execute(
@@ -613,7 +651,7 @@ def build_parser() -> argparse.ArgumentParser:
     snap.add_argument("--twin", action="store_true",
                       help="default to the config's reporting_verify and marts_verify datasets")
     snap.add_argument("--with-marts", action="store_true", help="add the mart tables")
-    snap.add_argument("--tables", nargs="+", help="tables to copy (default: the eight published tables)")
+    snap.add_argument("--tables", nargs="+", help="tables to copy (default: the fourteen published tables)")
     diff = sub.add_parser("diff", help="compare two snapshots")
     diff.add_argument("a", help="snapshot folder or .duckdb file A (before)")
     diff.add_argument("b", help="snapshot folder or .duckdb file B (after)")

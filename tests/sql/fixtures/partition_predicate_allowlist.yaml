@@ -35,6 +35,33 @@ allowlist:
   build_int_performance_campaign:
     sources: [pmax_marts.v_int_entities_campaign, pmax_marts.v_int_entities_customer, pmax_marts.v_int_entities_conversion_action]
     reason: Entity joins select attributes from full snapshot history for each performance day.
+  build_mart_placement:
+    sources: [pmax_marts.v_int_entities_campaign]
+    reason: The campaign spine picks one snapshot per day and campaign from full snapshot history up to @as_of.
+  build_mart_search_term:
+    sources: [pmax_marts.v_int_entities_campaign, pmax_marts.v_int_entities_customer]
+    reason: The campaign and currency spines pick one snapshot per day and campaign or account from full snapshot history up to @as_of.
+  build_mart_country:
+    sources: [pmax_marts.v_int_entities_campaign, pmax_marts.v_int_entities_customer]
+    reason: The campaign and currency spines pick one snapshot per day and campaign or account from full snapshot history up to @as_of.
+  build_mart_product:
+    sources: [pmax_marts.v_int_entities_campaign, pmax_marts.v_int_entities_customer]
+    reason: The campaign and currency spines pick one snapshot per day and campaign or account from full snapshot history up to @as_of.
+  build_mart_product_group:
+    sources: [pmax_marts.v_int_entities_campaign, pmax_marts.v_int_entities_customer, pmax_marts.v_int_entities_asset_group, pmax_marts.v_int_entities_listing_group_filter]
+    reason: The campaign, currency, asset group and listing group spines pick one snapshot per day and entity from full snapshot history up to @as_of.
+  build_int_entities_listing_group_filter:
+    sources: [pmax_marts.int_complete_snapshot_days, pmax_raw.entities_listing_group_filter]
+    reason: int_complete_snapshot_days identifies complete snapshots and the first complete day after a node was last observed. The raw snapshot history up to the run day (an upper bound only) sets first-seen and last-seen.
+  v_int_entities_listing_group_filter:
+    sources: [pmax_marts.int_entities_listing_group_filter, pmax_marts.int_complete_snapshot_days]
+    reason: Full snapshot history determines listing group first-seen and last-seen bounds.
+  assert_breakdown_load_run:
+    sources: [pmax_marts.int_complete_snapshot_days]
+    reason: The newest complete snapshot day of an account is read through @as_of with no lower bound, so a marker older than the window still verifies the coverage run; the table holds one row per account and day.
+  build_mart_asset_approvals:
+    sources: [pmax_marts.int_complete_snapshot_days, pmax_raw.entities_asset_group_asset]
+    reason: The first day of each status's current value is found by walking the link snapshots and the complete days back from @as_of over the whole history.
   build_int_performance_asset_group:
     sources: [pmax_marts.v_int_entities_asset_group, pmax_marts.v_int_entities_customer, pmax_marts.v_int_entities_conversion_action]
     reason: Entity joins select attributes from full snapshot history for each performance day.

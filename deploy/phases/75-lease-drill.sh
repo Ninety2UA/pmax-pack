@@ -8,6 +8,10 @@ source "${BASH_SOURCE[0]%/*}/looker-probes.sh"
 # shellcheck disable=SC1091
 source "${BASH_SOURCE[0]%/*}/execution-poll.sh"
 
+# shellcheck source=release-proof.sh
+# shellcheck disable=SC1091
+source "${BASH_SOURCE[0]%/*}/release-proof.sh"
+
 LEASE_PHASE_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 LEASE_RUN_SUFFIX="$(date -u +%Y%m%d%H%M%S)-$RANDOM"
 OWNER_RUN_ID="ldo-$LEASE_RUN_SUFFIX"
@@ -21,6 +25,8 @@ EXECUTION_MAX_POLLS="${PMAX_EXECUTION_MAX_POLLS:-360}"
   die "PMAX_EXECUTION_POLL_SECONDS must be a non-negative integer"
 [[ "$EXECUTION_MAX_POLLS" =~ ^[1-9][0-9]*$ ]] || \
   die "PMAX_EXECUTION_MAX_POLLS must be a positive integer"
+# Each of the two waits has 6 hours of its own unless the operator set a poll variable.
+EXECUTION_POLL_DEADLINE="$(execution_poll_deadline 21600)"
 
 # Start the drill only on an idle ladder: Scheduler paused, no live lease,
 # every earlier execution complete.
@@ -61,14 +67,17 @@ if [[ "$PLAN" -eq 1 ]]; then
     --quiet
 else
   poll_execution "$OWNER_EXECUTION" "$EXECUTION_MAX_POLLS" \
-    "$EXECUTION_POLL_SECONDS" lease_poll_failure
+    "$EXECUTION_POLL_SECONDS" lease_poll_failure "$EXECUTION_POLL_DEADLINE"
   poll_execution "$CONTENDER_EXECUTION" "$EXECUTION_MAX_POLLS" \
-    "$EXECUTION_POLL_SECONDS" lease_poll_failure
+    "$EXECUTION_POLL_SECONDS" lease_poll_failure "$EXECUTION_POLL_DEADLINE"
 fi
 
+# The ledger reads start an hour before the drill's start by the operator's
+# clock, which may run ahead of the job's; the drill's suffix leaves out every
+# earlier run.
 BT=$'\x60'
 printf -v LEASE_SQL \
-  "WITH targeted_runs AS (SELECT run_id, status, event_ts FROM ${BT}%s.%s.runs${BT} WHERE event_ts >= TIMESTAMP(@phase_started_at) AND event = 'EXITED' AND (ENDS_WITH(run_id, @owner_run_id) OR ENDS_WITH(run_id, @contender_run_id)) QUALIFY ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY event_ts DESC) = 1), targeted_skips AS (SELECT DISTINCT run_id FROM ${BT}%s.%s.lease_events${BT} WHERE event_ts >= TIMESTAMP(@phase_started_at) AND event = 'SKIPPED' AND (ENDS_WITH(run_id, @owner_run_id) OR ENDS_WITH(run_id, @contender_run_id))) SELECT COUNTIF(targeted_runs.status = 'SUCCESS') AS success_runs, COUNTIF(targeted_runs.status = 'SKIPPED' AND targeted_skips.run_id IS NOT NULL) AS skipped_runs, COUNTIF(targeted_runs.status NOT IN ('SUCCESS', 'SKIPPED')) AS failed_runs, COUNT(*) AS matched_runs FROM targeted_runs LEFT JOIN targeted_skips USING (run_id)" \
+  "WITH targeted_runs AS (SELECT run_id, status, event_ts FROM ${BT}%s.%s.runs${BT} WHERE event_ts >= TIMESTAMP_SUB(TIMESTAMP(@phase_started_at), INTERVAL 1 HOUR) AND event = 'EXITED' AND (ENDS_WITH(run_id, @owner_run_id) OR ENDS_WITH(run_id, @contender_run_id)) QUALIFY ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY event_ts DESC) = 1), targeted_skips AS (SELECT DISTINCT run_id FROM ${BT}%s.%s.lease_events${BT} WHERE event_ts >= TIMESTAMP_SUB(TIMESTAMP(@phase_started_at), INTERVAL 1 HOUR) AND event = 'SKIPPED' AND (ENDS_WITH(run_id, @owner_run_id) OR ENDS_WITH(run_id, @contender_run_id))) SELECT COUNTIF(targeted_runs.status = 'SUCCESS') AS success_runs, COUNTIF(targeted_runs.status = 'SKIPPED' AND targeted_skips.run_id IS NOT NULL) AS skipped_runs, COUNTIF(targeted_runs.status NOT IN ('SUCCESS', 'SKIPPED')) AS failed_runs, COUNT(*) AS matched_runs FROM targeted_runs LEFT JOIN targeted_skips USING (run_id)" \
   "$PROJECT" "$DATASET_OPS" "$PROJECT" "$DATASET_OPS"
 
 if [[ "$PLAN" -eq 1 ]]; then
@@ -110,6 +119,8 @@ if (success_runs, skipped_runs, failed_runs, matched_runs) != (1, 1, 0, 2):
     )
 PY
 fi
+
+release_proof_after_lease_drill
 
 # Pass 1: positive control only, with no durable probe evidence.
 looker_probes precheck

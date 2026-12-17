@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fakes import FakeReport
 import yaml
 
 from pmax_pack import cli
@@ -733,6 +734,34 @@ def test_production_manifest_stage_mapping_is_pinned() -> None:
         "assert_cohort_reconciliation": "validate",
         "assert_required_tables_nonempty": "validate",
         "assert_serving_budget_has_cost": "validate",
+        "assert_breakdown_coverage": "validate",
+        "assert_breakdown_not_loaded": "validate",
+        "assert_breakdown_load_run": "validate",
+        "assert_asset_approvals_verified": "validate",
+        "mart_placement": "build",
+        "build_mart_placement": "build",
+        "assert_breakdown_reconciliation": "validate",
+        "placements": "publish",
+        "mart_search_term": "build",
+        "build_mart_search_term": "build",
+        "assert_breakdown_cost_bound": "validate",
+        "search_terms": "publish",
+        "mart_country": "build",
+        "build_mart_country": "build",
+        "countries": "publish",
+        "mart_product": "build",
+        "build_mart_product": "build",
+        "products": "publish",
+        "int_entities_listing_group_filter": "build",
+        "build_int_entities_listing_group_filter": "build",
+        "v_int_entities_listing_group_filter": "build",
+        "mart_product_group": "build",
+        "build_mart_product_group": "build",
+        "assert_product_group_not_published": "validate",
+        "product_groups": "publish",
+        "mart_asset_approvals": "build",
+        "build_mart_asset_approvals": "build",
+        "asset_approvals": "publish",
     }
 
 
@@ -945,14 +974,14 @@ def test_production_manifest_publish_succeeds_with_real_runner(
 
     class EmptyAdsFetcher:
         def fetch(self, query_text, *, customer_ids, args):
-            return []
+            return FakeReport([])
 
     deps = replace(deps, fetcher=EmptyAdsFetcher() if mode != "rebuild" else None)
     monkeypatch.setattr(cli, "_load_runtime_dependencies", lambda *a: deps)
     # Complete the shared fake client's loader surface, without replacing stages.
     monkeypatch.setattr(bq_client, "get_dataset", lambda dataset: object(), raising=False)
     manifest = load_manifest(cli._MANIFEST_PATH)
-    assert len(cli._manifest_stages(manifest)["publish"].steps) == 9
+    assert len(cli._manifest_stages(manifest)["publish"].steps) == 15
     render_ctx = replace(
         _ctx(), window_start=cli._transform_window_start(deps.config, _ctx().as_of, None),
     )
@@ -1013,9 +1042,9 @@ def test_production_manifest_publish_succeeds_with_real_runner(
     assert len(published) == 1
     detail = json.loads(published[0]["detail"])
     assert detail.pop("duration_seconds") >= 0
-    # A dry run checks the 16 statements of publish_reporting one by one
-    # (its BEGIN and COMMIT are left out) besides the 8 reporting ddl steps.
-    publish_jobs = 8 + 16 if dry_run else 9
+    # A dry run checks the 28 statements of publish_reporting one by one
+    # (its BEGIN and COMMIT are left out) besides the 14 reporting ddl steps.
+    publish_jobs = 14 + 28 if dry_run else 15
     assert detail.pop("query_jobs") == publish_jobs
     assert detail.pop("total_jobs") == publish_jobs
     for metric in (
@@ -1025,7 +1054,7 @@ def test_production_manifest_publish_succeeds_with_real_runner(
     ):
         assert detail.pop(metric) == 0
     assert detail == {
-        "steps": 9, "bytes_processed": 0,
+        "steps": 15, "bytes_processed": 0,
         "older_as_of": {
             "decision": "not evaluated (dry run)" if dry_run else "not_applicable",
             "allow_older_as_of": False,
@@ -1053,12 +1082,12 @@ def test_production_manifest_publish_succeeds_with_real_runner(
         publish_sql = sent(next(
             step for step in manifest.steps if step.name == "publish_reporting"
         ))
-        assert len(publish_sql) == 16
+        assert len(publish_sql) == 28
         published_jobs = [
             job_config for sql, job_config in zip(bq_client.queries, bq_client.job_configs)
             if sql in publish_sql
         ]
-        assert len(published_jobs) == 16
+        assert len(published_jobs) == 28
         assert all(job_config.dry_run is True for job_config in published_jobs)
         report = next(value["data"] for key, value in storage_client.store.items()
                       if key.endswith("-runtime-run.md"))
@@ -1889,7 +1918,8 @@ def test_reporting_freshness_is_qualified_and_uses_complete_click_days(
     expected_tables = {
         "performance_campaign", "performance_asset_group", "performance_asset",
         "campaign_truth", "asset_performance", "cohort_campaign",
-        "cohort_asset_group", "cohort_asset",
+        "cohort_asset_group", "cohort_asset", "placements", "search_terms", "countries",
+        "products", "product_groups", "asset_approvals",
     }
     assert set(reporting) == expected_tables
     assert len(seen) == 2
@@ -1904,7 +1934,13 @@ def test_reporting_freshness_is_qualified_and_uses_complete_click_days(
     assert parameters["reporting_end"] == ctx.as_of - timedelta(days=1)
     assert "window_start" not in parameters
     assert kwargs["config"] is config
+    assert parameters["as_of"] == ctx.as_of
     positive = min(day for day in cohort_days if day > 0)
+    # The approval table is the snapshot of the run day: read on as_of.
+    snapshot = reporting.pop("asset_approvals")
+    assert (f"FROM `fixture-project.{reporting_dataset}.asset_approvals` "
+            "WHERE snapshot_date BETWEEN @as_of AND @as_of") in sql
+    assert snapshot.expected_fresh_through == ctx.as_of
     for table, metric in reporting.items():
         field = "click_date" if table.startswith("cohort_") else "date"
         # The dataset and the partition bound of each read limit what BigQuery
@@ -1938,13 +1974,14 @@ def test_missing_reporting_freshness_keeps_marts_and_renders_info(monkeypatch, b
     monkeypatch.setattr(cli, "_query_rows", query_rows)
     metrics = cli._table_metrics(bq_client, config, _ctx())
     assert len(seen) == 2
-    assert len(metrics) == 9
+    assert len(metrics) == 1 + len(cli._REPORTING_FRESHNESS) + len(cli._REPORTING_SNAPSHOTS)
     assert metrics[0].table == "mart_performance_campaign"
     assert metrics[0].row_count == 12
     assert metrics[0].expectation_note is None
     reporting = metrics[1:]
     assert {item.table for item in reporting} == {
-        f"pmax_reporting.{table}" for table, _ in cli._REPORTING_FRESHNESS
+        f"pmax_reporting.{table}"
+        for table, _ in (*cli._REPORTING_FRESHNESS, *cli._REPORTING_SNAPSHOTS)
     }
     assert all(item.expectation_note == "not yet published" for item in reporting)
     source = cli._report_source(
@@ -2257,7 +2294,7 @@ def test_sigterm_mid_run_writes_failed_exit_and_drains_the_lease(
 
         class EmptyAdsFetcher:
             def fetch(self, query_text, *, customer_ids, args):
-                return []
+                return FakeReport([])
 
         deps = replace(deps, fetcher=EmptyAdsFetcher())
         monkeypatch.setattr(cli, "_load_runtime_dependencies", lambda *a: deps)
@@ -2378,7 +2415,7 @@ def test_sigterm_at_the_lease_release_leaves_a_successful_run_success(
 
     class EmptyAdsFetcher:
         def fetch(self, query_text, *, customer_ids, args):
-            return []
+            return FakeReport([])
 
     deps = replace(deps, fetcher=EmptyAdsFetcher())
     monkeypatch.setattr(cli, "_load_runtime_dependencies", lambda *a: deps)
@@ -2640,7 +2677,7 @@ def test_run_closes_a_stale_unfinished_run_under_the_lease(
 
 @pytest.mark.parametrize("rejected", [0, 2])
 def test_rejected_load_rows_reach_stage_detail_and_a_soft_report_line(
-    monkeypatch, bq_client, storage_client, rejected,
+    monkeypatch, bq_client, storage_client, rejected, families_a_to_d_only,
 ) -> None:
     """Rows the load refused are counted, never dropped silently."""
     import pmax_pack.pipeline as pipeline

@@ -29,6 +29,11 @@ REFERENCE_FILES = (
         f"{WHEEL_REFERENCE_ROOT}/bq_queries/{name}"
         for name in parity.GOOGLE_BQ_CHAIN
     }
+    # Pinned for the data-model mapping only; parity never reads them.
+    | {
+        f"{WHEEL_REFERENCE_ROOT}/mapping_only/google_ads_queries/pmax_placement_view.sql",
+        f"{WHEEL_REFERENCE_ROOT}/mapping_only/bq_queries/20-placements_view.sql",
+    }
 )
 
 

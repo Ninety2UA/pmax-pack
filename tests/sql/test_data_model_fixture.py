@@ -9,6 +9,7 @@ import sys
 from collections import defaultdict
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -995,7 +996,8 @@ def test_reporting_keeps_additive_measures_and_never_mixes_metric_families(
     inserts = [item for item in statements if isinstance(item, exp.Insert)]
     assert {item.this.find(exp.Table).name for item in inserts} == {
         name.removeprefix("v_") for name in RETIRED_VIEWS
-    }
+    } | {"placements", "search_terms", "countries", "products", "product_groups",
+         "asset_approvals"}
     for tree in inserts:
         assert not _ratio_nodes(tree), tree.sql()[:200]
         # No grouping; each published value is one mart column.
@@ -1015,15 +1017,21 @@ def test_ratio_views_are_retired_without_dangling_or_orphan_sql(
     """Retirement removes only the eight final views from the runnable graph."""
     # U7's 130 minus eight views, minus the 34 staging steps, minus
     # the two retired copy marts' ddl and build steps, plus seven ddl steps
-    # split out of the table scripts.
-    assert len(production_manifest.steps) == 91
+    # split out of the table scripts, plus the three breakdown coverage
+    # assertions, plus per breakdown report and for the asset approvals its
+    # mart (ddl and build) and its reporting table, the breakdown
+    # reconciliation and the cost bound, plus
+    # the listing group tree's int table (ddl and build) and view and the
+    # count of product group rows that are not published, plus the check that
+    # the asset links of the run day are verified.
+    assert len(production_manifest.steps) == 119
     names = {step.name for step in production_manifest.steps}
     assert not names.intersection(RETIRED_VIEWS)
     assert {step.name for step in production_manifest.steps if step.kind == "view"} == {
         "v_int_entities_campaign", "v_int_entities_asset_group",
         "v_int_entities_asset", "v_int_entities_asset_group_signal",
         "v_int_entities_campaign_asset", "v_int_entities_conversion_action",
-        "v_int_entities_customer",
+        "v_int_entities_customer", "v_int_entities_listing_group_filter",
     }
     assert len(toposort(production_manifest.steps)) == len(names)
     assert all(set(step.depends_on) <= names for step in production_manifest.steps)
@@ -1182,6 +1190,13 @@ ASSERTION_GRAINS: dict[str, list[tuple[str, str]]] = {
     "mart_bp_campaign": [("snapshot_date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT")],
     "mart_bp_asset_group": [("snapshot_date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT")],
     "mart_bp_extended": [("snapshot_date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT")],
+    "mart_placement": [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("ad_network_type", "VARCHAR"), ("placement_type", "VARCHAR"), ("placement", "VARCHAR"), ("display_name", "VARCHAR"), ("target_url", "VARCHAR")],
+    "mart_search_term": [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("ad_network_type", "VARCHAR"), ("search_term", "VARCHAR")],
+    "mart_country": [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("ad_network_type", "VARCHAR"), ("country_criterion_id", "BIGINT"), ("location_targeted", "BOOLEAN")],
+    "mart_product": [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("ad_network_type", "VARCHAR"), ("product_merchant_id", "BIGINT"), ("product_channel", "VARCHAR"), ("product_language", "VARCHAR"), ("product_feed_label", "VARCHAR"), ("product_item_id", "VARCHAR"), ("product_title", "VARCHAR"), ("product_brand", "VARCHAR"), ("product_type_l1", "VARCHAR"), ("product_type_l2", "VARCHAR"), ("product_type_l3", "VARCHAR"), ("product_type_l4", "VARCHAR"), ("product_type_l5", "VARCHAR")],
+    "mart_product_group": [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT"), ("ad_network_type", "VARCHAR"), ("listing_group_filter_id", "BIGINT"), ("listing_group_type", "VARCHAR"), ("listing_source", "VARCHAR")],
+    "mart_asset_approvals": [("snapshot_date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT"), ("asset_id", "BIGINT"), ("field_type", "VARCHAR")],
+    "int_entities_listing_group_filter": [("snapshot_date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT"), ("asset_group_id", "BIGINT"), ("listing_group_filter_id", "BIGINT")],
 }
 
 
@@ -1219,6 +1234,24 @@ def test_unique_assertion_rejects_duplicate_on_earlier_rebuilt_click_day(
             "detail": "duplicate published-mart grain groups",
         }
     ]
+
+
+def test_unique_assertion_rejects_a_listing_group_node_twice_in_one_snapshot(
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+) -> None:
+    """The product group mart keeps one row per node, so a node stored twice
+    in the night's listing group snapshot is checked where it is stored."""
+    config, ctx = render_inputs
+    connection = duckdb.connect()
+    for table, columns in ASSERTION_GRAINS.items():
+        _create_table(connection, table, columns)
+    node = (date(2026, 8, 25), 1, 2, 3, 4)
+    connection.executemany(
+        "INSERT INTO int_entities_listing_group_filter VALUES (?, ?, ?, ?, ?)", [node, node])
+    rendered = render(_step(production_manifest, "assert_unique_keys"), config, ctx)
+    result = _rows(connection, _duckdb_sql(rendered, as_of=date(2026, 8, 25)))
+    assert result[0]["passed"] is False and result[0]["observed"] == 1
 
 
 @pytest.mark.parametrize(
@@ -1313,6 +1346,13 @@ def test_assertions_cover_every_mart_and_have_correct_dependencies(
         "build_mart_bp_campaign",
         "build_mart_bp_asset_group",
         "build_mart_bp_extended",
+        "build_mart_placement",
+        "build_mart_search_term",
+        "build_mart_country",
+        "build_mart_product",
+        "build_mart_product_group",
+        "build_mart_asset_approvals",
+        "build_int_entities_listing_group_filter",
     }
     assert set(unique_step.depends_on) == expected_dependencies
 
@@ -1323,6 +1363,11 @@ def test_not_null_assertion_rejects_earlier_rebuilt_click_day(
 ) -> None:
     config, ctx = render_inputs
     connection = duckdb.connect()
+    for mart in ("mart_placement", "mart_search_term", "mart_country", "mart_product"):
+        _create_table(connection, mart,
+                      [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT")])
+    _create_table(connection, "mart_product_group", ASSERTION_GRAINS["mart_product_group"])
+    _create_table(connection, "mart_asset_approvals", ASSERTION_GRAINS["mart_asset_approvals"])
     _create_table(
         connection,
         "mart_performance_campaign",
@@ -1412,6 +1457,11 @@ def test_not_null_assertion_rejects_an_asset_row_without_an_asset_id(
 ) -> None:
     config, ctx = render_inputs
     connection = duckdb.connect()
+    for mart in ("mart_placement", "mart_search_term", "mart_country", "mart_product"):
+        _create_table(connection, mart,
+                      [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT")])
+    _create_table(connection, "mart_product_group", ASSERTION_GRAINS["mart_product_group"])
+    _create_table(connection, "mart_asset_approvals", ASSERTION_GRAINS["mart_asset_approvals"])
     keys = [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT")]
     _create_table(connection, "mart_performance_campaign",
                   keys + [("metric_basis", "VARCHAR")],
@@ -1427,6 +1477,40 @@ def test_not_null_assertion_rejects_an_asset_row_without_an_asset_id(
                       as_of=date(2026, 8, 25))
     assert _rows(connection, sql)[0]["passed"] is True
     connection.execute("UPDATE mart_performance_asset SET asset_id = NULL")
+    assert _rows(connection, sql)[0]["passed"] is False
+
+
+@pytest.mark.parametrize("mart", [
+    "mart_placement", "mart_search_term", "mart_country", "mart_product", "mart_product_group",
+])
+def test_not_null_assertion_rejects_a_breakdown_row_without_a_date(
+    mart: str,
+    production_manifest: Manifest,
+    render_inputs: tuple[SimpleNamespace, RunContext],
+) -> None:
+    """A row without a date lies outside every date range, so the check reads
+    it beside the window instead of filtering it away first."""
+    config, ctx = render_inputs
+    connection = duckdb.connect()
+    for name in ("mart_placement", "mart_search_term", "mart_country", "mart_product"):
+        _create_table(connection, name,
+                      [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT")])
+    _create_table(connection, "mart_product_group", ASSERTION_GRAINS["mart_product_group"])
+    _create_table(connection, "mart_asset_approvals", ASSERTION_GRAINS["mart_asset_approvals"])
+    keys = [("date", "DATE"), ("account_id", "BIGINT"), ("campaign_id", "BIGINT")]
+    _create_table(connection, "mart_performance_campaign", keys + [("metric_basis", "VARCHAR")])
+    _create_table(connection, "mart_performance_asset_group",
+                  keys + [("asset_group_id", "BIGINT"), ("metric_basis", "VARCHAR")])
+    _create_table(connection, "mart_performance_asset",
+                  keys + [("asset_group_id", "BIGINT"), ("asset_id", "BIGINT"),
+                          ("field_type", "VARCHAR"), ("metric_basis", "VARCHAR")])
+    columns = [row[0] for row in connection.execute(f"DESCRIBE {mart}").fetchall()]
+    values = {"date": None, "account_id": 1, "campaign_id": 7, "asset_group_id": 70}
+    connection.execute(
+        f"INSERT INTO {mart} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+        [values.get(column) for column in columns])
+    sql = _duckdb_sql(render(_step(production_manifest, "assert_not_null"), config, ctx),
+                      as_of=date(2026, 8, 25))
     assert _rows(connection, sql)[0]["passed"] is False
 
 
@@ -1530,24 +1614,38 @@ def test_documented_quota_measurement_uses_billed_bytes() -> None:
 
 
 def test_looker_recipes_match_canonical_formulas_and_counting_filters() -> None:
-    """The eight source recipes must agree with the canonical mapping."""
+    """The source recipes must agree with the canonical mapping; a report
+    table whose source reports no ratio inputs has a section and no recipe."""
     model = DOC_PATH.read_text(encoding="utf-8")
     looker = (PRODUCT_ROOT / "docs" / "looker.md").read_text(encoding="utf-8")
     mappings = re.findall(
-        r"^\| `pmax_reporting\.(\w+)` \| [^|]+ \| [^|]+ \| ([^|]+) \|$",
+        r"^\| `pmax_reporting\.(\w+)` \| [^|]+ \| ([^|]+) \| ([^|]+) \|$",
         model, re.MULTILINE,
     )
-    assert {table for table, _ in mappings} == {
+    without_recipes = {"placements", "asset_approvals"}
+    assert {table for table, _, _ in mappings} == {
         view.removeprefix("v_") for view in RETIRED_VIEWS
-    }
+    } | without_recipes | {"search_terms", "countries", "products", "product_groups"}
+    for table, fields, counting in mappings:
+        if table in without_recipes:
+            heading = f"### `pmax_reporting.{table}`"
+            assert looker.count(heading) == 1
+            section = looker.split(heading, 1)[1].split("\n##", 1)[0]
+            assert fields.strip().startswith("None")
+            assert "| Field |" not in section and "CASE" not in section
+            assert counting.strip() == "Not applicable"
+    mappings = [(table, counting) for table, _, counting in mappings
+                if table not in without_recipes]
     formulas: dict[str, dict[str, str]] = defaultdict(dict)
     for family, field, formula in re.findall(
-        r"^\| (Four performance tables|`campaign_truth`|Three cohort tables) "
+        r"^\| (Four performance tables|`campaign_truth` and breakdown tables with cost|"
+        r"Three cohort tables) "
         r"\| `(\w+)` \| `(CASE [^`]+)` \|$", model, re.MULTILINE,
     ):
         formulas[family][field] = formula
     assert {family: len(fields) for family, fields in formulas.items()} == {
-        "Four performance tables": 3, "`campaign_truth`": 3, "Three cohort tables": 2,
+        "Four performance tables": 3, "`campaign_truth` and breakdown tables with cost": 3,
+        "Three cohort tables": 2,
     }
     recipe_count = counting_count = 0
     for table, counting in mappings:
@@ -1559,7 +1657,9 @@ def test_looker_recipes_match_canonical_formulas_and_counting_filters() -> None:
             section, re.MULTILINE,
         )
         family = ("Three cohort tables" if table.startswith("cohort_") else
-                  "`campaign_truth`" if table == "campaign_truth" else
+                  "`campaign_truth` and breakdown tables with cost"
+                  if table in {"campaign_truth", "search_terms", "countries", "products",
+                               "product_groups"} else
                   "Four performance tables")
         assert len(actual_rows) == len(formulas[family]), table
         assert dict(actual_rows) == formulas[family], table
@@ -1573,7 +1673,7 @@ def test_looker_recipes_match_canonical_formulas_and_counting_filters() -> None:
         else:
             assert counting.strip() == "Not applicable"
             assert "Counting filter:" not in section
-    assert recipe_count == 21
+    assert recipe_count == 33
     assert counting_count == 3
 
 
@@ -1594,7 +1694,6 @@ def test_data_model_documents_grains_current_bounds_and_mapping_honesty() -> Non
         "summaryassets",
         "campaign_scores_union",
         "poor_assets_summary",
-        "placements_view",
         "assetssnapshots_",
         "campaignbpscore_",
     ):
@@ -1611,6 +1710,37 @@ def test_data_model_documents_grains_current_bounds_and_mapping_honesty() -> Non
         "intermediate; mapped without a separate output table |"
     ) in fork_table
     assert "primary-action" in doc
+
+
+MAPPING_ONLY = {
+    "google_ads_queries/pmax_placement_view.sql":
+        "a6bae23ddc4c69fdefc69d915a2cfbcc803ea9376f31c1340410bd8205d124f6",
+    "bq_queries/20-placements_view.sql":
+        "e70b75ee938d247e12de4fd8287d9ea51e21700bea159592df0ac8d384c71f7b",
+}
+
+
+def test_upstream_placements_map_to_the_placements_table_on_pinned_files() -> None:
+    """The mapping row rests on files pinned outside parity: each matches its
+    recorded hash, the pin records both, and the parity hash ignores them."""
+    from pmax_pack import parity
+
+    reference = PRODUCT_ROOT / "src" / "pmax_pack" / "reference" / "pmaximizer"
+    pin = (reference / "PIN.md").read_text(encoding="utf-8")
+    for name, digest in MAPPING_ONLY.items():
+        body = (reference / "mapping_only" / name).read_bytes()
+        assert hashlib.sha256(body).hexdigest() == digest
+        assert f"| `mapping_only/{name}` | `{digest}` |" in pin
+    fork_table = DOC_PATH.read_text(encoding="utf-8").split(
+        "## Current fork transformation mapping", 1)[1]
+    row = next(line for line in fork_table.splitlines()
+               if "`bq_queries/20-placements_view.sql`" in line)
+    assert "`google_ads_queries/pmax_placement_view.sql`" in row
+    assert "`pmax_reporting.placements`" in row
+    assert "Upstream 20" not in fork_table
+    assert "pmax_placement_view" not in parity.GOOGLE_GAQL_TABLES
+    assert not any("placements" in name for name in parity.GOOGLE_BQ_CHAIN)
+    parity.audit_reference_rewrites()
 
 
 SPLIT_TABLES = (
@@ -1844,12 +1974,33 @@ def test_split_scripts_preserve_pre_split_fixture_bytes(
     so reading raw through raw_latest is proven row for row identical. The
     cohort repair added primary_for_goal to int_entities_conversion_action:
     without that one column the rows still give the legacy digest.
+
+    Both digests were taken when the harness ran NUMERIC as DuckDB's bare
+    DECIMAL, which keeps three decimal places. The exact rows are pinned
+    first; with network_cost rounded to a thousandth they give both digests.
     """
     actual = _split_fixture_bytes(production_manifest, *render_inputs)
     assert hashlib.sha256(actual).hexdigest() == (
-        "ea509662a7ca4155a6b56851a22c895ea154f63169a33900af75a51424934524"
+        "e362b9b86b3f4d1ed8528a031c9ef6d29dfa4ee72c92357dde1dbce4b7eeb3ae"
     ), "pre-split row bytes changed"
     snapshots = json.loads(actual)
+    for snapshot in snapshots:
+        for table in ("int_performance_campaign", "int_performance_asset_group",
+                      "int_performance_asset"):
+            rounded = []
+            for row in snapshot[table]:
+                values = json.loads(row)
+                assert values["network_cost"] is None or len(values["network_cost"].split(".")[1]) == 9
+                if values["network_cost"] is not None:
+                    values["network_cost"] = str(Decimal(values["network_cost"]).quantize(
+                        Decimal("0.001"), rounding=ROUND_HALF_UP))
+                rounded.append(json.dumps(values, sort_keys=True, default=str))
+            snapshot[table] = sorted(rounded)
+    assert hashlib.sha256(
+        json.dumps(snapshots, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest() == (
+        "ea509662a7ca4155a6b56851a22c895ea154f63169a33900af75a51424934524"
+    ), "pre-split row bytes changed beyond the cost's decimal places"
     for snapshot in snapshots:
         rows = snapshot["int_entities_conversion_action"]
         assert all("primary_for_goal" in json.loads(row) for row in rows)

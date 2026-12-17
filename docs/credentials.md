@@ -68,9 +68,25 @@ with it, Google rejects the refresh token, and the nightly run fails.
 Source: [access levels](https://developers.google.com/google-ads/api/docs/api-policy/access-levels).
 Each search request counts as one operation however many rows it returns
 ([quotas](https://developers.google.com/google-ads/api/docs/best-practices/quotas)),
-and the day is a sliding 24 hours. The pack sends 16 queries for each allowlisted
-account per nightly run, plus the monthly chunks of an incremental history
-backfill.
+and the day is a sliding 24 hours.
+
+For each allowlisted account, a nightly run sends 18 queries once and fetches
+five breakdown reports over the reporting window plus the run day, `R + 1`
+days for `R = reporting_window_days`. Placements and search terms are fetched
+in 7-day chunks, one operation each; countries, products and product groups
+are one fetch each:
+
+```text
+operations per account and night = 18 + 2 * ceil((R + 1) / 7) + 3
+```
+
+With the default `R = 90` that is 18 + 2 * 13 + 3 = 47 operations per account.
+Explorer's 2,880 operations a day then cover 61 accounts, or 30 when a night
+runs twice, as it does when a Scheduler retry starts a second complete run.
+An incremental history backfill adds its monthly chunks on top. An upgrade
+fetches once in each of its five ladder invocations (twice on an `incremental`
+deployment), so spread the invocations over more than one day when the
+accounts would otherwise pass the ceiling.
 
 The consent screen comes in two kinds:
 
@@ -90,7 +106,8 @@ Three cases cover most installs:
 1. **You report on your own accounts.** A handful of people use the reports and
    the job makes a few hundred calls a day. Use Explorer with an Internal
    consent screen (External in production works too). This is the pack's
-   default; with three accounts it sends 48 operations a night.
+   default; with three accounts and a 90-day window it sends 141 operations a
+   night.
 2. **You need more than 2,880 operations a day, or a service Explorer blocks.**
    Apply for Basic. Brand verification comes first, and it needs an External
    consent screen in production, a public home page, a privacy policy, terms of
@@ -129,7 +146,7 @@ Keep every file below outside any repository.
    gcloud services enable googleads.googleapis.com --project=your-gcp-project-id
    ```
 
-   Phase 10 enables it again on every ladder pass.
+   Phase 10 enables it again on any ladder pass that finds it disabled.
 
 2. **Set up the Google Auth Platform.** Open **Menu > Google Auth platform >
    Branding**. If it says **Google Auth platform not configured yet**, click

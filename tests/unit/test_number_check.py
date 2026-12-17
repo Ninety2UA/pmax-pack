@@ -10,6 +10,7 @@ import json
 import re
 import sys
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -238,7 +239,167 @@ def _world() -> dict:
     # The raw settings snapshot: the converting action's 90-day window.
     world["campaign"]["settings"] = [{"snapshot_date": FIRST, "account_id": 1, "conversion_action_id": 5,
                                       "status": "ENABLED", "click_through_lookback_window_days": 90}]
+    world["breakdowns"] = _breakdowns()
     return world
+
+
+# ------------------------------------------------ the breakdown reports' rows
+#
+# Two days of the toy world with rows in every breakdown report: the raw rows
+# of one covered load, the published rows a reader of each report expects
+# from them (written out, not computed), and the snapshots their attributes
+# come from. Every other day of the coverage range is covered with no row.
+
+BD_RUN = "bd-run"
+BD_LOADED = datetime(2026, 3, 10, 2)
+BD_DAY_1 = date(2026, 3, 2)
+BD_DAY_2 = date(2026, 3, 5)
+BD_RAW = {"placements": "breakdown_placement", "search_terms": "breakdown_search_term",
+          "countries": "breakdown_country", "products": "breakdown_product",
+          "product_groups": "breakdown_product_group"}
+BD_TABLES = tuple(BD_RAW)
+# Coverage reaches back past the longest reporting window a test reads.
+BD_COVERED_DAYS = 120
+SEVEN = ("impressions", "clicks", "cost_micros", "conversions", "conversions_value", "all_conversions",
+         "all_conversions_value")
+LEAF_PARENT = "customers/1/assetGroupListingGroupFilters/100~6"
+BD_SNAPSHOTS = ("entities_listing_group_filter", "entities_geo_target_country", "entities_asset_group_asset")
+
+
+def _seven(impressions, clicks, cost_micros, conversions, value, all_conversions, all_value) -> dict:
+    return dict(zip(SEVEN, (impressions, clicks, cost_micros, conversions, value, all_conversions, all_value)))
+
+
+def _published_seven(impressions, clicks, cost, conversions, value, all_conversions, all_value) -> dict:
+    return {"impressions": impressions, "clicks": clicks, "cost": None if cost is None else Decimal(cost),
+            "conversions": conversions, "conversions_value": value, "all_conversions": all_conversions,
+            "all_conversions_value": all_value}
+
+
+def _breakdowns() -> dict:
+    on_1 = {"date": BD_DAY_1, "account_id": 1, "campaign_id": 10}
+    on_2 = {"date": BD_DAY_2, "account_id": 1, "campaign_id": 10, "ad_network_type": "SEARCH"}
+    product = {"product_merchant_id": 123, "product_channel": "ONLINE", "product_language": "de",
+               "product_feed_label": "DE", "product_item_id": "SKU-0042", "product_title": "Trail shoe",
+               "product_brand": "Acme", "product_type_l1": "Apparel", "product_type_l2": None,
+               "product_type_l3": None, "product_type_l4": None, "product_type_l5": None}
+    site = {"placement_type": "WEBSITE", "placement": "example.org", "display_name": "example.org",
+            "target_url": "https://example.org"}
+    video = {"placement_type": "YOUTUBE_VIDEO", "placement": None, "display_name": "A video", "target_url": None}
+    raw = {
+        # Two returned rows share every key: the report sums them.
+        "breakdown_placement": [
+            {**on_1, "ad_network_type": "CONTENT", **site, "placement_resource_name": "p/1", "impressions": 40},
+            {**on_1, "ad_network_type": "CONTENT", **site, "placement_resource_name": "p/2", "impressions": 2},
+            {**on_1, "ad_network_type": "CONTENT", **video, "placement_resource_name": None, "impressions": 7}],
+        "breakdown_search_term": [
+            {**on_1, "ad_network_type": "SEARCH", "search_term": "running shoes",
+             **_seven(30, 3, 1_234_567, 0.5, 12.25, 0.75, 15.0)},
+            {**on_1, "ad_network_type": "SEARCH", "search_term": "trail shoes",
+             **_seven(4, 0, 0, None, None, 0.0, 0.0)}],
+        "breakdown_country": [
+            {**on_2, "country_criterion_id": 2276, "location_targeted": True,
+             **_seven(50, 5, 2_000_000, 1.0, 20.0, 1.5, 30.0)}],
+        "breakdown_product": [{**on_2, **product, **_seven(20, 2, 1_500_000, 0.25, 5.0, 0.25, 5.0)}],
+        "breakdown_product_group": [
+            {**on_2, "asset_group_id": 100, "listing_group_filter_id": 7, "listing_group_type": "UNIT_INCLUDED",
+             "listing_source": "SHOPPING", **_seven(12, 1, 1_000_000, 0.5, 9.0, 0.5, 9.0)},
+            {**on_2, "asset_group_id": 100, "listing_group_filter_id": 6, "listing_group_type": "SUBDIVISION",
+             "listing_source": "SHOPPING", **_seven(30, 3, 3_000_000, 1.0, 18.0, 1.0, 18.0)},
+            {**on_2, "asset_group_id": 100, "listing_group_filter_id": 8, "listing_group_type": "UNIT_INCLUDED",
+             "listing_source": "WEBPAGE", **_seven(5, 1, 500_000, 0.0, 0.0, 0.0, 0.0)}],
+    }
+    # The campaign's name comes from a snapshot before either breakdown day:
+    # the five reports label it carried.
+    campaign = {"campaign_name": CAMPAIGN, "campaign_status": "ENABLED", "attribute_provenance": "carried"}
+    cost = {**campaign, "currency_code": "EUR"}
+    published = {
+        "placements": [
+            {**on_1, **campaign, "ad_network_type": "CONTENT", **site, "impressions": 42},
+            {**on_1, **campaign, "ad_network_type": "CONTENT", **video, "impressions": 7}],
+        "search_terms": [
+            {**on_1, **cost, "ad_network_type": "SEARCH", "search_term": "running shoes",
+             **_published_seven(30, 3, "1.234567", 0.5, 12.25, 0.75, 15.0)},
+            {**on_1, **cost, "ad_network_type": "SEARCH", "search_term": "trail shoes",
+             **_published_seven(4, 0, "0", None, None, 0.0, 0.0)}],
+        "countries": [
+            {**on_2, **cost, "country_criterion_id": 2276, "location_targeted": True, "country_code": "DE",
+             "country_name": "Germany", **_published_seven(50, 5, "2", 1.0, 20.0, 1.5, 30.0)}],
+        "products": [{**on_2, **cost, **product, **_published_seven(20, 2, "1.5", 0.25, 5.0, 0.25, 5.0)}],
+        # Only the unit of the Shopping source is published. Its name and path
+        # come from the snapshot of FIRST, an earlier day: they are carried.
+        "product_groups": [
+            {**on_2, **cost, "asset_group_id": 100, "listing_group_filter_id": 7,
+             "listing_group_type": "UNIT_INCLUDED", "listing_source": "SHOPPING",
+             "asset_group_name": "Shoes", "asset_group_provenance": "carried",
+             "listing_group_path": "PRODUCT_BRAND: Acme", "is_root": False,
+             "listing_group_provenance": "carried",
+             **_published_seven(12, 1, "1", 0.5, 9.0, 0.5, 9.0)}],
+        "asset_approvals": [],
+    }
+    brand = [{"position": 1, "dimension": "PRODUCT_BRAND", "value": "Acme", "level": None,
+              "attribute_index": None, "is_everything_else": False}]
+    tree = {"snapshot_date": FIRST, "account_id": 1, "campaign_id": 10, "asset_group_id": 100,
+            "run_id": f"entities-{FIRST:%m%d}", "loaded_at": datetime.combine(FIRST, datetime.min.time())}
+    snapshots = {
+        "entities_listing_group_filter": [
+            {**tree, "listing_group_filter_id": 6, "listing_group_type": "SUBDIVISION",
+             "listing_source": "SHOPPING", "parent_listing_group_filter": None, "path_dimensions": []},
+            {**tree, "listing_group_filter_id": 7, "listing_group_type": "UNIT_INCLUDED",
+             "listing_source": "SHOPPING", "parent_listing_group_filter": LEAF_PARENT, "path_dimensions": brand},
+            {**tree, "listing_group_filter_id": 8, "listing_group_type": "UNIT_INCLUDED",
+             "listing_source": "WEBPAGE", "parent_listing_group_filter": None, "path_dimensions": []}],
+        "entities_geo_target_country": [
+            {"snapshot_date": AS_OF, "account_id": 1, "country_criterion_id": 2276, "country_name": "Germany",
+             "country_code": "DE", "target_type": "Country", "status": "ENABLED", "run_id": "entities-0310",
+             "loaded_at": datetime(2026, 3, 10, 1)}],
+        "entities_asset_group_asset": [],
+        "entities_asset_group": [{**tree, "asset_group_name": "Shoes"}],
+        "entities_asset": [],
+    }
+    return {"raw": raw, "published": published, "snapshots": snapshots, "accounts": [1]}
+
+
+def _no_breakdowns(accounts=(1,)) -> dict:
+    """No breakdown row anywhere: the published tables are empty and every
+    day is covered with a count of 0."""
+    return {"raw": {table: [] for table in BD_RAW.values()},
+            "published": {table: [] for table in (*BD_TABLES, "asset_approvals")},
+            "snapshots": {table: [] for table in BD_SNAPSHOTS}, "accounts": list(accounts)}
+
+
+def _add_breakdowns(con, breakdowns: dict, *, raw: str, reporting: str, as_of: date, run_id: str) -> None:
+    """The six published tables as the reporting DDL defines them, the raw
+    breakdown tables, snapshots and coverage as the raw specs define them."""
+    from pmax_pack.schema import BREAKDOWN_COVERAGE, RAW_TABLES
+    from sql import harness
+
+    def create(schema: str, table: str, columns: list[tuple[str, str]], rows: list[dict]) -> None:
+        con.execute(f'CREATE TABLE {schema}."{table}" ('
+                    + ", ".join(f'"{name}" {kind}' for name, kind in columns) + ")")
+        harness.insert_rows(con, f'{schema}."{table}"', [kind for _, kind in columns],
+                            [[row.get(name) for name, _ in columns] for row in rows])
+
+    for table, rows in breakdowns["published"].items():
+        ddl = (PRODUCT / "src" / "pmax_pack" / "sql" / "reporting" / f"{table}.sql").read_text()
+        columns = [(name, harness.DUCKDB_TYPES[kind])
+                   for kind, name in re.findall(r"CAST\(NULL AS (\w+)\) AS (\w+)", ddl)]
+        create(reporting, table, columns, [{**row, "as_of": as_of, "run_id": run_id} for row in rows])
+    for table, rows in [*breakdowns["raw"].items(), *breakdowns["snapshots"].items()]:
+        columns = [(f.name, harness.duckdb_type(f)) for f in RAW_TABLES[table].fields]
+        create(raw, table, columns, [{"run_id": BD_RUN, "loaded_at": BD_LOADED, "query_hash": "h", **row}
+                                     for row in rows])
+    counts = defaultdict(int)
+    for table, rows in breakdowns["raw"].items():
+        for row in rows:
+            counts[(table, row["account_id"], row["date"])] += 1
+    coverage = [{"table_name": table, "account_id": account, "date": as_of - timedelta(days=back),
+                 "row_count": counts[(table, account, as_of - timedelta(days=back))], "run_id": BD_RUN,
+                 "loaded_at": BD_LOADED, "query_hash": "h"}
+                for table in BD_RAW.values() for account in breakdowns["accounts"]
+                for back in range(1, BD_COVERED_DAYS + 1)]
+    create(raw, BREAKDOWN_COVERAGE, [(f.name, harness.duckdb_type(f)) for f in RAW_TABLES[BREAKDOWN_COVERAGE].fields],
+           coverage)
 
 
 RAW_TABLE = {"campaign": "volume_campaign", "asset_group": "volume_asset_group", "asset": "volume_asset"}
@@ -265,12 +426,13 @@ TYPES = {
 
 def _create(con, schema: str, table: str, rows: list[dict], columns: list[str] | None = None) -> None:
     columns = columns or list(rows[0])
-    ddl = ", ".join(f"{c} {TYPES.get(c, 'DOUBLE')}" for c in columns)
+    kinds = [TYPES.get(c, "DOUBLE") for c in columns]
+    ddl = ", ".join(f"{c} {kind}" for c, kind in zip(columns, kinds))
     con.execute(f"CREATE TABLE {schema}.{table} ({ddl})")
     if rows:
-        marks = ", ".join("?" for _ in columns)
-        con.executemany(f"INSERT INTO {schema}.{table} VALUES ({marks})",
-                        [[row.get(c) for c in columns] for row in rows])
+        from sql.harness import insert_rows
+
+        insert_rows(con, f"{schema}.{table}", kinds, [[row.get(c) for c in columns] for row in rows])
 
 
 # The run that published the hand-made world's tables.
@@ -283,7 +445,8 @@ def _build(world: dict) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect()
     con.execute("CREATE SCHEMA test_raw")
     con.execute("CREATE SCHEMA test_reporting")
-    for grain, parts in world.items():
+    for grain in ENTITIES:
+        parts = world[grain]
         _create(con, "test_raw", RAW_TABLE[grain], parts["raw"])
         perf = [{**row, "as_of": AS_OF, "run_id": TOY_RUN} for row in parts["perf"]]
         _create(con, "test_reporting", PERF_TABLE[grain], perf)
@@ -298,12 +461,13 @@ def _build(world: dict) -> duckdb.DuckDBPyConnection:
     days = sorted({row["snapshot_date"] for row in world["campaign"]["settings"]})
     _create(con, "test_raw", "entities_customer", [
         {"snapshot_date": day, "account_id": 1, "time_zone": "UTC", "run_id": f"entities-{day:%m%d}",
-         "loaded_at": datetime.combine(day, datetime.min.time())} for day in days],
-        ["snapshot_date", "account_id", "time_zone", "run_id", "loaded_at"])
+         "loaded_at": datetime.combine(day, datetime.min.time()), "currency_code": "EUR"} for day in days],
+        ["snapshot_date", "account_id", "time_zone", "run_id", "loaded_at", "currency_code"])
     _create(con, "test_raw", "entities_campaign", [
-        {"snapshot_date": day, "account_id": 1, "campaign_id": 10, "run_id": f"entities-{day:%m%d}",
-         "loaded_at": datetime.combine(day, datetime.min.time())} for day in days],
-        ["snapshot_date", "account_id", "campaign_id", "run_id", "loaded_at"])
+        {"snapshot_date": day, "account_id": 1, "campaign_id": 10, "campaign_name": CAMPAIGN, "status": "ENABLED",
+         "run_id": f"entities-{day:%m%d}", "loaded_at": datetime.combine(day, datetime.min.time())}
+        for day in days],
+        ["snapshot_date", "account_id", "campaign_id", "campaign_name", "status", "run_id", "loaded_at"])
     _create(con, "test_raw", "raw_observations", world["asset"]["observations"])
     # campaign_truth: the campaign NETWORK rows under their own column names;
     # asset_performance: the asset performance rows with their attributes.
@@ -318,6 +482,8 @@ def _build(world: dict) -> duckdb.DuckDBPyConnection:
              for row in world["asset"]["perf"]])
     _create(con, "test_raw", "conv_asset", [], ["date", *GRAIN_KEYS["asset"], "ad_network_type", "conversion_action",
                                                *ACTION_MEASURES, "run_id", "loaded_at"])
+    _add_breakdowns(con, world.get("breakdowns") or _no_breakdowns(), raw="test_raw", reporting="test_reporting",
+                    as_of=AS_OF, run_id=TOY_RUN)
     return con
 
 
@@ -353,7 +519,8 @@ def test_consistent_world_passes_every_raw_check(world):
     assert {name: r.status for name, r in results.items()} == {
         "raw_performance": "PASS", "spending_keys": "PASS", "cohort_cost": "PASS",
         "provenance": "PASS", "gads": "SKIP", "cohort_values": "PASS",
-        "published_as_of": "PASS",
+        "published_as_of": "PASS", "breakdown_coverage": "PASS", "breakdown_tables": "PASS",
+        "breakdown_cost_bound": "PASS", "asset_approvals": "PASS",
     }
     window = results["raw_performance"].data["window"]
     assert window == {"start": "2026-03-01", "end": "2026-03-09", "as_of": "2026-03-10"}
@@ -718,7 +885,7 @@ def _publish_performance(connection, config, ctx, params: dict) -> None:
     queries. The world's performance rows lack descriptive columns (names,
     statuses, asset attributes); the mart views add them as typed NULLs."""
     import harness
-    from sqlglot import exp, parse_one
+    from sqlglot import exp
 
     from pmax_pack.runner import load_manifest
 
@@ -734,7 +901,7 @@ def _publish_performance(connection, config, ctx, params: dict) -> None:
         ddl = (PRODUCT / "src" / "pmax_pack" / "sql" / "reporting" / f"{table}.sql").read_text()
         types = {name: harness.DUCKDB_TYPES.get(kind, "VARCHAR")
                  for kind, name in re.findall(r"CAST\(NULL AS (\w+)\) AS (\w+)", ddl)}
-        for column in parse_one(query, read="bigquery").find_all(exp.Column):
+        for column in harness.parse_one_bigquery(query).find_all(exp.Column):
             kind = "VARCHAR[]" if column.name == "asset_primary_status_reasons" else types.get(column.name, "VARCHAR")
             needed[grain].setdefault(column.name, kind)
     for grain, columns in needed.items():
@@ -769,10 +936,20 @@ def _full_world(spend_days, mutate: str | None = None, *, reporting_window_days:
     for table in ("stages", "first_snapshot"):
         connection.execute(f'CREATE OR REPLACE VIEW ops."{table}" AS SELECT * FROM main."{table}"')
     _publish_performance(connection, config, ctx, {"as_of": spend_days.AS_OF, "run_id": "fixture-build"})
+    _publish_no_breakdowns(connection, spend_days.AS_OF)
     if mutate:
         for statement in mutate.split(";\n"):
             connection.execute(statement)
     return connection
+
+
+def _publish_no_breakdowns(connection, as_of: date) -> None:
+    """The six report tables of a world without breakdown rows: published
+    empty, every account of campaign_truth covered with a count of 0."""
+    accounts = [row[0] for row in connection.execute(
+        'SELECT DISTINCT account_id FROM reporting."campaign_truth" ORDER BY account_id').fetchall()]
+    _add_breakdowns(connection, _no_breakdowns(accounts), raw="raw", reporting="reporting", as_of=as_of,
+                    run_id="fixture-build")
 
 
 def _full_checks(spend_days, *checks: str, mutate: str | None = None, ops: bool = True,
@@ -913,6 +1090,15 @@ class _RecordingClient:
 
         return Job()
 
+    def get_table(self, reference: str):
+        from google.api_core.exceptions import NotFound
+
+        project, dataset, table = reference.split(".")
+        assert project == PROJECT, reference
+        if not nc.DuckDBSource(self.connection).has_table(dataset, table):
+            raise NotFound(reference)
+        return reference
+
 
 def _bigquery_main(world, monkeypatch, *extra: str) -> tuple[int, _RecordingClient]:
     con = _build(world)
@@ -951,6 +1137,9 @@ def test_raw_as_of_reads_every_raw_and_ops_table_at_that_moment(world, monkeypat
     assert {("test_raw", t) for t in ("volume_campaign", "lag_campaign", "conv_campaign",
                                       "conv_asset_group", "raw_observations")} <= read
     assert {("test_ops", "stages"), ("test_ops", "first_snapshot")} <= read
+    # The breakdown checks read the covered load and the snapshots as of the same moment.
+    assert {("test_raw", t) for t in (*BD_RAW.values(), "breakdown_coverage", *BD_SNAPSHOTS,
+                                      "entities_asset_group", "entities_asset")} <= read
     for dataset, table, clause in references:
         if dataset in ("test_raw", "test_ops"):
             assert clause == AS_OF_CLAUSE, (dataset, table)
@@ -978,7 +1167,10 @@ def test_without_raw_as_of_no_table_is_read_in_the_past(world, monkeypatch, caps
 @pytest.mark.parametrize("value, message", [
     ("yesterday", "not an ISO 8601 timestamp"),
     ("2026-03-10T05:00:00", "names no offset"),
-    ((datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(), "is in the future"),
+    # A fixed id: the value comes from the clock, and every pytest worker must
+    # collect the same node ids.
+    pytest.param((datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(), "is in the future",
+                 id="now+1h-is in the future"),
 ])
 def test_raw_as_of_refuses_a_bad_value_before_any_query(monkeypatch, capsys, value, message):
     def no_source(*args, **kwargs):
@@ -3336,6 +3528,7 @@ def _entity_world(spend_days, events: list[dict], *, ledger: bool = False, mutat
     for table in ("stages", "first_snapshot") + (("runs",) if ledger else ()):
         connection.execute(f'CREATE OR REPLACE VIEW ops."{table}" AS SELECT * FROM main."{table}"')
     _publish_performance(connection, config, ctx, {"as_of": spend_days.AS_OF, "run_id": "fixture-build"})
+    _publish_no_breakdowns(connection, spend_days.AS_OF)
     if ledger:
         # The run that published the world: a nightly run as of the day.
         connection.execute("INSERT INTO main.runs VALUES ('fixture-build', 'EXITED', 'run', 'SUCCESS', ?, ?, ?)",
@@ -3794,3 +3987,805 @@ def test_a_zero_cost_key_whose_flagged_action_carries_nothing_on_primary_is_neve
     assert result.status == "FAIL"
     lag_rows = {d["cell"] for d in result.data["differences"] if d["metric"] == "lag rows"}
     assert len(lag_rows) == 5, result.lines
+
+
+
+# ------------------------------------------------------- the breakdown reports
+
+
+def _bd(world, *checks: str, mutate: Iterable[str] = (), reporting_window_days: int = 9, **kwargs) -> dict:
+    con = _build(world)
+    for statement in mutate:
+        con.execute(statement)
+    results = nc.run_checks(nc.DuckDBSource(con), DATASETS, ages=AGES, checks=checks or TOY_CHECKS,
+                            reporting_window_days=reporting_window_days, **kwargs)
+    return {r.name: r for r in results}
+
+
+def _failures(result) -> dict[str, int]:
+    if result.name == "breakdown_tables":
+        return {f"{table}: {kind}": count for table, entry in result.data["tables"].items()
+                for kind, count in entry.get("failures", {}).items()}
+    return dict(result.data["failures"])
+
+
+def test_the_breakdown_world_passes_every_check_on_the_default_window(world):
+    results = _bd(world, reporting_window_days=90)
+    assert {name: r.status for name, r in results.items()} == {
+        **{name: "PASS" for name in TOY_CHECKS}, "gads": "SKIP"}
+    tables = results["breakdown_tables"].data["tables"]
+    assert {table: (entry["published"], entry["raw"]) for table, entry in tables.items()} == {
+        "placements": (2, 3), "search_terms": (2, 2), "countries": (1, 1), "products": (1, 1),
+        "product_groups": (1, 1)}
+    assert results["breakdown_coverage"].data["days"] == 90
+
+
+@pytest.mark.parametrize("table, change, where, kind", [
+    ("search_terms", "clicks = clicks + 1", "search_term = 'running shoes'", "clicks differs"),
+    ("placements", "impressions = impressions + 1", "placement IS NULL", "impressions differs"),
+    ("countries", "all_conversions_value = all_conversions_value + 1", "TRUE", "all_conversions_value differs"),
+    ("products", "conversions = conversions + 1", "TRUE", "conversions differs"),
+    ("search_terms", "cost = cost + 0.000001", "search_term = 'running shoes'", "cost differs"),
+    ("search_terms", "conversions = 0", "search_term = 'trail shoes'", "conversions differs"),
+    ("placements", "campaign_name = 'Another campaign'", "placement IS NULL", "campaign_name differs"),
+    ("countries", "country_code = 'AT'", "TRUE", "country_code differs"),
+    ("product_groups", "listing_group_path = 'PRODUCT_BRAND: everything else'", "TRUE",
+     "listing_group_path differs"),
+    ("product_groups", "is_root = TRUE", "TRUE", "is_root differs"),
+    ("products", "currency_code = 'USD'", "TRUE", "currency_code differs"),
+    ("search_terms", "currency_code = NULL", "search_term = 'trail shoes'", "currency_code differs"),
+    ("placements", "attribute_provenance = 'assumed-current'", "placement IS NULL",
+     "attribute_provenance differs"),
+    ("product_groups", "asset_group_name = 'Boots'", "TRUE", "asset_group_name differs"),
+    ("product_groups", "asset_group_provenance = 'unavailable'", "TRUE", "asset_group_provenance differs"),
+    ("product_groups", "listing_group_provenance = 'assumed-current'", "TRUE",
+     "listing_group_provenance differs"),
+], ids=["a count", "a count beside an empty placement", "a value", "a conversion count",
+        "cost one micro off", "0 for a NULL", "campaign name", "country code", "path", "root flag",
+        "currency", "currency emptied", "campaign provenance", "asset group name", "asset group provenance",
+        "node provenance"])
+def test_a_changed_published_cell_fails_and_names_the_table_and_the_key(world, table, change, where, kind):
+    result = _bd(world, "breakdown_tables",
+                 mutate=[f'UPDATE test_reporting."{table}" SET {change} WHERE {where}'])["breakdown_tables"]
+    assert result.status == "FAIL"
+    assert _failures(result) == {f"{table}: {kind}": 1}
+    assert any(line.strip().startswith("date=") and "account_id=1" in line for line in result.lines), result.lines
+
+
+def test_a_published_row_removed_or_without_a_raw_source_fails(world):
+    removed = _bd(world, "breakdown_tables", mutate=[
+        "DELETE FROM test_reporting.search_terms WHERE search_term = 'trail shoes'"])["breakdown_tables"]
+    assert _failures(removed) == {"search_terms: raw key missing from the table": 1}
+    added = _bd(world, "breakdown_tables", mutate=[
+        "INSERT INTO test_reporting.search_terms SELECT * REPLACE ('walking shoes' AS search_term)"
+        " FROM test_reporting.search_terms WHERE search_term = 'trail shoes'"])["breakdown_tables"]
+    assert _failures(added) == {"search_terms: published key without a covered raw row it may publish": 1}
+    twice = _bd(world, "breakdown_tables", mutate=[
+        "INSERT INTO test_reporting.countries SELECT * FROM test_reporting.countries"])["breakdown_tables"]
+    assert _failures(twice) == {"countries: published key repeated": 1}
+
+
+def test_an_empty_placement_is_a_key_of_its_own(world):
+    """The video row's placement is NULL in raw and published: the keys meet null-safe."""
+    result = _bd(world, "breakdown_tables", mutate=[
+        "UPDATE test_reporting.placements SET placement = '' WHERE placement IS NULL"])["breakdown_tables"]
+    assert _failures(result) == {"placements: raw key missing from the table": 1,
+                                 "placements: published key without a covered raw row it may publish": 1}
+
+
+def _asset_group_on(day: date, name: str = "Shoes") -> str:
+    return ("INSERT INTO test_raw.entities_asset_group (snapshot_date, account_id, campaign_id, asset_group_id,"
+            f" asset_group_name, run_id, loaded_at) VALUES (DATE '{day}', 1, 10, 100, '{name}',"
+            f" 'entities-{day:%m%d}', TIMESTAMP '{day} 00:00:00')")
+
+
+def _complete_day(day: date, currency: str = "EUR") -> list[str]:
+    """A complete snapshot day: its customer row and campaign 10 from one load."""
+    return [
+        f"INSERT INTO test_raw.entities_customer VALUES (DATE '{day}', 1, 'UTC', 'entities-{day:%m%d}',"
+        f" TIMESTAMP '{day} 00:00:00', '{currency}')",
+        f"INSERT INTO test_raw.entities_campaign VALUES (DATE '{day}', 1, 10, '{CAMPAIGN}', 'ENABLED',"
+        f" 'entities-{day:%m%d}', TIMESTAMP '{day} 00:00:00')"]
+
+
+def test_the_campaign_name_is_the_one_of_the_day(world):
+    """A later complete snapshot renames the campaign: the earlier day keeps
+    the old name, the later day takes the new one."""
+    renamed = date(2026, 3, 4)
+    snapshot = [
+        f"INSERT INTO test_raw.entities_customer VALUES (DATE '{renamed}', 1, 'UTC', 'entities-0304',"
+        f" TIMESTAMP '{renamed} 00:00:00', 'EUR')",
+        f"INSERT INTO test_raw.entities_campaign VALUES (DATE '{renamed}', 1, 10, 'Alpha renamed', 'PAUSED',"
+        f" 'entities-0304', TIMESTAMP '{renamed} 00:00:00')",
+        _asset_group_on(renamed)]
+    result = _bd(world, "breakdown_tables", mutate=snapshot)["breakdown_tables"]
+    assert _failures(result) == {f"{table}: {column} differs": 1 for table in ("countries", "products",
+                                                                                 "product_groups")
+                                 for column in ("campaign_name", "campaign_status")}
+    passed = _bd(world, "breakdown_tables", mutate=[*snapshot, *(
+        f"UPDATE test_reporting.{table} SET campaign_name = 'Alpha renamed', campaign_status = 'PAUSED'"
+        f" WHERE date >= DATE '{renamed}'" for table in BD_TABLES)])["breakdown_tables"]
+    assert passed.status == "PASS", passed.lines
+
+
+def test_a_campaign_gone_on_a_complete_day_reads_as_removed(world):
+    gone = date(2026, 3, 4)
+    removal = [
+        f"INSERT INTO test_raw.entities_customer VALUES (DATE '{gone}', 1, 'UTC', 'entities-0304',"
+        f" TIMESTAMP '{gone} 00:00:00', 'EUR')",
+        f"INSERT INTO test_raw.entities_campaign VALUES (DATE '{gone}', 1, 11, 'Other', 'ENABLED',"
+        f" 'entities-0304', TIMESTAMP '{gone} 00:00:00')"]
+    result = _bd(world, "breakdown_tables", mutate=removal)["breakdown_tables"]
+    assert result.status == "FAIL"
+    passed = _bd(world, "breakdown_tables", mutate=[*removal, *(
+        f"UPDATE test_reporting.{table} SET campaign_name = NULL, campaign_status = 'REMOVED',"
+        f" attribute_provenance = 'inferred-removed' WHERE date >= DATE '{gone}'" for table in BD_TABLES),
+        "UPDATE test_reporting.product_groups SET asset_group_name = NULL,"
+        f" asset_group_provenance = 'inferred-removed' WHERE date >= DATE '{gone}'"])["breakdown_tables"]
+    assert passed.status == "PASS", passed.lines
+
+
+def test_the_currency_is_the_one_of_the_day_and_never_one_after_as_of(world):
+    """The account changes currency on a complete day between the two breakdown
+    days: the later day takes the new currency. A snapshot after as_of is not
+    read, so it changes nothing."""
+    changed = date(2026, 3, 4)
+    snapshot = [*_complete_day(changed, "USD"), _asset_group_on(changed)]
+    result = _bd(world, "breakdown_tables", mutate=snapshot)["breakdown_tables"]
+    assert _failures(result) == {f"{table}: currency_code differs": 1
+                                 for table in ("countries", "products", "product_groups")}
+    passed = _bd(world, "breakdown_tables", mutate=[*snapshot, *(
+        f"UPDATE test_reporting.{table} SET currency_code = 'USD' WHERE date >= DATE '{changed}'"
+        for table in ("search_terms", "countries", "products", "product_groups"))])["breakdown_tables"]
+    assert passed.status == "PASS", passed.lines
+    later = AS_OF + timedelta(days=1)
+    after = _bd(world, "breakdown_tables",
+                mutate=[*_complete_day(later, "USD"), _asset_group_on(later)])["breakdown_tables"]
+    assert after.status == "PASS", after.lines
+
+
+def test_an_asset_group_first_seen_after_the_day_is_assumed_current(world):
+    """The asset group's only snapshot is of a day after the fact's day: its
+    name is taken from it, and the provenance says so."""
+    later = date(2026, 3, 7)
+    moved = [*_complete_day(later), "DELETE FROM test_raw.entities_asset_group", _asset_group_on(later, "Shoes")]
+    result = _bd(world, "breakdown_tables", mutate=moved)["breakdown_tables"]
+    assert _failures(result) == {"product_groups: asset_group_provenance differs": 1}
+    passed = _bd(world, "breakdown_tables", mutate=[
+        *moved, "UPDATE test_reporting.product_groups SET asset_group_provenance = 'assumed-current'"])
+    assert passed["breakdown_tables"].status == "PASS", passed["breakdown_tables"].lines
+    gone = _bd(world, "breakdown_tables", mutate=[
+        "DELETE FROM test_raw.entities_asset_group"])["breakdown_tables"]
+    assert _failures(gone) == {"product_groups: asset_group_name differs": 1,
+                               "product_groups: asset_group_provenance differs": 1}
+
+
+def test_a_missing_published_table_fails(world):
+    results = _bd(world, "published_as_of", "breakdown_tables",
+                  mutate=["DROP TABLE test_reporting.products"])
+    assert results["breakdown_tables"].status == "FAIL"
+    assert results["breakdown_tables"].data["tables"]["products"] == {"missing": True}
+    assert results["published_as_of"].data["failures"] == ["products: missing"]
+
+
+def test_the_published_window_on_bigquery_skips_a_table_that_does_not_exist():
+    """The window looks the published tables up, so a missing one is left
+    out instead of breaking the query before check 9 can report it."""
+    from google.api_core.exceptions import NotFound
+
+    queries = []
+
+    class Row(dict):
+        pass
+
+    class Client:
+        def query(self, sql, location=None):
+            queries.append(sql)
+            rows = [Row(first_day=FIRST, last_day=LAST, as_of=AS_OF)]
+            return type("Job", (), {"result": lambda self: rows})()
+
+        def get_table(self, ref):
+            if ref.endswith(".products"):
+                raise NotFound(ref)
+            return object()
+
+    source = nc.BigQuerySource("p", client=Client())
+    window = nc.published_window(source, nc.Datasets(raw="raw", reporting="rep"))
+    assert window == (FIRST, LAST, AS_OF)
+    assert len(queries) == 2
+    assert "rep.products`" not in queries[1] and "rep.placements`" in queries[1]
+
+
+def test_check_11_alone_fails_on_raw_rows_no_coverage_counts(world):
+    """Without check 10, check 11 still judges coverage: raw search rows whose
+    coverage is gone are not zero rows against zero."""
+    result = _bd(world, "breakdown_tables", mutate=[
+        "DELETE FROM test_raw.breakdown_coverage WHERE table_name = 'breakdown_search_term'",
+        "DELETE FROM test_reporting.search_terms"])["breakdown_tables"]
+    assert result.status == "FAIL"
+    assert _failures(result) == {
+        "search_terms: raw rows no coverage row of their run counts": 1,
+        "search_terms: coverage: no coverage": 9,
+        "search_terms: coverage: raw rows of another run than their coverage row": 1}
+
+
+def test_check_11_alone_fails_without_the_coverage_table(world):
+    result = _bd(world, "breakdown_tables",
+                 mutate=["DROP TABLE test_raw.breakdown_coverage"])["breakdown_tables"]
+    assert result.status == "FAIL"
+    assert any("breakdown_coverage: missing" in line for line in result.lines)
+
+
+def test_a_published_table_without_a_contracted_column_fails_even_when_it_is_empty(world):
+    result = _bd(world, "breakdown_tables", mutate=[
+        "DELETE FROM test_reporting.products",
+        "DELETE FROM test_raw.breakdown_product",
+        "UPDATE test_raw.breakdown_coverage SET row_count = 0 WHERE table_name = 'breakdown_product'",
+        "ALTER TABLE test_reporting.products DROP COLUMN product_brand"])["breakdown_tables"]
+    assert result.status == "FAIL"
+    assert _failures(result) == {"products: a contracted column cannot be read": 1}
+
+
+def test_a_missing_raw_table_fails_and_is_not_an_empty_one(world):
+    results = _bd(world, "breakdown_coverage", "breakdown_tables", "asset_approvals", mutate=[
+        "DELETE FROM test_reporting.products",
+        "UPDATE test_raw.breakdown_coverage SET row_count = 0 WHERE table_name = 'breakdown_product'",
+        "DROP TABLE test_raw.breakdown_product",
+        "DELETE FROM test_reporting.asset_approvals",
+        "DROP TABLE test_raw.entities_asset_group_asset"])
+    assert _failures(results["breakdown_coverage"]) == {"raw table missing": 1}
+    assert _failures(results["breakdown_tables"]) == {"products: raw table missing": 1}
+    approvals = results["asset_approvals"]
+    assert approvals.status == "FAIL"
+    assert approvals.lines == ["test_raw.entities_asset_group_asset: missing"]
+
+
+def test_an_empty_table_passes_only_when_its_coverage_counts_zero(world):
+    empty = ["DELETE FROM test_reporting.products", "DELETE FROM test_raw.breakdown_product"]
+    uncovered = _bd(world, "breakdown_coverage", "breakdown_tables", mutate=[
+        *empty, "DELETE FROM test_raw.breakdown_coverage WHERE table_name = 'breakdown_product'"])
+    assert uncovered["breakdown_coverage"].status == "FAIL"
+    assert _failures(uncovered["breakdown_coverage"]) == {"no coverage": 9}
+    assert uncovered["breakdown_tables"].status == "FAIL"
+    assert _failures(uncovered["breakdown_tables"]) == {"products: coverage: no coverage": 9}
+    still_counted = _bd(world, "breakdown_coverage", mutate=empty)["breakdown_coverage"]
+    assert _failures(still_counted) == {"raw count differs from the coverage count": 1}
+    still_counted_alone = _bd(world, "breakdown_tables", mutate=empty)["breakdown_tables"]
+    assert still_counted_alone.status == "FAIL"
+    assert _failures(still_counted_alone) == {
+        "products: coverage: raw count differs from the coverage count": 1}
+    zero = _bd(world, "breakdown_coverage", "breakdown_tables", mutate=[
+        *empty, "UPDATE test_raw.breakdown_coverage SET row_count = 0 WHERE table_name = 'breakdown_product'"])
+    assert {name: r.status for name, r in zero.items()} == {"breakdown_coverage": "PASS", "breakdown_tables": "PASS"}
+
+
+@pytest.mark.parametrize("mutate, kind", [
+    ([f"DELETE FROM test_raw.breakdown_coverage WHERE table_name = 'breakdown_country' AND date = DATE '{BD_DAY_1}'"],
+     "no coverage"),
+    (["UPDATE test_raw.breakdown_search_term SET run_id = 'bd-other' WHERE search_term = 'trail shoes'"],
+     "raw rows of another run than their coverage row"),
+    ([f"UPDATE test_raw.breakdown_coverage SET run_id = 'bd-other' WHERE table_name = 'breakdown_country'"
+      f" AND date = DATE '{BD_DAY_1}'"], "two coverage runs"),
+    (["INSERT INTO test_raw.breakdown_coverage SELECT * FROM test_raw.breakdown_coverage"
+      f" WHERE table_name = 'breakdown_product' AND date = DATE '{BD_DAY_1}'"], "second coverage row"),
+    ([f"UPDATE test_raw.breakdown_coverage SET row_count = 2 WHERE table_name = 'breakdown_country'"
+      f" AND date = DATE '{BD_DAY_2}'"], "raw count differs from the coverage count"),
+], ids=["four tables of five", "a raw row of another run", "two runs", "a second row", "another count"])
+def test_coverage_faults_fail(world, mutate, kind):
+    result = _bd(world, "breakdown_coverage", mutate=mutate)["breakdown_coverage"]
+    assert result.status == "FAIL"
+    assert kind in _failures(result), result.lines
+
+
+def test_every_expected_account_needs_coverage(world):
+    result = _bd(world, "breakdown_coverage", mutate=[
+        "INSERT INTO test_raw.entities_customer VALUES (DATE '2026-03-10', 2, 'UTC', 'entities-0310',"
+        " TIMESTAMP '2026-03-10 00:00:00', 'EUR')"])["breakdown_coverage"]
+    assert result.status == "FAIL"
+    assert result.data["accounts"] == ["1", "2"]
+    assert _failures(result) == {"no coverage": 9}
+    nobody = _bd(world, "breakdown_coverage", mutate=[
+        "DELETE FROM test_reporting.campaign_truth", "DELETE FROM test_raw.breakdown_coverage",
+        "DELETE FROM test_raw.breakdown_search_term", "DELETE FROM test_raw.breakdown_placement",
+        "DELETE FROM test_raw.breakdown_country", "DELETE FROM test_raw.breakdown_product",
+        "DELETE FROM test_raw.breakdown_product_group"])["breakdown_coverage"]
+    assert nobody.status == "FAIL"
+    assert _failures(nobody) == {"no expected account": 1}
+
+
+def test_a_window_whose_costs_are_all_unavailable_says_so_and_shows_no_share(world):
+    bound = _bd(world, "breakdown_cost_bound", mutate=[
+        "UPDATE test_reporting.search_terms SET cost = NULL"])["breakdown_cost_bound"]
+    lines = [line for line in bound.lines if line.startswith("    account 1 EUR")]
+    assert any("cost unavailable, no share; 2 of 2 rows without a cost" in line
+               for line in lines), bound.lines
+    assert not any("0.0%" in line for line in bound.lines), bound.lines
+
+
+def test_the_cost_bound_keeps_every_key_above_the_campaign_in_its_result(world):
+    raise_cost = [
+        "UPDATE test_raw.breakdown_search_term SET cost_micros = 100000000",
+        "UPDATE test_reporting.search_terms SET cost = 100"]
+    bound = _bd(world, "breakdown_cost_bound", mutate=raise_cost, examples=0)["breakdown_cost_bound"]
+    assert bound.data["above"] == {"search_terms": 1}
+    assert len(bound.data["above_keys"]["search_terms"]) == 1
+    assert bound.data["above_keys"]["search_terms"][0].startswith(f"date={BD_DAY_1}, account_id=1")
+
+
+def test_a_cost_above_the_campaign_is_listed_and_allow_makes_it_known(world):
+    raise_cost = [
+        "UPDATE test_raw.breakdown_search_term SET cost_micros = 100000000 WHERE search_term = 'running shoes'",
+        "UPDATE test_reporting.search_terms SET cost = 100 WHERE search_term = 'running shoes'"]
+    results = _bd(world, "breakdown_tables", "breakdown_cost_bound", mutate=raise_cost)
+    assert results["breakdown_tables"].status == "PASS", results["breakdown_tables"].lines
+    bound = results["breakdown_cost_bound"]
+    assert bound.status == "FAIL"
+    assert bound.data["above"] == {"search_terms": 1}
+    assert any(f"date={BD_DAY_1}, account_id=1, campaign_id=10, ad_network_type=SEARCH: 100.00 against 11.25"
+               in line for line in bound.lines), bound.lines
+    known = _bd(world, "breakdown_cost_bound", mutate=raise_cost, allow=["breakdown_cost_bound"])
+    assert known["breakdown_cost_bound"].status == "KNOWN"
+    assert nc._exit_code(list(known.values())) == 0
+
+
+def test_product_groups_publish_the_shopping_units_only(world):
+    webpage = _bd(world, "breakdown_tables", mutate=[
+        "INSERT INTO test_reporting.product_groups SELECT * REPLACE (8 AS listing_group_filter_id,"
+        " 'WEBPAGE' AS listing_source, '' AS listing_group_path, 0.5 AS cost, 5 AS impressions, 1 AS clicks,"
+        " 0.0 AS conversions, 0.0 AS conversions_value, 0.0 AS all_conversions, 0.0 AS all_conversions_value)"
+        " FROM test_reporting.product_groups"])["breakdown_tables"]
+    assert _failures(webpage) == {"product_groups: published key without a covered raw row it may publish": 1}
+    missing = _bd(world, "breakdown_tables", mutate=["DELETE FROM test_reporting.product_groups"])
+    assert _failures(missing["breakdown_tables"]) == {"product_groups: raw key missing from the table": 1}
+
+
+def test_a_product_group_day_of_subdivisions_only_publishes_nothing(world):
+    """The covered raw rows of the day are a subdivision only: no row is due."""
+    result = _bd(world, "breakdown_coverage", "breakdown_tables", mutate=[
+        "DELETE FROM test_raw.breakdown_product_group WHERE listing_group_filter_id IN (7, 8)",
+        "UPDATE test_raw.breakdown_coverage SET row_count = 1 WHERE table_name = 'breakdown_product_group'"
+        f" AND date = DATE '{BD_DAY_2}'",
+        "DELETE FROM test_reporting.product_groups"])
+    assert {name: r.status for name, r in result.items()} == {"breakdown_coverage": "PASS",
+                                                             "breakdown_tables": "PASS"}
+
+
+def test_the_path_reads_every_dimension_in_order():
+    assert nc._listing_group_path([
+        {"position": 2, "dimension": "PRODUCT_TYPE", "value": "shoes", "level": "LEVEL1",
+         "attribute_index": None, "is_everything_else": False},
+        {"position": 1, "dimension": "PRODUCT_CUSTOM_ATTRIBUTE", "value": None, "level": None,
+         "attribute_index": "INDEX0", "is_everything_else": True},
+        {"position": 3, "dimension": "PRODUCT_ITEM_ID", "value": "", "level": None,
+         "attribute_index": None, "is_everything_else": None},
+    ]) == "PRODUCT_CUSTOM_ATTRIBUTE INDEX0: everything else > PRODUCT_TYPE LEVEL1: shoes > PRODUCT_ITEM_ID: "
+    assert nc._listing_group_path([]) == "" and nc._listing_group_path(None) == ""
+
+
+# ---------------------------------------------------- the published generation
+
+
+def test_asset_approvals_of_the_as_of_day_pass_and_keep_the_window(world):
+    row = ("INSERT INTO test_reporting.asset_approvals (snapshot_date, account_id, campaign_id, asset_group_id,"
+           " asset_id, field_type, as_of, run_id) VALUES (DATE '{day}', 1, 10, 100, 1000, 'HEADLINE',"
+           f" DATE '{AS_OF}', '{TOY_RUN}')")
+    result = _bd(world, "published_as_of", mutate=[row.format(day=AS_OF)])["published_as_of"]
+    assert result.status == "PASS", result.lines
+    assert result.data["window"] == {"start": "2026-03-01", "end": "2026-03-09", "as_of": "2026-03-10"}
+    earlier = _bd(world, "published_as_of", mutate=[row.format(day=AS_OF - timedelta(days=1))])["published_as_of"]
+    assert earlier.status == "FAIL"
+    assert earlier.data["failures"] == [
+        "asset_approvals: 1 rows of another snapshot than 2026-03-10 (or without a date); the table holds"
+        " 2026-03-09 to 2026-03-09"]
+
+
+@pytest.mark.parametrize("statement", [
+    "UPDATE test_reporting.placements SET run_id = 'another-run'",
+    "UPDATE test_reporting.product_groups SET as_of = as_of - 1",
+], ids=["run id", "as_of"])
+def test_a_breakdown_table_of_another_publish_fails(world, statement):
+    result = _bd(world, "published_as_of", mutate=[statement])["published_as_of"]
+    assert result.status == "FAIL", result.lines
+
+
+def test_expect_run_id_names_the_run(world):
+    assert _bd(world, "published_as_of", expected_run_id=TOY_RUN)["published_as_of"].status == "PASS"
+    result = _bd(world, "published_as_of", expected_run_id="the-launch-run")["published_as_of"]
+    assert result.status == "FAIL"
+    assert result.data["failures"] == [f"the published tables name {TOY_RUN}, --expect-run-id the-launch-run"]
+
+
+def test_the_cli_takes_the_run_id_to_expect(world, tmp_path, monkeypatch, capsys):
+    con = _build(world)
+    db = tmp_path / "local.duckdb"
+    con.execute(f"ATTACH '{db}' AS out")
+    for schema in ("test_raw", "test_reporting"):
+        con.execute(f"CREATE SCHEMA out.{schema}")
+        for (table,) in con.execute(
+            "SELECT table_name FROM duckdb_tables() WHERE database_name = 'memory' AND schema_name = ?",
+            [schema],
+        ).fetchall():
+            con.execute(f"CREATE TABLE out.{schema}.{table} AS SELECT * FROM memory.{schema}.{table}")
+    con.execute("DETACH out")
+    monkeypatch.delenv("PMAX_CONFIG", raising=False)
+    base = ["--duckdb", str(db), "--raw-dataset", "test_raw", "--reporting-dataset", "test_reporting",
+            "--checks", "published_as_of"]
+    assert nc.main([*base, "--expect-run-id", TOY_RUN]) == 0
+    capsys.readouterr()
+    assert nc.main([*base, "--expect-run-id", "another"]) == 1
+    assert "--expect-run-id another" in capsys.readouterr().out
+
+
+# --------------------------------------------------------- the asset approvals
+#
+# One account's link snapshots on the days 6 to 10 March, each a complete day
+# of its own run in the marts dataset. Link 1000 is ELIGIBLE and REVIEWED on
+# every day and APPROVED_LIMITED, then APPROVED from 8 March. A second
+# account's loads never asked for the policy summary: its link 1003 is stored
+# until 9 March, its link 1001 on 10 March only. One load gives every link of
+# an account the same policy marker, so the two accounts keep them apart. The
+# campaign and the asset group are stored on every day, the two assets on
+# 10 March: the second has empty text, so its name is published.
+
+APPROVAL_DAYS = [date(2026, 3, day) for day in range(6, 11)]
+APPROVALS = nc.Datasets(raw="test_raw", reporting="test_reporting", marts="test_marts")
+TOPICS = [{"topic": "TRADEMARKS", "type": "LIMITED"}, {"topic": "ALCOHOL", "type": "PROHIBITED"}]
+LINK = (1, 10, 100, 1000, "HEADLINE")
+NEW_LINK = (2, 10, 100, 1001, "DESCRIPTION")
+OLD_LINK = (2, 10, 100, 1003, "HEADLINE")
+APPROVAL_ACCOUNTS = (1, 2)
+
+
+def _link(day: date, key: tuple, run: str | None = None, **values) -> dict:
+    return {**dict(zip(nc.APPROVAL_KEY, key)), "snapshot_date": day, "run_id": run or f"e-{day:%m%d}",
+            "loaded_at": datetime.combine(day, datetime.min.time()), "query_hash": "h",
+            "status": "ENABLED", **values}
+
+
+def _approval_links(days=APPROVAL_DAYS) -> list[dict]:
+    rows = [_link(day, LINK, primary_status="ELIGIBLE", primary_status_reasons=[],
+                  policy_approval_status="APPROVED" if day >= date(2026, 3, 8) else "APPROVED_LIMITED",
+                  policy_review_status="REVIEWED", policy_topic_entries=TOPICS if day == AS_OF else [],
+                  policy_summary_collected=True) for day in days]
+    rows += [_link(day, OLD_LINK, primary_status="ELIGIBLE", primary_status_reasons=[],
+                   policy_summary_collected=None) for day in days if day != AS_OF]
+    return rows + [_link(AS_OF, NEW_LINK, primary_status="ELIGIBLE",
+                         primary_status_reasons=["ASSET_UNDER_REVIEW"], policy_summary_collected=None)]
+
+
+def _approval_entities(days=APPROVAL_DAYS) -> dict[str, list[dict]]:
+    stored = [{"snapshot_date": day, "account_id": account, "campaign_id": 10, "run_id": f"e-{day:%m%d}",
+               "loaded_at": datetime.combine(day, datetime.min.time()), "query_hash": "h"}
+              for account in APPROVAL_ACCOUNTS for day in days]
+    asset = {**stored[-1], "asset_group_id": 100, "asset_type": "TEXT"}
+    return {
+        "entities_campaign": [{**row, "campaign_name": CAMPAIGN, "status": "ENABLED"} for row in stored],
+        "entities_asset_group": [{**row, "asset_group_id": 100, "asset_group_name": "Shoes"} for row in stored],
+        "entities_asset": [{**asset, "account_id": 1, "asset_id": 1000, "text": "Trail shoes for wet days",
+                            "asset_name": None},
+                           {**asset, "account_id": 2, "asset_id": 1001, "text": "", "asset_name": "Wet day text"}],
+    }
+
+
+# What a reader of the table sees for the two links of 10 March.
+NAMES = {"campaign_name": CAMPAIGN, "campaign_status": "ENABLED", "asset_group_name": "Shoes",
+         "asset_type": "TEXT"}
+EXPECTED_APPROVALS = {
+    LINK: {**NAMES, "asset_text_or_name": "Trail shoes for wet days", "primary_status_reasons_text": "",
+           "status": "ENABLED", "primary_status": "ELIGIBLE", "policy_approval_status": "APPROVED",
+           "policy_review_status": "REVIEWED", "policy_state": "collected",
+           "policy_topics_text": "ALCOHOL: PROHIBITED, TRADEMARKS: LIMITED", "policy_topic_count": 2,
+           "primary_status_since": date(2026, 3, 6), "primary_status_basis": "coverage-start",
+           "policy_approval_status_since": date(2026, 3, 8), "policy_approval_status_basis": "change-observed",
+           "policy_review_status_since": date(2026, 3, 6), "policy_review_status_basis": "coverage-start"},
+    NEW_LINK: {**NAMES, "asset_text_or_name": "Wet day text", "primary_status_reasons_text": "ASSET_UNDER_REVIEW",
+               "status": "ENABLED", "primary_status": "ELIGIBLE", "policy_approval_status": None,
+               "policy_review_status": None, "policy_state": "not-collected", "policy_topics_text": None,
+               "policy_topic_count": None, "primary_status_since": AS_OF, "primary_status_basis": "link-first-seen",
+               "policy_approval_status_since": None, "policy_approval_status_basis": "not-collected",
+               "policy_review_status_since": None, "policy_review_status_basis": "not-collected"},
+}
+
+
+def _approvals(links: list[dict], published: dict[tuple, dict], complete=APPROVAL_DAYS, mutate=()):
+    from pmax_pack.schema import RAW_TABLES
+    from sql import harness
+
+    con = duckdb.connect()
+    for schema in ("test_raw", "test_reporting", "test_marts"):
+        con.execute(f"CREATE SCHEMA {schema}")
+    for table, rows in {nc.LINK_TABLE: links, **_approval_entities()}.items():
+        columns = [(f.name, harness.duckdb_type(f)) for f in RAW_TABLES[table].fields]
+        con.execute(f"CREATE TABLE test_raw.{table} (" + ", ".join(f'"{n}" {k}' for n, k in columns) + ")")
+        harness.insert_rows(con, f"test_raw.{table}", [k for _, k in columns],
+                            [[row.get(n) for n, _ in columns] for row in rows])
+    con.execute("CREATE TABLE test_marts.int_complete_snapshot_days"
+                " (account_id BIGINT, snapshot_date DATE, source_run_id VARCHAR)")
+    for day in complete:
+        for account in APPROVAL_ACCOUNTS:
+            con.execute("INSERT INTO test_marts.int_complete_snapshot_days VALUES (?, ?, ?)",
+                        [account, day, f"e-{day:%m%d}"])
+    ddl = (PRODUCT / "src" / "pmax_pack" / "sql" / "reporting" / "asset_approvals.sql").read_text()
+    kinds = [(name, harness.DUCKDB_TYPES[kind]) for kind, name in re.findall(r"CAST\(NULL AS (\w+)\) AS (\w+)", ddl)]
+    con.execute("CREATE TABLE test_reporting.asset_approvals (" + ", ".join(f'"{n}" {k}' for n, k in kinds) + ")")
+    harness.insert_rows(con, "test_reporting.asset_approvals", [k for _, k in kinds], [
+        [{**dict(zip(nc.APPROVAL_KEY, key)), "snapshot_date": AS_OF, "as_of": AS_OF, "run_id": TOY_RUN,
+          **values}.get(n) for n, _ in kinds] for key, values in published.items()])
+    for statement in mutate:
+        con.execute(statement)
+    return nc.check_asset_approvals(nc.DuckDBSource(con), APPROVALS, AS_OF, examples=5)
+
+
+def test_the_approval_walk_gives_each_status_its_date_and_basis():
+    result = _approvals(_approval_links(), EXPECTED_APPROVALS)
+    assert result.status == "PASS", result.lines
+    assert (result.data["published"], result.data["expected"]) == (2, 2)
+    assert "complete days from test_marts.int_complete_snapshot_days" in result.lines[0]
+
+
+@pytest.mark.parametrize("column, value", [
+    ("policy_approval_status_since", date(2026, 3, 7)),
+    ("primary_status_since", date(2026, 3, 7)),
+    ("policy_approval_status_basis", "first-reported"),
+    ("policy_topics_text", "ALCOHOL: LIMITED, TRADEMARKS: PROHIBITED"),
+    ("policy_topic_count", 3),
+    ("policy_state", "not-reported"),
+    ("campaign_name", "Another campaign"),
+    ("campaign_status", "PAUSED"),
+    ("asset_group_name", "Boots"),
+    ("asset_type", "IMAGE"),
+    ("asset_text_or_name", "Trail shoes"),
+    ("primary_status_reasons_text", None),
+], ids=["a date one day later", "the primary date", "a basis", "pairs with their types swapped",
+        "a topic count", "the state", "the campaign name", "the campaign status", "the asset group name",
+        "the asset type", "the asset text", "the reasons emptied"])
+def test_a_changed_approval_cell_fails(column, value):
+    published = {**EXPECTED_APPROVALS, LINK: {**EXPECTED_APPROVALS[LINK], column: value}}
+    result = _approvals(_approval_links(), published)
+    assert result.status == "FAIL"
+    assert result.data["failures"] == {f"{column} differs": 1}
+
+
+def test_a_not_collected_status_with_a_date_fails():
+    published = {**EXPECTED_APPROVALS,
+                 NEW_LINK: {**EXPECTED_APPROVALS[NEW_LINK], "policy_approval_status_since": AS_OF}}
+    result = _approvals(_approval_links(), published)
+    assert result.data["failures"] == {"policy_approval_status_since differs": 1}
+
+
+def test_a_link_missing_or_extra_fails():
+    missing = _approvals(_approval_links(), {LINK: EXPECTED_APPROVALS[LINK]})
+    assert missing.data["failures"] == {"link of the snapshot missing from the table": 1}
+    extra = _approvals(_approval_links(), {**EXPECTED_APPROVALS, (1, 10, 100, 1002, "HEADLINE"): {}})
+    assert extra.data["failures"] == {"published link not in the snapshot": 1}
+
+
+def test_one_complete_day_dates_every_status_on_the_run_day_with_a_lower_bound():
+    """With one complete day in the marts dataset every date is the run day:
+    nothing earlier is known."""
+    published = {LINK: {**EXPECTED_APPROVALS[LINK], "primary_status_since": AS_OF,
+                        "policy_approval_status_since": AS_OF, "policy_approval_status_basis": "coverage-start",
+                        "policy_review_status_since": AS_OF},
+                 NEW_LINK: {**EXPECTED_APPROVALS[NEW_LINK], "primary_status_basis": "coverage-start"}}
+    result = _approvals(_approval_links(), published, complete=[AS_OF])
+    assert result.status == "PASS", result.lines
+    # The history walk would date them earlier.
+    assert _approvals(_approval_links(), published).status == "FAIL"
+
+
+def test_a_day_of_another_load_run_is_a_gap_and_not_a_day_without_the_link():
+    """On 7 March the account's link rows come from another run than the
+    day's marker: the day says nothing about the link, so the run of the
+    current value starts on 8 March after a gap."""
+    links = [{**row, "run_id": "e-other"} if row["snapshot_date"] == date(2026, 3, 7) else row
+             for row in _approval_links()]
+    after_gap = {**EXPECTED_APPROVALS[LINK], "primary_status_since": date(2026, 3, 8),
+                 "primary_status_basis": "after-gap", "policy_approval_status_basis": "after-gap",
+                 "policy_review_status_since": date(2026, 3, 8), "policy_review_status_basis": "after-gap"}
+    assert _approvals(links, {**EXPECTED_APPROVALS, LINK: after_gap}).status == "PASS"
+    as_if_absent = {**after_gap, "primary_status_basis": "link-first-seen",
+                    "policy_review_status_basis": "link-first-seen"}
+    result = _approvals(links, {**EXPECTED_APPROVALS, LINK: as_if_absent})
+    assert result.data["failures"] == {"primary_status_basis differs": 1, "policy_review_status_basis differs": 1}
+
+
+def test_the_names_are_those_of_the_snapshot_of_as_of():
+    """A campaign gone on as_of reads as removed and an asset group gone on
+    as_of has no name, as the entity tables of that day hold them."""
+    gone = ["DELETE FROM test_raw.entities_campaign WHERE snapshot_date = DATE '2026-03-10'",
+            "DELETE FROM test_raw.entities_asset_group WHERE snapshot_date = DATE '2026-03-10'"]
+    result = _approvals(_approval_links(), EXPECTED_APPROVALS, mutate=gone)
+    assert result.data["failures"] == {"campaign_name differs": 2, "campaign_status differs": 2,
+                                       "asset_group_name differs": 2}
+    removed = {key: {**values, "campaign_name": None, "campaign_status": "REMOVED", "asset_group_name": None}
+               for key, values in EXPECTED_APPROVALS.items()}
+    assert _approvals(_approval_links(), removed, mutate=gone).status == "PASS"
+
+
+def test_links_of_as_of_the_marker_does_not_verify_fail_and_are_not_expected():
+    """A reload replaced account 1's links of as_of and stopped before its
+    customer and campaign loads: the marker names the earlier run. The links
+    are not expected, and the check says why instead of passing on them."""
+    failed = _approvals(_approval_links(), EXPECTED_APPROVALS, mutate=[
+        f"UPDATE test_raw.{nc.LINK_TABLE} SET run_id = 'failed'"
+        f" WHERE snapshot_date = DATE '{AS_OF}' AND account_id = 1"])
+    assert failed.data["failures"] == {"links of as_of not verified by its complete-day marker": 1,
+                                       "published link not in the snapshot": 1}
+    unmarked = _approvals(_approval_links(), {}, complete=APPROVAL_DAYS[:-1])
+    assert unmarked.status == "FAIL"
+    assert unmarked.data["failures"] == {"links of as_of not verified by its complete-day marker": 2}
+
+
+@pytest.mark.parametrize("table", ["entities_asset", "entities_asset_group"])
+def test_text_or_names_of_as_of_from_another_run_than_the_marker_fail(table):
+    """A retry replaced the asset or the asset group partition of as_of and
+    stopped before the links and the customer and campaign loads: the links
+    still match the marker, their text or names do not. The published row
+    can even match the replaced raw row; the check still fails."""
+    retry = [f"UPDATE test_raw.{table} SET run_id = 'retry' WHERE snapshot_date = DATE '{AS_OF}'"]
+    result = _approvals(_approval_links(), EXPECTED_APPROVALS, mutate=retry)
+    assert result.status == "FAIL"
+    assert result.data["failures"] == {nc.SUPPLIERS_UNVERIFIED: 2}
+
+
+def test_a_link_without_its_asset_row_fails_and_one_without_its_group_row_does_not():
+    no_asset = [f"DELETE FROM test_raw.entities_asset WHERE asset_id = 1000"]
+    result = _approvals(_approval_links(), {**EXPECTED_APPROVALS, LINK: {
+        **EXPECTED_APPROVALS[LINK], "asset_type": None, "asset_text_or_name": None}}, mutate=no_asset)
+    assert result.data["failures"] == {nc.SUPPLIERS_UNVERIFIED: 1}
+    no_group = [f"DELETE FROM test_raw.entities_asset_group WHERE snapshot_date = DATE '{AS_OF}'"]
+    unnamed = {key: {**values, "asset_group_name": None} for key, values in EXPECTED_APPROVALS.items()}
+    assert _approvals(_approval_links(), unnamed, mutate=no_group).status == "PASS"
+
+
+def test_an_asset_without_text_or_name_has_no_label():
+    """gaarf stores an unsent text and name as empty text: the label is then
+    unavailable, never empty text."""
+    blank = [f"UPDATE test_raw.entities_asset SET text = '', asset_name = '' WHERE asset_id = 1000"]
+    result = _approvals(_approval_links(), EXPECTED_APPROVALS, mutate=blank)
+    assert result.data["failures"] == {"asset_text_or_name differs": 1}
+    unlabelled = {**EXPECTED_APPROVALS, LINK: {**EXPECTED_APPROVALS[LINK], "asset_text_or_name": None}}
+    assert _approvals(_approval_links(), unlabelled, mutate=blank).status == "PASS"
+
+
+def test_a_missing_approvals_table_fails():
+    result = _approvals(_approval_links(), {}, mutate=["DROP TABLE test_reporting.asset_approvals"])
+    assert result.status == "FAIL" and result.lines == ["asset_approvals: missing"]
+
+
+_EMPTY_PRODUCTS = ["DELETE FROM test_reporting.products", "DELETE FROM test_raw.breakdown_product"]
+_ZERO_PRODUCTS = [*_EMPTY_PRODUCTS,
+                  "UPDATE test_raw.breakdown_coverage SET row_count = 0 WHERE table_name = 'breakdown_product'"]
+
+
+@pytest.mark.parametrize("mutate, kind", [
+    (_EMPTY_PRODUCTS, "raw count differs from the coverage count"),
+    ([*_EMPTY_PRODUCTS, "DELETE FROM test_raw.breakdown_coverage WHERE table_name = 'breakdown_product'"],
+     "no coverage"),
+    ([*_ZERO_PRODUCTS, "INSERT INTO test_raw.breakdown_coverage SELECT * FROM test_raw.breakdown_coverage"
+                       " WHERE table_name = 'breakdown_product'"], "second coverage row"),
+    ([*_ZERO_PRODUCTS, "UPDATE test_raw.breakdown_coverage SET run_id = 'bd-other'"
+                       f" WHERE table_name = 'breakdown_product' AND date = DATE '{BD_DAY_1}'"],
+     "two coverage runs"),
+    ([*_ZERO_PRODUCTS, "UPDATE test_raw.breakdown_coverage SET row_count = 2"
+                       f" WHERE table_name = 'breakdown_product' AND date = DATE '{BD_DAY_1}'"],
+     "raw count differs from the coverage count"),
+], ids=["positive count kept", "coverage removed", "zero coverage twice", "zero day of another run",
+        "bad count"])
+def test_check_11_alone_holds_every_coverage_rule_of_check_10(world, mutate, kind):
+    """No product row is left on either side, so the table compares equal;
+    check 11 still fails on the coverage that check 10 refuses."""
+    results = _bd(world, "breakdown_coverage", "breakdown_tables", mutate=mutate)
+    assert results["breakdown_coverage"].status == "FAIL"
+    assert kind in _failures(results["breakdown_coverage"])
+    alone = _bd(world, "breakdown_tables", mutate=mutate)["breakdown_tables"]
+    assert alone.status == "FAIL", alone.lines
+    assert f"products: coverage: {kind}" in _failures(alone), alone.lines
+
+
+@pytest.mark.parametrize("column", ["asset_id", "policy_review_status"])
+def test_check_13_reads_its_source_columns_by_name_even_without_links(world, column):
+    result = _bd(world, "asset_approvals", mutate=[
+        "DELETE FROM test_reporting.asset_approvals",
+        "DELETE FROM test_raw.entities_asset_group_asset",
+        f"ALTER TABLE test_raw.entities_asset_group_asset DROP COLUMN {column}"])["asset_approvals"]
+    assert result.status == "FAIL"
+    assert any(line.startswith("a source column of the walk cannot be read") for line in result.lines), \
+        result.lines
+
+
+class _MissingTableClient(_RecordingClient):
+    """BigQuery answers a query on a table that does not exist with NotFound."""
+
+    def query(self, sql: str, location=None):
+        import duckdb
+        from google.api_core.exceptions import NotFound
+
+        try:
+            return super().query(sql, location)
+        except duckdb.CatalogException as exc:
+            raise NotFound(str(exc)) from exc
+
+
+def test_an_installation_without_the_new_raw_tables_fails_by_name_on_bigquery(world):
+    """Every check runs on the live reader with the raw product table and the
+    coverage table absent, as on an installation the migration has not
+    reached: the missing tables are named failures, never a NotFound."""
+    con = _build(world)
+    con.execute("DROP TABLE test_raw.breakdown_product")
+    con.execute("DROP TABLE test_raw.breakdown_coverage")
+    source = REAL_BIGQUERY_SOURCE(PROJECT, _MissingTableClient(con))
+    results = {r.name: r for r in nc.run_checks(source, DATASETS, ages=AGES, checks=TOY_CHECKS,
+                                                 reporting_window_days=9)}
+    assert set(results) == set(TOY_CHECKS)
+    coverage, tables = results["breakdown_coverage"], results["breakdown_tables"]
+    assert coverage.status == tables.status == "FAIL"
+    assert {"no coverage table", "raw table missing"} <= set(_failures(coverage))
+    assert "products: raw table missing" in _failures(tables)
+    assert any("breakdown_coverage: missing" in line for line in tables.lines)
+
+
+def _currency_from(day: date, currency: str) -> list[str]:
+    return [f"UPDATE test_reporting.{table} SET currency_code = '{currency}' WHERE date >= DATE '{day}'"
+            for table in ("campaign_truth", "search_terms", "countries", "products", "product_groups")]
+
+
+def test_the_cost_bound_keeps_each_currency_of_an_account_to_its_own_base(world):
+    """The account reports in USD from the second breakdown day: each
+    currency's cost is a share of the campaign cost in that currency."""
+    con = _build(world)
+    days = nc._published_days(AS_OF, 9)
+
+    def base(where: str) -> Decimal:
+        return Decimal(str(con.execute(
+            f"SELECT SUM(cost) FROM test_reporting.campaign_truth WHERE date BETWEEN DATE '{days[0]}'"
+            f" AND DATE '{days[-1]}' AND {where}").fetchone()[0]))
+
+    eur, usd = base(f"date < DATE '{BD_DAY_2}'"), base(f"date >= DATE '{BD_DAY_2}'")
+    bound = _bd(world, "breakdown_cost_bound", mutate=_currency_from(BD_DAY_2, "USD"))["breakdown_cost_bound"]
+    assert bound.status == "PASS", bound.lines
+    lines = [line.strip() for line in bound.lines if line.startswith("    account 1 ")]
+    assert any(line.startswith("account 1 EUR") and line.endswith(f"campaign cost {nc._money(eur)}")
+               for line in lines), lines
+    assert any(line.startswith("account 1 USD") and line.endswith(f"campaign cost {nc._money(usd)}")
+               for line in lines), lines
+    assert not any(f"campaign cost {nc._money(eur + usd)}" in line for line in lines), lines
+
+
+def test_a_cost_in_another_currency_than_the_campaigns_has_no_base(world):
+    """Search terms report USD on a day the campaign reports EUR: the cost
+    has nothing to compare with, and no share."""
+    bound = _bd(world, "breakdown_cost_bound", mutate=[
+        f"UPDATE test_reporting.search_terms SET currency_code = 'USD' WHERE date = DATE '{BD_DAY_1}'"]
+    )["breakdown_cost_bound"]
+    assert bound.status == "FAIL"
+    assert bound.data["above"] == {"search_terms": 1}
+    assert "against none in USD: the campaign reports EUR" in bound.data["above_keys"]["search_terms"][0]
+    assert any(line.strip().startswith("account 1 USD") and "no share: no campaign cost in USD" in line
+               for line in bound.lines), bound.lines
+
+
+def test_a_cost_without_a_currency_has_no_base(world):
+    bound = _bd(world, "breakdown_cost_bound", mutate=[
+        f"UPDATE test_reporting.search_terms SET currency_code = NULL WHERE date = DATE '{BD_DAY_1}'"]
+    )["breakdown_cost_bound"]
+    assert bound.status == "FAIL"
+    assert "against none: the cost has no currency" in bound.data["above_keys"]["search_terms"][0]
+    assert any("account 1 no currency" in line and "no share: the cost has no currency" in line
+               for line in bound.lines), bound.lines
+
+
+def test_a_campaign_name_of_an_earlier_snapshot_is_carried_and_one_of_the_day_observed(world):
+    """The five reports label a campaign name from before the day carried:
+    the toy world has no campaign snapshot on either breakdown day, so a
+    published observed fails. A complete snapshot on the first breakdown day
+    makes that day's rows observed, and the later day stays carried."""
+    observed = _bd(world, "breakdown_tables", mutate=[
+        f"UPDATE test_reporting.{table} SET attribute_provenance = 'observed'" for table in BD_TABLES]
+    )["breakdown_tables"]
+    assert observed.status == "FAIL"
+    assert {key.split(": ")[1] for key in _failures(observed)} == {"attribute_provenance differs"}
+    on_the_day = _bd(world, "breakdown_tables", mutate=[*_complete_day(BD_DAY_1), _asset_group_on(BD_DAY_1), *(
+        f"UPDATE test_reporting.{table} SET attribute_provenance = 'observed'"
+        f" WHERE date = DATE '{BD_DAY_1}'" for table in BD_TABLES)])["breakdown_tables"]
+    assert on_the_day.status == "PASS", on_the_day.lines

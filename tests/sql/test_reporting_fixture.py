@@ -19,6 +19,12 @@ TABLES = (
     "campaign_truth", "asset_performance", "cohort_campaign",
     "cohort_asset_group", "cohort_asset",
 )
+# The report tables have no retired view, so no grain oracle: each is
+# published from its own mart and checked by its own test below.
+REPORT_TABLES = {"placements": "mart_placement", "search_terms": "mart_search_term",
+                 "countries": "mart_country", "products": "mart_product",
+                 "product_groups": "mart_product_group",
+                 "asset_approvals": "mart_asset_approvals"}
 PERFORMANCE_MEASURES = (
     "network_impressions", "network_clicks", "network_cost",
     "network_conversions", "network_conversions_value",
@@ -83,9 +89,27 @@ def execute_reporting_step(
 def initialize_reporting_tables(
     connection: duckdb.DuckDBPyConnection, manifest: Manifest, config: Any, ctx: Any,
 ) -> None:
-    """Create all eight destinations from their production DDL steps."""
+    """Create every destination and the report marts from their production DDL steps."""
     for table in TABLES:
         execute_reporting_step(connection, manifest, config, ctx, table)
+    for table, mart in REPORT_TABLES.items():
+        execute_reporting_step(connection, manifest, config, ctx, mart)
+        execute_reporting_step(connection, manifest, config, ctx, table)
+    # The approval table takes campaign, asset group and asset attributes
+    # from the entity views of the snapshot; a world without them gets them
+    # empty, from their production steps.
+    def exists(name: str) -> bool:
+        return bool(connection.execute(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?", [name],
+        ).fetchone()[0])
+
+    for view in ("v_int_entities_campaign", "v_int_entities_asset_group", "v_int_entities_asset"):
+        if exists(view):
+            continue
+        for table in ("int_complete_snapshot_days", view.removeprefix("v_")):
+            if not exists(table):
+                execute_reporting_step(connection, manifest, config, ctx, table)
+        execute_reporting_step(connection, manifest, config, ctx, view)
 
 
 def _insert_rows(connection: duckdb.DuckDBPyConnection, table: str, rows: list[dict]) -> None:
@@ -267,11 +291,12 @@ def test_publish_is_one_explicit_transaction_and_reporting_only(reporting_fixtur
     assert isinstance(statements[-1], exp.Commit)
     assert sum(isinstance(item, exp.Transaction) for item in statements) == 1
     assert sum(isinstance(item, exp.Commit) for item in statements) == 1
-    assert len(statements) == 18
+    published = (*TABLES, *REPORT_TABLES)
+    assert len(statements) == 2 + 2 * len(published)
     truncates = [item for item in statements if isinstance(item, exp.TruncateTable)]
     inserts = [item for item in statements if isinstance(item, exp.Insert)]
-    assert len(truncates) == len(inserts) == 8
-    assert {table.name for item in truncates for table in item.find_all(exp.Table)} == set(TABLES)
+    assert len(truncates) == len(inserts) == len(published)
+    assert {table.name for item in truncates for table in item.find_all(exp.Table)} == set(published)
     for statement in truncates:
         assert all(table.db == config.datasets.reporting for table in statement.find_all(exp.Table))
     for statement in inserts:
@@ -279,9 +304,9 @@ def test_publish_is_one_explicit_transaction_and_reporting_only(reporting_fixtur
         assert statement.this.expressions
         assert statement.this.this.db == config.datasets.reporting
         assert {item.name for item in statement.this.expressions} >= {"as_of", "run_id"}
-    for table in TABLES:
+    for table in published:
         ddl = _step(manifest, table)
-        source = _step(manifest, SOURCE_MART[table])
+        source = _step(manifest, SOURCE_MART.get(table) or REPORT_TABLES[table])
         assert ddl.partition_field == source.partition_field
         assert ddl.clustering_fields == source.clustering_fields
         rendered = render(ddl, config, ctx).lower()
@@ -442,3 +467,23 @@ def test_asset_performance_is_published_from_the_asset_mart(reporting_fixture) -
         published = connection.execute(f"SELECT SUM({measure}) FROM asset_performance").fetchone()[0]
         performance = connection.execute(f"SELECT SUM({measure}) FROM performance_asset").fetchone()[0]
         assert published == performance
+
+
+def test_placements_publish_the_published_window_of_their_mart(reporting_fixture):
+    connection, manifest, config, ctx, _ = reporting_fixture
+    rows = []
+    for offset in (0, 1, 90, 91):
+        day = ctx.as_of - timedelta(days=offset)
+        rows.append({"date": day, "account_id": 1, "campaign_id": 10, "ad_network_type": "CONTENT",
+                     "placement_type": "WEBSITE", "placement": None, "display_name": f"site {offset}",
+                     "target_url": None, "impressions": offset, "campaign_name": "c",
+                     "campaign_status": "ENABLED", "attribute_provenance": "observed",
+                     "run_id": "source-generation"})
+    _insert_rows(connection, "mart_placement", rows)
+    execute_reporting_step(connection, manifest, config, ctx, "publish_reporting")
+    published = connection.execute(
+        "SELECT date, placement, impressions, as_of, run_id FROM placements ORDER BY date").fetchall()
+    assert published == [
+        (ctx.as_of - timedelta(days=90), None, 90, ctx.as_of, ctx.run_id),
+        (ctx.as_of - timedelta(days=1), None, 1, ctx.as_of, ctx.run_id),
+    ]

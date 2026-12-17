@@ -29,6 +29,7 @@ figures of a private report without hitting every longer number.
 from __future__ import annotations
 
 import argparse
+import functools
 import importlib.util
 import re
 import struct
@@ -172,14 +173,26 @@ def _load_terms(path: Path) -> list[str]:
 _FIGURE_TERM = re.compile(r"[0-9][0-9.,]*[0-9]")
 
 
-def _term_hit(term: str, folded_text: str) -> bool:
+@functools.cache
+def _prepared(term: str) -> tuple[str, re.Pattern[str] | None]:
+    """The case-folded term and, for a figure, its whole-number pattern, made
+    once per process."""
     folded = term.casefold()
-    if not _FIGURE_TERM.fullmatch(folded):
-        return folded in folded_text
-    return re.search(
-        r"(?<![0-9])(?<![0-9]\.)" + re.escape(folded) + r"(?![0-9])(?!\.[0-9])",
-        folded_text,
-    ) is not None
+    pattern = None
+    if _FIGURE_TERM.fullmatch(folded):
+        pattern = re.compile(
+            r"(?<![0-9])(?<![0-9]\.)" + re.escape(folded) + r"(?![0-9])(?!\.[0-9])"
+        )
+    return folded, pattern
+
+
+def _term_hit(term: str, folded_text: str) -> bool:
+    # A figure's pattern only matches text that holds the figure itself, so
+    # the substring test first decides every miss without a regex search.
+    folded, pattern = _prepared(term)
+    if folded not in folded_text:
+        return False
+    return pattern is None or pattern.search(folded_text) is not None
 
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -189,6 +202,12 @@ PNG_TEXT_LIMIT = 16 * 1024 * 1024
 
 def _scan_text(loc: str, text: str, terms: list[str], suffix: str = "") -> list[tuple[str, int, str]]:
     hits: list[tuple[str, int, str]] = []
+    if terms:
+        # Case folding maps each character on its own, so a folded line is a
+        # piece of the folded text: a term that hits a line is in the text.
+        # Only those terms are checked line by line, in list order with repeats.
+        folded_text = text.casefold()
+        terms = [term for term in terms if term and _prepared(term)[0] in folded_text]
     for lineno, line in enumerate(text.splitlines(), start=1):
         for pat, label in _FIELD_PATTERNS:
             if pat.search(line):
@@ -198,10 +217,11 @@ def _scan_text(loc: str, text: str, terms: list[str], suffix: str = "") -> list[
                 hits.append((loc, lineno, label + suffix))
         if ASSIGNMENT_RE.search(line):
             hits.append((loc, lineno, "credential_assignment" + suffix))
-        folded = line.casefold()
-        for term in terms:
-            if term and _term_hit(term, folded):
-                hits.append((loc, lineno, "denylist-term" + suffix))
+        if terms:
+            folded = line.casefold()
+            for term in terms:
+                if _term_hit(term, folded):
+                    hits.append((loc, lineno, "denylist-term" + suffix))
     return hits
 
 

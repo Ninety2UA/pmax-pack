@@ -619,19 +619,39 @@ def test_production_manifest_dependencies(
             assert accesses[step.name].writes, f"{step.name}: no persistent writes"
     # Capped cohort reconciliation adds reads of both raw lag tables and
     # lookback windows; the lookback windows read the asset-group conversion,
-    # lag and volume tables and the asset volume table as well. Update these
-    # exact totals when SQL changes real edges.
-    assert sum(len(item.reads) for item in accesses.values()) == 159, (
+    # lag and volume tables and the asset volume table as well. The three
+    # breakdown coverage assertions read the coverage table, the customer
+    # snapshot and the complete snapshot days. Each breakdown mart reads its
+    # raw table, the coverage and the campaign view (search terms, countries
+    # and products the customer view too, countries the country list); the
+    # reconciliation reads each mart and raw table and the coverage, the
+    # coverage check reads each raw table, the key checks and publish read each
+    # mart, and the cost bound reads the search term, country and product
+    # marts and the campaign performance mart. The listing group int table
+    # reads its raw snapshots and the complete days, its view the int table
+    # and the complete days; the product group mart reads the asset group and
+    # listing group views too, and the not-published count reads that mart.
+    # The approval mart reads the raw link history and the complete days; its
+    # key checks read it, and publish reads it with the campaign, asset group
+    # and asset views of the snapshot. The not-loaded count reads the
+    # campaign performance mart for its accounts, and the key check reads the
+    # listing group int table. The approval HARD check reads the raw asset
+    # and asset group snapshots of as_of beside the links.
+    # Update these exact totals when SQL changes real edges.
+    assert sum(len(item.reads) for item in accesses.values()) == 242, (
         "production read edges"
     )
-    assert sum(len(item.writes) for item in accesses.values()) == 87, (
+    # Each breakdown mart and table, and the approval mart and table, add a
+    # DDL and a write each.
+    assert sum(len(item.writes) for item in accesses.values()) == 114, (
         "production write edges"
     )
     counts = _audit_dependencies(manifest, render_inputs, stages)
     # The snapshot builders are one MERGE each. Score, lag and cohort run
     # as one build stage: its longest chain is 23 statements, where the
-    # three stages one after another were 12 + 12 + 9 = 33.
-    assert counts == {"build": 23, "validate": 1, "publish": 19}
+    # three stages one after another were 12 + 12 + 9 = 33. Publish gains
+    # a TRUNCATE and an INSERT per breakdown table and for the approvals.
+    assert counts == {"build": 23, "validate": 1, "publish": 31}
     assert set(counts) == {stage for stage, subset in routed.items() if subset.steps}
     assert all(count > 0 for count in counts.values())
     with capsys.disabled():

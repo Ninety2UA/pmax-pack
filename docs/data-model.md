@@ -14,7 +14,7 @@ the complete partition and clustering contract.
 | Landed facts and snapshots | `pmax_raw` | Runtime and operator; source records, extraction lineage, and append-only observations. |
 | Intermediate tables | `pmax_marts` | Runtime and operator; latest-row reads of raw, as-of entity joins, windows, and cohort cells. |
 | Additive marts | `pmax_marts` | Runtime and operator; performance, best-practice scores, and cohorts. |
-| Published tables | `pmax_reporting` | Dedicated Looker reader; eight tables containing the last validated reporting window. |
+| Published tables | `pmax_reporting` | Dedicated Looker reader; the published tables containing the last validated reporting window. |
 | Run evidence | `pmax_ops` | Runtime and operator; runs, stages, checkpoints, and checks. |
 
 These are the default dataset identifiers; a deployment can override them.
@@ -36,8 +36,8 @@ below explain what those readers may safely aggregate.
 
 ## Query families
 
-The [extractor's query catalog](../src/pmax_pack/extract.py) groups the 16
-Google Ads Query Language (GAQL) queries into four families. The filenames
+The [extractor's query catalog](../src/pmax_pack/extract.py) groups the
+Google Ads Query Language (GAQL) queries into five families. The filenames
 below are in the shipped [queries directory](../src/pmax_pack/queries/).
 
 | Family | Source measures or settings | Query files |
@@ -45,10 +45,15 @@ below are in the shipped [queries directory](../src/pmax_pack/queries/).
 | A | Volume facts by click date and network at campaign, asset-group and asset-link grain: impressions, clicks, cost, and aggregate conversion counts and values. | `volume_campaign.sql`, `volume_asset_group.sql`, `volume_asset.sql` |
 | B | Conversion counts and values split by conversion action, click date and network at campaign, asset-group and asset-link grain. These queries do not select cost, clicks or impressions. | `conv_campaign.sql`, `conv_asset_group.sql`, `conv_asset.sql` |
 | C | Conversion counts and values split by conversion action and lag bucket, click date and network at campaign and asset-group grain. | `lag_campaign.sql`, `lag_asset_group.sql` |
-| D | Entity and configuration snapshots: campaigns, asset groups and links, asset details, signals, campaign/customer asset links, conversion actions and customer settings. | `entities_campaign.sql`, `entities_asset_group.sql`, `entities_asset_group_asset.sql` (feeds both `entities_asset_group_asset` and `entities_asset`), `entities_asset_group_signal.sql`, `entities_campaign_asset.sql`, `entities_customer_asset.sql`, `entities_conversion_action.sql`, `entities_customer.sql` |
+| D | Entity and configuration snapshots: campaigns, asset groups and links, asset details, signals, campaign/customer asset links, conversion actions, customer settings, Google's country list, the policy summary of each asset link and the listing group tree of each asset group. | `entities_campaign.sql`, `entities_asset_group.sql`, `entities_asset_group_asset.sql` (feeds both `entities_asset_group_asset` and `entities_asset`), `entities_asset_group_signal.sql`, `entities_campaign_asset.sql`, `entities_customer_asset.sql`, `entities_conversion_action.sql`, `entities_customer.sql`, `entities_geo_target_country.sql` (selects no account field; the extractor writes the account of the request), `entities_listing_group_filter.sql` (the node's path is read from the proto by the path normalizer) |
+| E | Breakdowns of Performance Max campaigns by day, each with only the measures Google reports for it: placements (impressions), search terms, user countries, products and listing groups (the seven volume measures). | `breakdown_placement.sql`, `breakdown_search_term.sql`, `breakdown_country.sql`, `breakdown_product.sql` (selects no account field beside the feed label; the extractor writes the account of the request), `breakdown_product_group.sql` |
 
 Families A, B and C query a date range. Family D reads current entity settings
 for the run's snapshot rather than backdating them into historical chunks.
+Family E queries the window of every run, lands its rows apart and replaces
+them in one transaction together with `breakdown_coverage`, which counts the
+rows of each table, account and day (zero for a day Google returned none).
+The monthly backfill never fetches family E.
 
 ## Contract rules
 
@@ -79,7 +84,7 @@ for the run's snapshot rather than backdating them into historical chunks.
   action keeps its last observed settings, and a rebuild never reads a later
   snapshot.
 - Per-day `int_entities_*` tables store observed rows and inferred tombstones.
-  Their seen-bound columns stay null. Seven internal helper views in
+  Their seen-bound columns stay null. Eight internal helper views in
   `pmax_marts`, the derived current-value views named `v_int_entities_*`,
   calculate `first_seen_date` and
   `last_seen_date` across every complete snapshot day. Only the transforms
@@ -90,6 +95,12 @@ for the run's snapshot rather than backdating them into historical chunks.
   `inferred-removed` means the entity was present on one complete day and
   absent on the next complete day. `unavailable` means no entity snapshot was
   available for the join.
+- The five breakdown marts (`mart_placement`, `mart_search_term`,
+  `mart_country`, `mart_product` and `mart_product_group`) label the campaign
+  `carried` when its name and status come from an earlier snapshot than the
+  day, and `observed` only for the day's own snapshot. The existing
+  performance tables and the campaign entity view still label that case
+  `observed`.
 - `url_expansion_opt_out` remains nullable. The shipped
   [campaign extraction query](../src/pmax_pack/queries/entities_campaign.sql)
   omits it after the [recorded production extraction rejection on 2026-08-26](../src/pmax_pack/reference/pmaximizer/PIN.md#harness-api-version).
@@ -248,7 +259,11 @@ checks its own gates before any read or ALTER: the digest is an image
 reference ending in `@sha256:` and 64 hex characters; phase 89 names
 `--phase-88-record <rehearsal-record-path>`, a passed rehearsal of this digest,
 value and verify twin, and `--review-record <validation-record-path>`, phase
-85's validated GO for this digest, plus `--anchor-rehearsal-required 0|1`;
+85's validated GO for this digest (phase 89 names its private copy of the
+bytes it verified), read once and refused as a link, plus
+`--anchor-rehearsal-required 0|1`; an optional `--review-record-sha256 <sha256>`
+makes bytes of another sha256 refuse, and phase 89 passes the one the launch
+kept after phase 85;
 phase 68 instead names `--clearing-migration-record <migration-record-path>`,
 the reviewed migration record of this digest, and may only clear expirations;
 the Application Default Credentials are a verified user credential, never a
@@ -378,10 +393,20 @@ and every output are unchanged.
 | `entities_asset_group_asset` | Asset-group entity key plus `asset_id, field_type` |
 | `entities_asset` | Asset-group entity key plus `asset_id` |
 | `entities_asset_group_signal` | Asset-group entity key plus `signal_resource_name` |
+| `entities_listing_group_filter` | Asset-group entity key plus `listing_group_filter_id` |
 | `entities_campaign_asset` | Campaign entity key plus `asset_resource_name, field_type` |
 | `entities_customer_asset` | `snapshot_date, account_id, asset_resource_name, field_type` |
 | `entities_conversion_action` | `snapshot_date, account_id, conversion_action_id` |
 | `entities_customer` | `snapshot_date, account_id`; a row marks that account's entity family complete |
+| `entities_geo_target_country` | `snapshot_date, account_id, country_criterion_id` |
+
+The five breakdown tables have no latest-row key: two rows Google returned
+with the same dimensions are both kept. Their marts read them through
+`raw_latest_load(table, scope)` instead: the raw rows of a table, account and
+day whose `run_id` is the one the `breakdown_coverage` row of that table,
+account and day names. A raw row without such a coverage row is never read.
+`raw_latest` refuses a breakdown table, and `raw_latest_load` refuses every
+other table.
 
 ## Intermediate tables
 
@@ -392,6 +417,7 @@ and every output are unchanged.
 | `int_entities_asset_group` | Asset-group observations and tombstones; `v_int_entities_asset_group` derives current seen bounds. |
 | `int_entities_asset` | One asset-link observation or tombstone per field type, with media/text and eligibility attributes; `v_int_entities_asset` derives current seen bounds. |
 | `int_entities_asset_group_signal` | Signal observations and tombstones; its `v_int_` view derives current seen bounds. |
+| `int_entities_listing_group_filter` | Listing group nodes of each asset group and tombstones, with `listing_group_path` (the node's path dimensions in Google's order, an everything-else node named as such; empty for a root, whose path Google leaves out) and `is_root` (no parent); its `v_int_` view derives current seen bounds. |
 | `int_entities_campaign_asset` | Campaign-asset observations and tombstones; its `v_int_` view derives current seen bounds. |
 | `int_entities_conversion_action` | Conversion-action observations and tombstones with both windows and `primary_for_goal` (NULL for snapshots loaded before the field was extracted); its `v_int_` view derives current seen bounds. |
 | `int_entities_customer` | Account observations; `v_int_entities_customer` derives current seen bounds. Customer rows are not synthetically removed. |
@@ -416,12 +442,19 @@ and every output are unchanged.
 | `mart_entities_campaign_asset` | Campaign-level asset history, including sitelinks, with field type and eligibility history. |
 | `mart_entities_conversion_action` | Conversion action history with category, counting type, status, inclusion flag, action type, and both lookback windows. |
 | `mart_entities_customer` | Account descriptive name, currency, timezone, account status, manager flag, seen bounds, provenance. |
+| `mart_placement` | One row per date, account, campaign, network, placement type, placement, display name and target URL, with the impressions Google reported summed over the raw rows of that key. Campaign name and status come from the campaign snapshot at or before the day (else the earliest later one, with `attribute_provenance = 'assumed-current'`); no snapshot after `as_of` is read. `attribute_provenance` is `observed` for the day's own snapshot, `carried` for an earlier one, `inferred-removed` for a removal and `unavailable`, with no name or status, when no snapshot holds the campaign. A placement Google left unset stays NULL. |
+| `mart_search_term` | One row per date, account, campaign, network and search term, with the seven volume measures Google reported summed over the raw rows of that key; cost is NUMERIC in the account currency, exact to the micro. A term keeps the case and spacing Google returned; an unset term or measure stays NULL. Campaign name, status and provenance come from the spine as in `mart_placement`, the currency from the customer snapshot at or before the day. Only the terms Google lists have rows: no row stands for the rest of the campaign. |
+| `mart_country` | One row per date, account, campaign, network, user country (`country_criterion_id`) and `location_targeted`, with the seven volume measures as in `mart_search_term`. An unset country id or targeting flag stays NULL, never 0 or false. `country_code` and `country_name` come from the account's country list of `as_of`, joined on the account and the id: an id the list lacks, or a rebuild as of a day without a list, keeps the id with an empty code and name. Campaign and currency as in `mart_search_term`. |
+| `mart_product` | One row per date, account, campaign, network and product, with the seven volume measures as in `mart_search_term`. A product is its merchant, channel, language, feed label and item id, with the title, brand and five type levels Google returned for the day, so a title that changed during a day gives a row per title. Every product field but the channel has presence: an unset one stays NULL, an empty text stays empty; the channel keeps the enum name Google returned. `product_item_id` is text. The measures are Google's, with cost and conversions of an ad spread across its products by Google; nothing is allocated further. Campaign and currency as in `mart_search_term`. |
+| `mart_product_group` | One row per date, account, campaign, asset group, network, listing group, its type and its listing source, with the seven volume measures as in `mart_search_term`; every returned row is kept. `node_scope` comes from the row's own type: `leaf` for an included or excluded unit, `subdivision`, or `unknown` when Google returned no type. Path and root flag come from the listing group snapshot at or before the day that is not a tombstone, else the earliest later one (`assumed-current`), never one after `as_of`; a node no snapshot holds has no path (`unavailable`). Campaign, asset group and node each carry their own provenance. Currency as in `mart_search_term`. |
+| `mart_asset_approvals` | One row per asset link and snapshot day (the key of `mart_entities_asset`), written with the snapshot MERGE. Holds the link status, primary status and reasons, the policy approval and review statuses Google sent, `policy_topics` (the distinct topic and type pairs in topic order), `policy_topic_count`, `policy_state` and, for each of the three statuses, the first day the pack stored the current value (`*_since`) with its basis (`*_basis`). `policy_state` is `collected` (Google sent a policy summary), `not-reported` (the fields were asked for and Google sent none) or `not-collected` (a row loaded before the fields were asked for); the topic count is empty unless `collected`. A basis is `change-observed`, `first-reported` or `link-first-seen` when the day before the date is known, so the date is exact to the snapshot; `coverage-start` or `after-gap` when it is not, so the date is a lower bound; `not-collected` or `not-reported` when there is no date. A day is known for an account when it is a complete snapshot day, the account has link rows that day, and all of them come from the run the complete-day marker names; for the policy statuses the rows must also carry the policy fields. Only the links of a known `as_of` are built, and a policy field counts as collected on `as_of` only when the day is known for the policy statuses; the HARD check `assert_asset_approvals_verified` stops the run when an account has links of `as_of` that are not known, or links whose asset row of `as_of` is missing or whose asset or asset group row of `as_of` comes from another run than the marker names (a marker without a run never verifies). |
 
 ## Reporting tables
 
-Dashboards read only the eight materialized tables in `pmax_reporting` (or
+Dashboards read only the materialized tables in `pmax_reporting` (or
 the configured reporting dataset); no view sits in the reporting path. Publication follows successful validation and
-replaces all eight tables together in one transaction. Each table is
+replaces all of them together in one transaction. `asset_approvals` is the
+snapshot of `as_of` itself, not a window of days. Each table is
 truncated and refilled with its mart rows as they are, with no regrouping:
 the HARD uniqueness checks have already proved one row per published key over
 the whole published window. A HARD validation
@@ -447,6 +480,12 @@ view SQL.
 | `pmax_reporting.cohort_campaign` | Campaign, network, basis, action, rung, and evidence dimensions | Cohort CPA, ROAS | `cohort_counting = 'google_lag'` |
 | `pmax_reporting.cohort_asset_group` | Campaign plus asset group, network, basis, action, rung, and evidence dimensions | Cohort CPA, ROAS | `cohort_counting = 'google_lag'` |
 | `pmax_reporting.cohort_asset` | Campaign, asset group, `asset_id`, `field_type`, network, basis, action, rung, and evidence dimensions | Cohort CPA, ROAS | `cohort_counting = 'arp_calendar'` |
+| `pmax_reporting.placements` | Campaign, network, placement type, placement, display name and target URL | None: impressions only | Not applicable |
+| `pmax_reporting.search_terms` | Campaign, network and search term | Search-term CTR, CPA, ROAS | Not applicable |
+| `pmax_reporting.countries` | Campaign, network, user country and targeting | Country CTR, CPA, ROAS | Not applicable |
+| `pmax_reporting.products` | Campaign, network and product | Product CTR, CPA, ROAS | Not applicable |
+| `pmax_reporting.product_groups` | Campaign, asset group, network and leaf listing group of the Shopping source | Product group CTR, CPA, ROAS | Not applicable |
+| `pmax_reporting.asset_approvals` | Asset link of the `as_of` snapshot | None: statuses and dates | Not applicable |
 
 `asset_performance` exposes the joined reason text as
 `asset_primary_status_reasons_text`. Cohort tables carry `cohort_counting`:
@@ -465,7 +504,7 @@ stopped before the run day (the rungs read after the last observation are
 is unknown has `window_days` NULL, `window_provenance = 'unavailable'`, and no
 window rung.
 
-The seven `v_int_entities_*` helper views stay in `pmax_marts`, where the
+The eight `v_int_entities_*` helper views stay in `pmax_marts`, where the
 transforms that build the marts read them for current seen bounds. They are
 not reporting objects, and the Looker reader has no grant on `pmax_marts`.
 
@@ -485,9 +524,9 @@ aggregation gives the calculated field `Auto` aggregation, following Google's
 | Four performance tables | `ctr` | `CASE WHEN SUM(network_impressions) != 0 THEN SUM(network_clicks) / SUM(network_impressions) END` |
 | Four performance tables | `cpa` | `CASE WHEN SUM(network_conversions) != 0 THEN SUM(network_cost) / SUM(network_conversions) END` |
 | Four performance tables | `roas` | `CASE WHEN SUM(network_cost) != 0 THEN SUM(network_conversions_value) / SUM(network_cost) END` |
-| `campaign_truth` | `ctr` | `CASE WHEN SUM(impressions) != 0 THEN SUM(clicks) / SUM(impressions) END` |
-| `campaign_truth` | `cpa` | `CASE WHEN SUM(conversions) != 0 THEN SUM(cost) / SUM(conversions) END` |
-| `campaign_truth` | `roas` | `CASE WHEN SUM(cost) != 0 THEN SUM(conversions_value) / SUM(cost) END` |
+| `campaign_truth` and breakdown tables with cost | `ctr` | `CASE WHEN SUM(impressions) != 0 THEN SUM(clicks) / SUM(impressions) END` |
+| `campaign_truth` and breakdown tables with cost | `cpa` | `CASE WHEN SUM(conversions) != 0 THEN SUM(cost) / SUM(conversions) END` |
+| `campaign_truth` and breakdown tables with cost | `roas` | `CASE WHEN SUM(cost) != 0 THEN SUM(conversions_value) / SUM(cost) END` |
 | Three cohort tables | `cohort_cpa` | `CASE WHEN SUM(cohorted_conversions) != 0 THEN SUM(click_day_cost) / SUM(cohorted_conversions) END` |
 | Three cohort tables | `cohort_roas` | `CASE WHEN SUM(click_day_cost) != 0 THEN SUM(cohorted_value) / SUM(click_day_cost) END` |
 
@@ -512,7 +551,7 @@ dimension distinct. Rungs and bases repeat click-day cost.
 
 The current [pin](../src/pmax_pack/reference/pmaximizer/PIN.md) contains
 BigQuery files 01 to 05, 07, 09, and 10 plus its
-named GAQL inputs. A row outside that pin gives migration context only and
+named GAQL inputs, and two files pinned for mapping only, outside parity. A row outside that pin gives migration context only and
 does not claim a shipped reference file. An entry marked dropped was removed
 on purpose.
 
@@ -533,4 +572,4 @@ on purpose.
 | Upstream 13 | Outside the current pin | No Looker-only output is classified without a pinned file. |
 | Upstream 14 | Outside the current pin | No Looker-only output is classified without a pinned file. |
 | `assetgroupperformance` | Outside the current pin; legacy mapping retained | Additive metrics map to `mart_performance_asset_group`. **Dropped subfield: constant performance label** and its low-asset count. |
-| Upstream 20 | Outside the current pin | No Looker-only output is classified without a pinned file. |
+| `google_ads_queries/pmax_placement_view.sql` and `bq_queries/20-placements_view.sql` | Pinned for mapping only, outside parity | `pmax_reporting.placements`: the same placement fields and impressions by day. The upstream query keeps enabled campaigns only; the published table keeps every status in `campaign_status`, so filter `campaign_status = 'ENABLED'` to compare. |

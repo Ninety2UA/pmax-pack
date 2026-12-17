@@ -56,10 +56,43 @@ published table holds outside them is kept, and check 9 fails it):
                        snapshots by the rules of int_lookback_windows.sql: the
                        pipeline's stored ones in the marts dataset, else the latest
                        raw load of each day.
-    9 published_as_of  Every published row is dated inside the published window and
-                       carries an as_of and a run_id; every table holds one as_of and
-                       one run_id, the same in all of them, and the as_of is --as-of
-                       when given.
+    9 published_as_of  All fourteen published tables exist. Every row of a window table
+                       is dated inside the published window, every row of
+                       asset_approvals is the snapshot of as_of, and every row carries
+                       an as_of and a run_id; every table holds one as_of and one
+                       run_id, the same in all of them, the as_of is --as-of and the
+                       run_id is --expect-run-id when given.
+   10 breakdown_coverage
+                       The expected accounts (the raw customer snapshot of as_of,
+                       campaign_truth and breakdown_coverage in the published window;
+                       none at all fails) have, on every published day, one coverage
+                       row for each of the five breakdown tables, all of one run; the
+                       raw rows of each table and day are the rows of that run, as many
+                       as the coverage counts. A raw table the reader cannot find
+                       fails; it is not read as a table without rows.
+   11 breakdown_tables Each breakdown table equals the covered raw load of its report,
+                       summed by every dimension Google returned: the rows each table
+                       publishes (product_groups: the units of the Shopping source),
+                       keys both ways null-safe, counts exactly, cost in whole micros,
+                       conversions within the tolerance, NULL apart from 0; and the
+                       attributes it derives as of the day, each with its provenance
+                       (campaign name and status, the account currency, country code
+                       and name, a listing group's asset group name, path and root flag).
+                       It judges coverage on its own: a missing coverage table, raw rows
+                       no coverage row of their run counts, a missing raw table and a
+                       contracted column the table lacks all fail.
+   12 breakdown_cost_bound
+                       Breakdown cost per day, account, campaign and network does not
+                       exceed campaign_truth's; every key above it is listed, with each
+                       table's cost and share of the campaign cost per account and
+                       currency, and rows without a cost counted as unavailable.
+   13 asset_approvals  asset_approvals of as_of equals a walk over the raw link
+                       snapshots on the complete days (--marts-dataset, else the raw
+                       rule): links, their names as of that day, statuses, policy
+                       state, topic and type pairs, and each status's date and basis.
+
+Checks 10 to 13 judge the published window of as_of whatever --start and
+--end say.
 
 and against Google Ads exports (CSV from the Google Ads UI):
 
@@ -86,7 +119,7 @@ they are.
 
 Usage:
     PMAX_CONFIG=config.yaml python scripts/number_check.py [--twin] [--raw-as-of TIMESTAMP]
-        [--as-of DATE] [--marts-dataset DATASET] [--gads FILE ...] [--json]
+        [--as-of DATE] [--expect-run-id RUN] [--marts-dataset DATASET] [--gads FILE ...] [--json]
 """
 from __future__ import annotations
 
@@ -107,7 +140,8 @@ from pathlib import Path
 from typing import Any
 
 CHECKS = ("raw_performance", "spending_keys", "cohort_cost", "provenance", "gads",
-          "cohort_values", "cohort_rows", "published_as_of")
+          "cohort_values", "cohort_rows", "published_as_of", "breakdown_coverage", "breakdown_tables",
+          "breakdown_cost_bound", "asset_approvals")
 TITLES = {
     "raw_performance": "performance tables equal raw",
     "spending_keys": "spending keys present in the cohort tables",
@@ -117,10 +151,19 @@ TITLES = {
     "cohort_values": "cohort counts and values equal raw lag rows and observations",
     "cohort_rows": "cohort rows and their windows follow the raw data and the config",
     "published_as_of": "published rows lie in the published window with the as_of and run that publish them",
+    "breakdown_coverage": "every expected account and day has one coverage run for the breakdown tables",
+    "breakdown_tables": "breakdown tables equal the covered raw load of their report",
+    "breakdown_cost_bound": "breakdown cost stays within the campaign's cost",
+    "asset_approvals": "asset approvals equal the walk over the raw link snapshots",
 }
 # Every published table, each with an as_of column the publishing run writes.
+# A window table holds the days of the published window; a snapshot table
+# holds the as_of day's snapshot only.
+SNAPSHOT_TABLES = ("asset_approvals",)
 PUBLISHED_TABLES = ("performance_campaign", "performance_asset_group", "performance_asset", "asset_performance",
-                    "campaign_truth", "cohort_campaign", "cohort_asset_group", "cohort_asset")
+                    "campaign_truth", "cohort_campaign", "cohort_asset_group", "cohort_asset", "placements",
+                    "search_terms", "countries", "products", "product_groups", *SNAPSHOT_TABLES)
+WINDOW_TABLES = tuple(table for table in PUBLISHED_TABLES if table not in SNAPSHOT_TABLES)
 DEFAULT_AGES = (0, 1, 3, 5, 7, 14, 30)
 # The pack's default reporting window (config reporting_window_days).
 DEFAULT_REPORTING_WINDOW_DAYS = 90
@@ -207,6 +250,7 @@ class BigQuerySource:
         self.location = location
         self.as_of = as_of
         self.as_of_datasets = frozenset(as_of_datasets) if as_of is not None else frozenset()
+        self._found: dict[tuple[str, str], bool] = {}
 
     def ref(self, dataset: str, table: str, alias: str | None = None) -> str:
         text = f"`{self.project}.{dataset}.{table}`"
@@ -221,10 +265,24 @@ class BigQuerySource:
         return [dict(row.items()) for row in job.result()]
 
     def has_table(self, dataset: str, table: str) -> bool:
-        """The pack creates every raw table it names, so a missing one is an
-        input error that the query itself reports."""
-        del dataset, table
-        return True
+        """Whether the table exists, from the catalog as DuckDBSource reads
+        it: an installation that predates a table has no such table, and the
+        checks report it missing instead of stopping on the query. A table
+        read as of an earlier moment is looked up as it is now."""
+        return self.exists(dataset, table)
+
+    def exists(self, dataset: str, table: str) -> bool:
+        """Whether the table exists now: a published table the checker must
+        find is looked up, not assumed."""
+        from google.api_core.exceptions import NotFound
+
+        if (dataset, table) not in self._found:
+            try:
+                self.client.get_table(f"{self.project}.{dataset}.{table}")
+                self._found[(dataset, table)] = True
+            except NotFound:
+                self._found[(dataset, table)] = False
+        return self._found[(dataset, table)]
 
 
 class DuckDBSource:
@@ -246,6 +304,8 @@ class DuckDBSource:
         return bool(self.connection.execute(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
             [dataset, table]).fetchone()[0])
+
+    exists = has_table
 
 
 # ------------------------------------------------------------------ helpers
@@ -328,7 +388,10 @@ def _key_text(key: tuple, names: Sequence[str]) -> str:
 
 
 def _day_column(table: str) -> str:
-    """The date column of a published table: the click date of a cohort table."""
+    """The date column of a published table: the click date of a cohort table,
+    the snapshot date of a snapshot table."""
+    if table in SNAPSHOT_TABLES:
+        return "snapshot_date"
     return "click_date" if table.startswith("cohort_") else "date"
 
 
@@ -344,8 +407,8 @@ def published_window(source: Any, ds: Datasets) -> tuple[date, date, date]:
     row = rows[0]
     first, last = row["first_day"], row["last_day"]
     as_of = row["as_of"] or last + timedelta(days=1)
-    others = [table for table in PUBLISHED_TABLES
-              if table != "performance_campaign" and source.has_table(ds.reporting, table)]
+    others = [table for table in WINDOW_TABLES
+              if table != "performance_campaign" and source.exists(ds.reporting, table)]
     if others:
         for bound in source.query(" UNION ALL ".join(
                 f"SELECT MIN({_day_column(t)}) AS first_day, MAX({_day_column(t)}) AS last_day"
@@ -2513,15 +2576,19 @@ def check_cohort_values(source, ds, start, end, as_of, *, atol, rtol, examples,
 
 
 def check_published_as_of(source, ds, as_of: date, *, expected: date | None = None,
-                          reporting_window_days: int = DEFAULT_REPORTING_WINDOW_DAYS) -> CheckResult:
-    """The published generation: its days, its as_of and its run id.
+                          reporting_window_days: int = DEFAULT_REPORTING_WINDOW_DAYS,
+                          expected_run_id: str | None = None) -> CheckResult:
+    """The published generation: its tables, its days, its as_of and its run id.
 
-    The publish step writes every table in one statement each, from as_of
-    minus the reporting window to the day before as_of, with one as_of and
-    one run id on every row. So every row of every published table is dated
-    inside that window, every row carries an as_of and a run id, every table
-    holds one as_of, the same in all of them, and one run id, the same in all
-    of them. With ``expected`` (--as-of) the as_of must equal that day.
+    The publish step writes every table in one statement each, a window table
+    from as_of minus the reporting window to the day before as_of and a
+    snapshot table on the as_of day, with one as_of and one run id on every
+    row. So every published table exists, every row of a window table is
+    dated inside that window and every row of a snapshot table on as_of, every
+    row carries an as_of and a run id, every table holds one as_of, the same
+    in all of them, and one run id, the same in all of them. With ``expected``
+    (--as-of) the as_of must equal that day, with ``expected_run_id``
+    (--expect-run-id) the run id must be that one.
     """
     result = CheckResult(9, "published_as_of", "PASS")
     tables: dict[str, Any] = {}
@@ -2529,14 +2596,16 @@ def check_published_as_of(source, ds, as_of: date, *, expected: date | None = No
     run_ids: set[str] = set()
     first_day, last_day = as_of - timedelta(days=reporting_window_days), as_of - timedelta(days=1)
     for table in PUBLISHED_TABLES:
-        if not source.has_table(ds.reporting, table):
+        if not source.exists(ds.reporting, table):
+            failures.append(f"{table}: missing")
             continue
         ref = source.ref(ds.reporting, table)
         day = _day_column(table)
+        low, high = (as_of, as_of) if table in SNAPSHOT_TABLES else (first_day, last_day)
         row = source.query(
             f"SELECT MIN(as_of) AS low, MAX(as_of) AS high, COUNT(*) AS row_count, COUNT(as_of) AS as_of_rows,"
             f" COUNT(run_id) AS run_rows, COUNT(DISTINCT run_id) AS runs, MIN(run_id) AS run,"
-            f" SUM(CASE WHEN {day} IS NULL OR {day} < {_sql_date(first_day)} OR {day} > {_sql_date(last_day)}"
+            f" SUM(CASE WHEN {day} IS NULL OR {day} < {_sql_date(low)} OR {day} > {_sql_date(high)}"
             f" THEN 1 ELSE 0 END) AS outside, MIN({day}) AS first_day, MAX({day}) AS last_day FROM {ref}")[0]
         if not row["row_count"]:
             continue
@@ -2556,7 +2625,11 @@ def check_published_as_of(source, ds, as_of: date, *, expected: date | None = No
             failures.append(f"{table}: {entry['run_ids']} run ids, one publish writes one")
         elif row["run"] is not None:
             run_ids.add(row["run"])
-        if entry["outside_window"]:
+        if entry["outside_window"] and table in SNAPSHOT_TABLES:
+            failures.append(f"{table}: {entry['outside_window']} rows of another snapshot than"
+                            f" {as_of.isoformat()} (or without a date); the table holds"
+                            f" {_plain(row['first_day'])} to {_plain(row['last_day'])}")
+        elif entry["outside_window"]:
             failures.append(f"{table}: {entry['outside_window']} rows dated outside the published window"
                             f" {first_day.isoformat()} to {last_day.isoformat()} (or without a date); the table"
                             f" holds {_plain(row['first_day'])} to {_plain(row['last_day'])}")
@@ -2570,12 +2643,18 @@ def check_published_as_of(source, ds, as_of: date, *, expected: date | None = No
         result.lines.append(f"--as-of {expected.isoformat()}")
         if expected != as_of:
             failures.append(f"published as_of {as_of.isoformat()}, --as-of {expected.isoformat()}")
+    if expected_run_id is not None:
+        result.lines.append(f"--expect-run-id {expected_run_id}")
+        other = sorted(run for run in run_ids if run != expected_run_id)
+        if other or not run_ids:
+            failures.append(f"the published tables name {', '.join(other) or 'no run'},"
+                            f" --expect-run-id {expected_run_id}")
     for failure in failures:
         result.lines.append(f"  {failure}")
     if failures:
         result.status = "FAIL"
-    result.data = {"as_of": as_of.isoformat(), "expected": _plain(expected), "tables": tables,
-                   "run_ids": sorted(run_ids), "failures": failures}
+    result.data = {"as_of": as_of.isoformat(), "expected": _plain(expected), "expected_run_id": expected_run_id,
+                   "tables": tables, "run_ids": sorted(run_ids), "failures": failures}
     return result
 
 
@@ -2989,6 +3068,907 @@ def check_gads(source, ds, exports: Sequence[Path], window: tuple[date, date], *
 # ---------------------------------------------------------------- runner
 
 
+# ------------------------------------------------------- the breakdown reports
+#
+# Briefed from Google's reports, not from the mart SQL. A breakdown table is
+# the covered raw load of its report (the rows of the run its coverage row
+# names), summed by every dimension Google returned; the approval table is a
+# walk over the raw link snapshots on the complete days.
+
+BREAKDOWN_COVERAGE = "breakdown_coverage"
+LINK_TABLE = "entities_asset_group_asset"
+COUNTRY_LIST_TABLE = "entities_geo_target_country"
+LISTING_GROUP_TABLE = "entities_listing_group_filter"
+ASSET_GROUP_ENTITY_TABLE = "entities_asset_group"
+ASSET_ENTITY_TABLE = "entities_asset"
+UNIT_TYPES = frozenset({"UNIT_INCLUDED", "UNIT_EXCLUDED"})
+SEVEN_MEASURES = ("impressions", "clicks", "cost", "conversions", "conversions_value",
+                  "all_conversions", "all_conversions_value")
+EXACT_MEASURES = frozenset({"impressions", "clicks"})
+APPROVAL_STATUSES = ("primary_status", "policy_approval_status", "policy_review_status")
+APPROVAL_KEY = ("account_id", "campaign_id", "asset_group_id", "asset_id", "field_type")
+
+
+def _shopping_leaf(row: dict) -> bool:
+    """The rows product_groups publishes: a unit of the Shopping source."""
+    return row.get("listing_group_type") in UNIT_TYPES and row.get("listing_source") == "SHOPPING"
+
+
+@dataclass(frozen=True)
+class TableContract:
+    """One published breakdown table as Google's report defines it: the raw
+    table it comes from, its key (every returned dimension), its measures,
+    which raw rows it publishes and which attributes it derives."""
+
+    table: str
+    raw: str
+    keys: tuple[str, ...]
+    measures: tuple[str, ...]
+    eligible: Any = None
+    attributes: tuple[str, ...] = ("campaign_name", "campaign_status", "attribute_provenance")
+
+
+_ON_DAY = ("date", "account_id", "campaign_id", "ad_network_type")
+# The campaign as of the day with its provenance, and the account currency of
+# the day on a table with cost.
+_CAMPAIGN = ("campaign_name", "campaign_status", "attribute_provenance")
+_WITH_COST = _CAMPAIGN + ("currency_code",)
+PRODUCT_DIMENSIONS = ("product_merchant_id", "product_channel", "product_language",
+                      "product_feed_label", "product_item_id", "product_title", "product_brand",
+                      "product_type_l1", "product_type_l2", "product_type_l3", "product_type_l4",
+                      "product_type_l5")
+TABLE_CONTRACTS: dict[str, TableContract] = {
+    "placements": TableContract(
+        "placements", "breakdown_placement",
+        _ON_DAY + ("placement_type", "placement", "display_name", "target_url"), ("impressions",)),
+    "search_terms": TableContract(
+        "search_terms", "breakdown_search_term", _ON_DAY + ("search_term",), SEVEN_MEASURES,
+        attributes=_WITH_COST),
+    "countries": TableContract(
+        "countries", "breakdown_country", _ON_DAY + ("country_criterion_id", "location_targeted"),
+        SEVEN_MEASURES, attributes=_WITH_COST + ("country_code", "country_name")),
+    "products": TableContract(
+        "products", "breakdown_product", _ON_DAY + PRODUCT_DIMENSIONS, SEVEN_MEASURES,
+        attributes=_WITH_COST),
+    "product_groups": TableContract(
+        "product_groups", "breakdown_product_group",
+        ("date", "account_id", "campaign_id", "asset_group_id", "ad_network_type",
+         "listing_group_filter_id", "listing_group_type", "listing_source"),
+        SEVEN_MEASURES, _shopping_leaf,
+        _WITH_COST + ("asset_group_name", "asset_group_provenance", "listing_group_path", "is_root",
+                      "listing_group_provenance")),
+}
+# The tables whose cost Google's own report relates to the campaign's: the
+# bound is listed for them. Placements report impressions only.
+COST_BOUND_TABLES = ("search_terms", "countries", "products", "product_groups")
+
+
+def _list_found(lines: list[str], found: dict[str, list[str]], examples: int) -> dict[str, int]:
+    """Append each kind of failure with its count and first examples; return the counts."""
+    for kind, items in found.items():
+        lines.append(f"  {kind}: {len(items)}")
+        lines += [f"    {item}" for item in items[:examples]]
+    return {kind: len(items) for kind, items in found.items()}
+
+
+def _published_days(as_of: date, reporting_window_days: int) -> list[date]:
+    first = as_of - timedelta(days=reporting_window_days)
+    return [first + timedelta(days=n) for n in range(reporting_window_days)]
+
+
+def _sum_present(values: Iterable[Any]) -> Any:
+    """SUM as SQL computes it: NULL rows are skipped, and no value is NULL."""
+    present = [v for v in values if v is not None]
+    return sum(present) if present else None
+
+
+def _micros(cost: Any) -> Any:
+    """A published NUMERIC cost in whole micros, or the exact Decimal when it is not whole."""
+    if cost is None:
+        return None
+    micros = Decimal(str(cost)) * 1_000_000
+    return int(micros) if micros == micros.to_integral_value() else micros
+
+
+def _latest_rows(rows: Iterable[dict], key: Sequence[str]) -> list[dict]:
+    """The newest load of each key, as raw_latest keeps it."""
+    newest: dict[tuple, dict] = {}
+    for row in rows:
+        k = tuple(row.get(c) for c in key)
+        if k not in newest or _load_key(row) > _load_key(newest[k]):
+            newest[k] = row
+    return list(newest.values())
+
+
+class _Complete:
+    """The complete snapshot days up to as_of, with the run each day's marker
+    names: from int_complete_snapshot_days of --marts-dataset when it has
+    one, else by the pack's rule from the raw customer and campaign loads."""
+
+    def __init__(self, source: Any, ds: Datasets, as_of: date) -> None:
+        self.marker: dict[tuple[Any, date], Any] = {}
+        if ds.marts and source.has_table(ds.marts, COMPLETE_DAYS_TABLE):
+            self.origin = f"{ds.marts}.{COMPLETE_DAYS_TABLE}"
+            for row in source.query(
+                    f"SELECT account_id, snapshot_date, source_run_id"
+                    f" FROM {source.ref(ds.marts, COMPLETE_DAYS_TABLE)}"
+                    f" WHERE snapshot_date <= {_sql_date(as_of)}"):
+                self.marker[(row["account_id"], row["snapshot_date"])] = row["source_run_id"]
+            return
+        self.origin = "the raw customer and campaign loads"
+        entities = _RawEntities.read(source, ds, as_of)
+        for day_key, customers in (entities.customers or {}).items():
+            if _complete_by_rule(customers, (entities.campaigns or {}).get(day_key, [])):
+                self.marker[day_key] = max(customers, key=_load_key)["run_id"]
+
+    def days(self, account: Any) -> list[date]:
+        return sorted(day for acct, day in self.marker if acct == account)
+
+
+class _History:
+    """One entity table's snapshots on complete days up to as_of, as its int
+    entity table keeps them: each day's newest load, and, given ``removed``,
+    a tombstone on the next complete day after a day the entity was seen on
+    when that day does not hold it. ``first_seen`` is the first day each
+    entity was seen on, which decides the provenance 'assumed-current'."""
+
+    def __init__(self, source: Any, ds: Datasets, as_of: date, complete: "_Complete", table: str,
+                 key: Sequence[str], value: Any, removed: Any = None) -> None:
+        self.snapshots: dict[tuple, list[tuple[date, Any]]] = defaultdict(list)
+        self.first_seen: dict[tuple, date] = {}
+        if not source.has_table(ds.raw, table):
+            return
+        rows = _latest_rows(source.query(
+            f"SELECT * FROM {source.ref(ds.raw, table)} WHERE snapshot_date <= {_sql_date(as_of)}"),
+            ("snapshot_date", *key))
+        seen: dict[tuple, set[date]] = defaultdict(set)
+        for row in rows:
+            if (row["account_id"], row["snapshot_date"]) not in complete.marker:
+                continue
+            entity = tuple(row.get(c) for c in key)
+            seen[entity].add(row["snapshot_date"])
+            self.snapshots[entity].append((row["snapshot_date"], value(row)))
+        for entity, days in seen.items():
+            self.first_seen[entity] = min(days)
+            if removed is None:
+                continue
+            complete_days = complete.days(entity[0])
+            for day in days:
+                later = [d for d in complete_days if d > day]
+                if later and later[0] not in days:
+                    self.snapshots[entity].append((later[0], removed))
+
+    def on(self, entity: tuple, day: date) -> Any:
+        """The snapshot of exactly that day, or None."""
+        return next((value for d, value in self.snapshots.get(entity, []) if d == day), None)
+
+
+def _provenance(picked: Any, provenance: str, day: date, first_seen: date | None) -> str:
+    """The provenance of an attribute picked as of the day: unavailable without
+    a snapshot, assumed-current from a snapshot after the day, else the
+    snapshot's own."""
+    if picked is None:
+        return "unavailable"
+    if first_seen is not None and day < first_seen:
+        return "assumed-current"
+    return provenance
+
+
+def _as_of_pick(snapshots: Sequence[tuple[date, Any]], day: date, as_of: date) -> Any:
+    """The pack's order: the newest snapshot at or before the day, else the
+    earliest later one, never one after as_of; None without one."""
+    dated = _as_of_pick_dated(snapshots, day, as_of)
+    return dated[1] if dated is not None else None
+
+
+def _as_of_pick_dated(snapshots: Sequence[tuple[date, Any]], day: date,
+                      as_of: date) -> tuple[date, Any] | None:
+    """_as_of_pick with the day of the snapshot it picked."""
+    usable = [(d, v) for d, v in snapshots if d <= as_of]
+    before = [(d, v) for d, v in usable if d <= day]
+    if before:
+        return max(before, key=lambda item: item[0])
+    after = [(d, v) for d, v in usable if d > day]
+    return min(after, key=lambda item: item[0]) if after else None
+
+
+def _carried(provenance: str | None, picked_on: date | None, day: date) -> str | None:
+    """An observation of an earlier snapshot than the day is carried."""
+    if provenance == "observed" and picked_on is not None and picked_on < day:
+        return "carried"
+    return provenance
+
+
+class _Attributes:
+    """What a published breakdown row derives, read from raw: the campaign's
+    name, status and provenance as of the day (a campaign gone on a complete
+    day reads as removed, as the entity table writes it), the account currency
+    as of the day, the country code and name from the account's country list
+    of as_of, and for a listing group its asset group's name and the node's
+    path and root flag as of the day, each with its provenance (removed nodes
+    are skipped: a removed node keeps its last path)."""
+
+    def __init__(self, source: Any, ds: Datasets, as_of: date, complete: _Complete,
+                 tables: Iterable[str]) -> None:
+        self.as_of = as_of
+        self._picked: dict[tuple, Any] = {}
+        self.countries: dict[tuple, tuple] = {}
+        tables = set(tables)
+        self.campaigns = _History(
+            source, ds, as_of, complete, CAMPAIGN_ENTITY_TABLE, ("account_id", "campaign_id"),
+            lambda row: (row.get("campaign_name"), row.get("status"), "observed"),
+            (None, "REMOVED", "inferred-removed"))
+        self.customers = _History(
+            source, ds, as_of, complete, CUSTOMER_TABLE, ("account_id",),
+            lambda row: row.get("currency_code")) if tables & set(COST_BOUND_TABLES) else None
+        self.asset_groups = _History(
+            source, ds, as_of, complete, ASSET_GROUP_ENTITY_TABLE,
+            ("account_id", "campaign_id", "asset_group_id"),
+            lambda row: (row.get("asset_group_name"), "observed"),
+            (None, "inferred-removed")) if "product_groups" in tables else None
+        self.nodes = _History(
+            source, ds, as_of, complete, LISTING_GROUP_TABLE,
+            ("account_id", "asset_group_id", "listing_group_filter_id"),
+            lambda row: (_listing_group_path(row.get("path_dimensions")),
+                         row.get("parent_listing_group_filter") is None)) if "product_groups" in tables else None
+        if "countries" in tables and source.has_table(ds.raw, COUNTRY_LIST_TABLE):
+            for row in _latest_rows(source.query(
+                    f"SELECT * FROM {source.ref(ds.raw, COUNTRY_LIST_TABLE)}"
+                    f" WHERE snapshot_date = {_sql_date(as_of)}"),
+                    ("snapshot_date", "account_id", "country_criterion_id")):
+                self.countries[(row["account_id"], row["country_criterion_id"])] = (
+                    row.get("country_code"), row.get("country_name"))
+
+    def _pick_dated(self, history: _History, key: tuple, day: date) -> tuple[date, Any] | None:
+        """_as_of_pick_dated of one key and day, worked out once: many rows share them."""
+        if (id(history), key, day) not in self._picked:
+            self._picked[(id(history), key, day)] = _as_of_pick_dated(
+                history.snapshots.get(key, []), day, self.as_of)
+        return self._picked[(id(history), key, day)]
+
+    def _pick(self, history: _History, key: tuple, day: date) -> Any:
+        dated = self._pick_dated(history, key, day)
+        return dated[1] if dated is not None else None
+
+    def expected(self, contract: TableContract, row: dict) -> dict[str, Any]:
+        day = row["date"]
+        campaign = (row["account_id"], row["campaign_id"])
+        # A campaign name of an earlier snapshot than the day's is carried,
+        # as the breakdown marts label it; a removal keeps its own label.
+        campaign_on, picked = self._pick_dated(self.campaigns, campaign, day) or (None, None)
+        name, status, provenance = picked or (None, None, None)
+        out = {"campaign_name": name, "campaign_status": status,
+               "attribute_provenance": _carried(
+                   _provenance(picked, provenance, day, self.campaigns.first_seen.get(campaign)),
+                   campaign_on, day)}
+        if "currency_code" in contract.attributes:
+            out["currency_code"] = self._pick(self.customers, (row["account_id"],), day)
+        if contract.table == "countries":
+            code, country = self.countries.get(
+                (row["account_id"], row["country_criterion_id"]), (None, None))
+            out.update(country_code=code, country_name=country)
+        if contract.table == "product_groups":
+            # A name or path taken from an earlier snapshot than the day's is
+            # carried; a removal and a later snapshot keep their own labels.
+            group = (row["account_id"], row["campaign_id"], row["asset_group_id"])
+            group_on, picked = self._pick_dated(self.asset_groups, group, day) or (None, None)
+            group_name, group_provenance = picked or (None, None)
+            node = (row["account_id"], row["asset_group_id"], row["listing_group_filter_id"])
+            node_on, node_picked = self._pick_dated(self.nodes, node, day) or (None, None)
+            path, root = node_picked or (None, None)
+            out.update(asset_group_name=group_name,
+                       asset_group_provenance=_carried(
+                           _provenance(picked, group_provenance, day,
+                                       self.asset_groups.first_seen.get(group)), group_on, day),
+                       listing_group_path=path, is_root=root,
+                       listing_group_provenance=_carried(
+                           _provenance(node_picked, "observed", day,
+                                       self.nodes.first_seen.get(node)), node_on, day))
+        return out
+
+
+def _listing_group_path(dimensions: Any) -> str:
+    """The path text of a node, in Google's order: each dimension with its
+    level or index, and `everything else` for the node no sibling names."""
+    if isinstance(dimensions, str):
+        dimensions = json.loads(dimensions)
+    parts = []
+    for d in sorted(dimensions or [], key=lambda d: d.get("position") or 0):
+        if d.get("dimension") is None:
+            continue
+        label = d["dimension"]
+        for extra in (d.get("level"), d.get("attribute_index")):
+            if extra is not None:
+                label += f" {extra}"
+        value = "everything else" if d.get("is_everything_else") else (d.get("value") or "")
+        parts.append(f"{label}: {value}")
+    return " > ".join(parts)
+
+
+class _Covered:
+    """The coverage of the published window and the raw rows of each
+    breakdown table in it."""
+
+    def __init__(self, source: Any, ds: Datasets, days: Sequence[date]) -> None:
+        self.days = list(days)
+        low, high = _sql_date(self.days[0]), _sql_date(self.days[-1])
+        self.findings: tuple | None = None
+        self.rows: dict[tuple, list[dict]] = defaultdict(list)
+        self.present = source.has_table(ds.raw, BREAKDOWN_COVERAGE)
+        if self.present:
+            for row in source.query(
+                    f"SELECT table_name, account_id, date, run_id, row_count"
+                    f" FROM {source.ref(ds.raw, BREAKDOWN_COVERAGE)}"
+                    f" WHERE date BETWEEN {low} AND {high}"):
+                self.rows[(row["table_name"], row["account_id"], row["date"])].append(row)
+        self.raw: dict[str, list[dict]] = {}
+        # A raw table the reader cannot find is an input that is missing, not
+        # a table without rows: the checks report it.
+        self.absent = [contract.raw for contract in TABLE_CONTRACTS.values()
+                       if not source.has_table(ds.raw, contract.raw)]
+        for contract in TABLE_CONTRACTS.values():
+            columns = dict.fromkeys((*contract.keys, *("cost_micros" if m == "cost" else m
+                                                        for m in contract.measures), "run_id"))
+            self.raw[contract.raw] = source.query(
+                f"SELECT {', '.join(columns)} FROM {source.ref(ds.raw, contract.raw)}"
+                f" WHERE date BETWEEN {low} AND {high}"
+            ) if source.has_table(ds.raw, contract.raw) else []
+
+    def run(self, table: str, account: Any, day: date) -> Any:
+        rows = self.rows.get((table, account, day), [])
+        return rows[0]["run_id"] if len(rows) == 1 else None
+
+    def uncovered(self, contract: TableContract) -> int:
+        """Raw rows of the window that no single coverage row of their run counts."""
+        return sum(1 for row in self.raw[contract.raw]
+                   if row["run_id"] is None
+                   or row["run_id"] != self.run(contract.raw, row["account_id"], row["date"]))
+
+    def covered(self, contract: TableContract) -> list[dict]:
+        """The raw rows of the covered load that the table publishes."""
+        rows = [row for row in self.raw[contract.raw]
+                if row["run_id"] is not None
+                and row["run_id"] == self.run(contract.raw, row["account_id"], row["date"])]
+        return [row for row in rows if contract.eligible is None or contract.eligible(row)]
+
+
+def _expected_accounts(source: Any, ds: Datasets, as_of: date, covered: _Covered) -> dict[str, set]:
+    days = covered.days
+    sets: dict[str, set] = {"customer snapshot": set(), "campaign_truth": set(), "breakdown_coverage": set()}
+    if source.has_table(ds.raw, CUSTOMER_TABLE):
+        sets["customer snapshot"] = {row["account_id"] for row in source.query(
+            f"SELECT DISTINCT account_id FROM {source.ref(ds.raw, CUSTOMER_TABLE)}"
+            f" WHERE snapshot_date = {_sql_date(as_of)}")}
+    if source.exists(ds.reporting, "campaign_truth"):
+        sets["campaign_truth"] = {row["account_id"] for row in source.query(
+            f"SELECT DISTINCT account_id FROM {source.ref(ds.reporting, 'campaign_truth')}"
+            f" WHERE date BETWEEN {_sql_date(days[0])} AND {_sql_date(days[-1])}")}
+    sets["breakdown_coverage"] = {account for _, account, _ in covered.rows}
+    return sets
+
+
+def _coverage_findings(source, ds, as_of: date, covered: _Covered) -> tuple[dict, set, list]:
+    """Check 10's rules over the published window: the expected accounts and
+    (kind, tables, text) for every breach, tables naming the breakdown tables
+    it concerns or None for the whole window. Read once per covered window."""
+    if covered.findings is not None:
+        return covered.findings
+    tables = [contract.raw for contract in TABLE_CONTRACTS.values()]
+    findings: list[tuple[str, tuple | None, str]] = []
+    sets = _expected_accounts(source, ds, as_of, covered)
+    accounts = set().union(*sets.values())
+    if not covered.present:
+        findings.append(("no coverage table", None, f"{ds.raw}.{BREAKDOWN_COVERAGE} is missing"))
+    for table in covered.absent:
+        findings.append(("raw table missing", (table,), f"{ds.raw}.{table}"))
+    if not accounts:
+        findings.append(("no expected account", None,
+                         "no account in the raw customer snapshot, campaign_truth or breakdown_coverage"))
+    for (table, account, day), rows in sorted(covered.rows.items(), key=str):
+        if table not in tables:
+            findings.append(("coverage of a table the pack does not publish", (table,),
+                             f"{table} {account} {day}"))
+        if len(rows) > 1:
+            findings.append(("second coverage row", (table,), f"{table} account {account} {day}"))
+    for account in sorted(accounts, key=str):
+        for day in covered.days:
+            runs = {row["run_id"] for table in tables
+                    for row in covered.rows.get((table, account, day), [])}
+            missing = [table for table in tables if not covered.rows.get((table, account, day))]
+            if missing:
+                findings.append(("no coverage", tuple(missing),
+                                 f"account {account} {day}: {', '.join(missing)}"))
+            if len(runs) > 1:
+                findings.append(("two coverage runs", None,
+                                 f"account {account} {day}: {', '.join(sorted(map(str, runs)))}"))
+    for table in tables:
+        counts: Counter = Counter((row["account_id"], row["date"], row["run_id"])
+                                  for row in covered.raw[table])
+        for (account, day, run), count in sorted(counts.items(), key=str):
+            if covered.run(table, account, day) != run:
+                findings.append(("raw rows of another run than their coverage row", (table,),
+                                 f"{table} account {account} {day}: {count} rows of run {run}"))
+        for (name, account, day), rows in covered.rows.items():
+            if name != table or len(rows) != 1:
+                continue
+            have = counts.get((account, day, rows[0]["run_id"]), 0)
+            if have != int(rows[0]["row_count"]):
+                findings.append(("raw count differs from the coverage count", (table,),
+                                 f"{table} account {account} {day}: {have} raw rows,"
+                                 f" coverage {rows[0]['row_count']}"))
+    covered.findings = (sets, accounts, findings)
+    return covered.findings
+
+
+def check_breakdown_coverage(source, ds, as_of: date, *, reporting_window_days: int,
+                             examples: int, covered: _Covered | None = None) -> CheckResult:
+    """Every expected account and day of the published window holds one
+    coverage row per breakdown table, all from one run, and the raw rows of
+    each table and day are exactly the rows of that run its coverage counts."""
+    result = CheckResult(10, "breakdown_coverage", "PASS")
+    covered = covered or _Covered(source, ds, _published_days(as_of, reporting_window_days))
+    sets, accounts, findings = _coverage_findings(source, ds, as_of, covered)
+    result.lines.append(
+        f"expected accounts: {len(accounts)} (customer snapshot of {as_of.isoformat()}:"
+        f" {len(sets['customer snapshot'])}, campaign_truth: {len(sets['campaign_truth'])},"
+        f" breakdown_coverage: {len(sets['breakdown_coverage'])}); {len(covered.days)} published days")
+    failures: dict[str, list[str]] = defaultdict(list)
+    for kind, _tables, text in findings:
+        failures[kind].append(text)
+    counts = _list_found(result.lines, failures, examples)
+    if failures:
+        result.status = "FAIL"
+    result.data = {"accounts": sorted(map(str, accounts)), "days": len(covered.days), "failures": counts}
+    return result
+
+
+def _compare_breakdown(contract: TableContract, raw_rows: list[dict], published: list[dict],
+                       attributes: _Attributes | None, *, atol: float, rtol: float
+                       ) -> dict[str, list[str]]:
+    keys = contract.keys
+    summed: dict[tuple, dict] = {}
+    for row in raw_rows:
+        summed.setdefault(tuple(row.get(c) for c in keys), {"rows": []})["rows"].append(row)
+    expected: dict[tuple, dict] = {}
+    for key, group in summed.items():
+        want = {}
+        for measure in contract.measures:
+            column = "cost_micros" if measure == "cost" else measure
+            want[measure] = _sum_present(row.get(column) for row in group["rows"])
+        expected[key] = {**dict(zip(keys, key)), **want}
+    have: dict[tuple, list[dict]] = defaultdict(list)
+    for row in published:
+        have[tuple(row.get(c) for c in keys)].append(row)
+    found: dict[str, list[str]] = defaultdict(list)
+    for key in sorted(set(expected) - set(have), key=str):
+        found["raw key missing from the table"].append(_key_text(key, keys))
+    for key in sorted(set(have) - set(expected), key=str):
+        found["published key without a covered raw row it may publish"].append(_key_text(key, keys))
+    for key in sorted(set(have) & set(expected), key=str):
+        rows = have[key]
+        if len(rows) > 1:
+            found["published key repeated"].append(f"{_key_text(key, keys)}: {len(rows)} rows")
+            continue
+        row, want = rows[0], expected[key]
+        for measure in contract.measures:
+            published_value, raw_value = row.get(measure), want[measure]
+            if measure == "cost":
+                same = _micros(published_value) == raw_value
+                shown = (f"{_plain(_micros(published_value))} micros", f"{_plain(raw_value)} micros")
+            elif measure in EXACT_MEASURES:
+                same = published_value == raw_value
+                shown = (_plain(published_value), _plain(raw_value))
+            else:
+                same = close(published_value, raw_value, atol, rtol)
+                shown = (_plain(published_value), _plain(raw_value))
+            if not same:
+                found[f"{measure} differs"].append(
+                    f"{_key_text(key, keys)}: published {shown[0]}, raw {shown[1]}")
+        if attributes is not None:
+            for column, value in attributes.expected(contract, row).items():
+                if column in contract.attributes and row.get(column) != value:
+                    found[f"{column} differs"].append(
+                        f"{_key_text(key, keys)}: published {_plain(row.get(column))!r},"
+                        f" as of the day {_plain(value)!r}")
+    return found
+
+
+# Check 11 states these itself: a missing coverage or raw table.
+_REPORTED_BY_CHECK_11 = frozenset({"no coverage table", "raw table missing"})
+
+
+def check_breakdown_tables(source, ds, as_of: date, *, reporting_window_days: int, atol: float,
+                           rtol: float, examples: int, covered: _Covered | None = None,
+                           complete: _Complete | None = None) -> CheckResult:
+    """Each published breakdown table against the covered raw load of its
+    report: every key both ways, null-safe; counts exactly, cost in whole
+    micros, conversions within the tolerance, NULL and zero told apart; and
+    the attributes it derives as of the day."""
+    result = CheckResult(11, "breakdown_tables", "PASS")
+    days = _published_days(as_of, reporting_window_days)
+    covered = covered or _Covered(source, ds, days)
+    complete = complete or _Complete(source, ds, as_of)
+    attributes = _Attributes(source, ds, as_of, complete, TABLE_CONTRACTS)
+    _sets, _accounts, coverage = _coverage_findings(source, ds, as_of, covered)
+    summary: dict[str, dict] = {}
+    if not covered.present:
+        # Without coverage nothing is covered, and zero against zero would pass.
+        result.lines.append(f"{ds.raw}.{BREAKDOWN_COVERAGE}: missing")
+        result.status = "FAIL"
+    for contract in TABLE_CONTRACTS.values():
+        if not source.exists(ds.reporting, contract.table):
+            result.lines.append(f"{contract.table}: missing")
+            summary[contract.table] = {"missing": True}
+            result.status = "FAIL"
+            continue
+        columns = dict.fromkeys((*contract.keys, *contract.measures, *contract.attributes))
+        found: dict[str, list[str]] = defaultdict(list)
+        try:
+            # Each contracted column by name: a column the table lacks fails
+            # even when the table holds no row of the window.
+            published = source.query(
+                f"SELECT {', '.join(columns)} FROM {source.ref(ds.reporting, contract.table)}"
+                f" WHERE date BETWEEN {_sql_date(days[0])} AND {_sql_date(days[-1])}")
+        except Exception as exc:  # noqa: BLE001
+            published = None
+            found["a contracted column cannot be read"].append(str(exc).splitlines()[0])
+        if contract.raw in covered.absent:
+            found["raw table missing"].append(f"{ds.raw}.{contract.raw}")
+        # Check 10's coverage rules for this table, so check 11 run alone
+        # never compares an empty table with raw rows its coverage disowns.
+        for kind, concerns, text in coverage:
+            if kind not in _REPORTED_BY_CHECK_11 and (concerns is None or contract.raw in concerns):
+                found[f"coverage: {kind}"].append(text)
+        uncovered = covered.uncovered(contract)
+        if uncovered:
+            found["raw rows no coverage row of their run counts"].append(
+                f"{contract.raw}: {uncovered} rows")
+        raw_rows = covered.covered(contract)
+        if published is not None:
+            for kind, items in _compare_breakdown(contract, raw_rows, published, attributes,
+                                                  atol=atol, rtol=rtol).items():
+                found[kind].extend(items)
+        else:
+            published = []
+        result.lines.append(f"{contract.table}: {len(published)} published rows, {len(raw_rows)}"
+                            f" covered raw rows it may publish"
+                            + ("" if found else ", equal"))
+        summary[contract.table] = {"published": len(published), "raw": len(raw_rows),
+                                   "failures": _list_found(result.lines, found, examples)}
+        if found:
+            result.status = "FAIL"
+    result.lines.append(f"attributes as of the day read with the complete days of {complete.origin}")
+    result.data = {"tables": summary}
+    return result
+
+
+def check_breakdown_cost_bound(source, ds, as_of: date, *, reporting_window_days: int,
+                               examples: int) -> CheckResult:
+    """Breakdown cost per day, account, campaign and network against
+    campaign_truth: every key above the campaign's cost is listed, with the
+    share of the campaign cost each table covers. Product conversions are
+    compared the same way and printed, not judged; impressions and clicks are
+    never compared with the campaign."""
+    result = CheckResult(12, "breakdown_cost_bound", "PASS")
+    days = _published_days(as_of, reporting_window_days)
+    window = f"date BETWEEN {_sql_date(days[0])} AND {_sql_date(days[-1])}"
+    if not source.exists(ds.reporting, "campaign_truth"):
+        result.status = "FAIL"
+        result.lines.append("campaign_truth is missing")
+        return result
+    group = ", ".join(_ON_DAY)
+    # Keyed by the day's currency too: a cost compares only with a campaign
+    # cost of its own currency, and an account that changed currency in the
+    # window has one base per currency.
+    campaign = {(*(row[c] for c in _ON_DAY), row["currency_code"]): row
+                for row in source.query(
+                    f"SELECT {group}, currency_code, SUM(cost) AS cost, SUM(conversions) AS conversions"
+                    f" FROM {source.ref(ds.reporting, 'campaign_truth')} WHERE {window}"
+                    f" GROUP BY {group}, currency_code")}
+    currencies: dict[tuple, set] = defaultdict(set)
+    for key in campaign:
+        currencies[key[:-1]].add(key[-1])
+    # The campaign cost of the window per account and currency: costs are
+    # never summed across accounts or currencies.
+    base: dict[tuple, Decimal] = defaultdict(Decimal)
+    for key, row in campaign.items():
+        if row["cost"] is not None and key[-1] is not None:
+            base[(key[1], key[-1])] += Decimal(str(row["cost"]))
+    over: dict[str, list[str]] = {}
+    for table in COST_BOUND_TABLES:
+        if not source.exists(ds.reporting, table):
+            result.lines.append(f"{table}: missing")
+            over[table] = ["missing"]
+            continue
+        rows = source.query(
+            f"SELECT {group}, currency_code, SUM(cost) AS cost, COUNT(cost) AS costed,"
+            f" COUNT(*) AS row_count, SUM(conversions) AS conversions"
+            f" FROM {source.ref(ds.reporting, table)} WHERE {window} GROUP BY {group}, currency_code")
+        above = []
+        conversions_above = 0
+        # Per account and currency: the cost Google gave, and the rows whose
+        # cost is unavailable, which are not counted as 0.
+        totals: dict[tuple, dict] = {}
+        for row in rows:
+            key = tuple(row[c] for c in _ON_DAY)
+            currency = row["currency_code"]
+            entry = totals.setdefault((row["account_id"], currency),
+                                      {"cost": Decimal(0), "rows": 0, "unavailable": 0, "costed": 0})
+            entry["rows"] += int(row["row_count"])
+            entry["unavailable"] += int(row["row_count"]) - int(row["costed"])
+            entry["costed"] += int(row["costed"])
+            camp = campaign.get((*key, currency)) if currency is not None else None
+            camp_cost = Decimal(str(camp["cost"])) if camp and camp["cost"] is not None else None
+            if row["cost"] is not None:
+                cost = Decimal(str(row["cost"]))
+                entry["cost"] += cost
+                if cost > 0 and (camp_cost is None or cost > camp_cost):
+                    if camp_cost is not None:
+                        against = _money(camp_cost)
+                    elif currency is None:
+                        against = "none: the cost has no currency"
+                    elif currencies.get(key, set()) - {currency}:
+                        others = ", ".join(sorted(str(c) for c in currencies[key] - {currency}))
+                        against = f"none in {currency}: the campaign reports {others}"
+                    else:
+                        against = "none"
+                    above.append(f"{_key_text(key, _ON_DAY)}: {_money(cost)} against {against}")
+            if table == "products" and camp and not close(row["conversions"], camp["conversions"]) and \
+                    (row["conversions"] or 0) > (camp["conversions"] or 0):
+                conversions_above += 1
+        result.lines.append(f"{table}: {len(rows)} campaign days, {len(above)} above the campaign")
+        for (account, currency), entry in sorted(totals.items(), key=str):
+            cost = _money(entry["cost"]) if entry["costed"] else "unavailable"
+            account_base = base.get((account, currency)) if currency is not None else None
+            if not entry["costed"]:
+                share = "no share"
+            elif currency is None:
+                share = "no share: the cost has no currency"
+            elif account_base:
+                share = (f"{float(entry['cost'] / account_base):.1%} of the window's campaign cost"
+                         f" {_money(account_base)}")
+            elif any(other == account for other, _ in base):
+                share = f"no share: no campaign cost in {currency}"
+            else:
+                share = "no share: no campaign cost"
+            missing = (f"; {entry['unavailable']} of {entry['rows']} rows without a cost"
+                       if entry["unavailable"] else "")
+            result.lines.append(f"    account {account} {currency or 'no currency'}: cost {cost},"
+                                f" {share}{missing}")
+        result.lines += [f"    {item}" for item in above[:examples]]
+        if table == "products":
+            result.lines.append(f"  products: {conversions_above} campaign days with conversions above the"
+                                f" campaign's (printed, not judged)")
+        if above:
+            over[table] = above
+    if over:
+        result.status = "FAIL"
+    result.data = {"above": {table: len(items) for table, items in over.items()},
+                   "above_keys": {table: list(items) for table, items in over.items()}}
+    return result
+
+
+def _topics_text(entries: Any) -> tuple[str, int]:
+    if isinstance(entries, str):
+        entries = json.loads(entries)
+    pairs = sorted({(e.get("topic"), e.get("type")) for e in entries or []},
+                   key=lambda p: ((p[0] is not None, p[0] or ""), (p[1] is not None, p[1] or "")))
+    return ", ".join(f"{t or ''}: {k or ''}" for t, k in pairs), len(pairs)
+
+
+LINKS_UNVERIFIED = "links of as_of not verified by its complete-day marker"
+SUPPLIERS_UNVERIFIED = "asset or asset group rows of as_of not from the run its complete-day marker names"
+
+
+# The source columns the walk reads, each by name: a column a raw table
+# lacks fails check 13 even on a day without links.
+APPROVAL_LINK_COLUMNS = ("snapshot_date", *APPROVAL_KEY, "run_id", "loaded_at", "status",
+                         "primary_status", "primary_status_reasons", "policy_approval_status",
+                         "policy_review_status", "policy_topic_entries", "policy_summary_collected")
+APPROVAL_ASSET_COLUMNS = ("snapshot_date", "account_id", "campaign_id", "asset_group_id", "asset_id",
+                          "run_id", "loaded_at", "asset_type", "text", "asset_name")
+
+
+def expected_approvals(source, ds, as_of: date, complete: _Complete) -> tuple[dict[tuple, dict], dict]:
+    """The approval row of every link of the as_of snapshot, by the walk over
+    the raw link snapshots.
+
+    A day is known for an account when it is complete, the account has link
+    rows that day, and every one of them comes from the run the day's marker
+    names; for the policy statuses its rows must also carry the policy fields.
+    A status's date is the first day of the run of consecutive known days that
+    ends at as_of and carries the same value; the day before decides the basis.
+    Only the links of a known as_of are expected, as the mart builds them;
+    the second value lists the accounts with links of as_of that are not
+    known (no marker, or a row of another run), and the accounts whose
+    links of as_of take their text or names from rows of another run: each
+    link needs the asset row of as_of from the marker's run, and the asset
+    group row of as_of, when there is one, must come from it too. The names
+    come from the snapshots of as_of: the campaign's name and status
+    (removed when it is gone that day), the asset group's name, and the
+    asset's type and its text, or its name when it has no text."""
+    if not source.has_table(ds.raw, LINK_TABLE):
+        return {}, {}
+    campaigns = _History(source, ds, as_of, complete, CAMPAIGN_ENTITY_TABLE, ("account_id", "campaign_id"),
+                         lambda row: (row.get("campaign_name"), row.get("status")), (None, "REMOVED"))
+    groups = _History(source, ds, as_of, complete, ASSET_GROUP_ENTITY_TABLE,
+                      ("account_id", "campaign_id", "asset_group_id"),
+                      lambda row: row.get("asset_group_name"))
+    assets: dict[tuple, dict] = {}
+    if source.has_table(ds.raw, ASSET_ENTITY_TABLE):
+        asset_key = ("account_id", "campaign_id", "asset_group_id", "asset_id")
+        for row in _latest_rows(source.query(
+                f"SELECT {', '.join(APPROVAL_ASSET_COLUMNS)} FROM {source.ref(ds.raw, ASSET_ENTITY_TABLE)}"
+                f" WHERE snapshot_date = {_sql_date(as_of)}"), ("snapshot_date", *asset_key)):
+            assets[tuple(row.get(c) for c in asset_key)] = row
+    links = _latest_rows(source.query(
+        f"SELECT {', '.join(APPROVAL_LINK_COLUMNS)} FROM {source.ref(ds.raw, LINK_TABLE)}"
+        f" WHERE snapshot_date <= {_sql_date(as_of)}"),
+        ("snapshot_date", *APPROVAL_KEY))
+    by_day = _by_day(links)
+    known: dict[tuple, bool] = {}
+    for day_key, run in complete.marker.items():
+        rows = by_day.get(day_key, [])
+        if rows and all(row["run_id"] == run for row in rows):
+            known[day_key] = all(bool(row.get("policy_summary_collected")) for row in rows)
+    first_known: dict[Any, dict[str, date]] = defaultdict(dict)
+    for (account, day), policy in sorted(known.items(), key=lambda item: item[0][1]):
+        first_known[account].setdefault("primary", day)
+        if policy:
+            first_known[account].setdefault("policy", day)
+    link_on = {(row["snapshot_date"], *(row.get(c) for c in APPROVAL_KEY)): row for row in links}
+    group_runs: dict[tuple, Any] = {}
+    if source.has_table(ds.raw, ASSET_GROUP_ENTITY_TABLE):
+        group_key = ("account_id", "campaign_id", "asset_group_id")
+        for row in _latest_rows(source.query(
+                f"SELECT snapshot_date, {', '.join(group_key)}, run_id, loaded_at"
+                f" FROM {source.ref(ds.raw, ASSET_GROUP_ENTITY_TABLE)}"
+                f" WHERE snapshot_date = {_sql_date(as_of)}"), ("snapshot_date", *group_key)):
+            group_runs[tuple(row.get(c) for c in group_key)] = row["run_id"]
+    unverified: dict[str, list] = {LINKS_UNVERIFIED: sorted(
+        {row["account_id"] for row in links
+         if row["snapshot_date"] == as_of and (row["account_id"], as_of) not in known}, key=str)}
+    suppliers = set()
+    for row in links:
+        if row["snapshot_date"] != as_of or (row["account_id"], as_of) not in known:
+            continue
+        key = tuple(row.get(c) for c in APPROVAL_KEY)
+        run = complete.marker.get((row["account_id"], as_of))
+        asset = assets.get(key[:4])
+        if asset is None or asset.get("run_id") != run or group_runs.get(key[:3], run) != run:
+            suppliers.add(row["account_id"])
+    unverified[SUPPLIERS_UNVERIFIED] = sorted(suppliers, key=str)
+    expected: dict[tuple, dict] = {}
+    for row in links:
+        if row["snapshot_date"] != as_of or (row["account_id"], as_of) not in known:
+            continue
+        key = tuple(row.get(c) for c in APPROVAL_KEY)
+        # Policy fields count as collected only when every link row of the day carries them.
+        collected = bool(row.get("policy_summary_collected")) and known[(row["account_id"], as_of)]
+        campaign_name, campaign_status = campaigns.on(key[:2], as_of) or (None, None)
+        asset = assets.get(key[:4], {})
+        reasons = row.get("primary_status_reasons")
+        out: dict[str, Any] = {"campaign_name": campaign_name, "campaign_status": campaign_status,
+                               "asset_group_name": groups.on(key[:3], as_of),
+                               "asset_type": asset.get("asset_type"),
+                               "asset_text_or_name": asset.get("text") or asset.get("asset_name") or None,
+                               "primary_status_reasons_text": None if reasons is None else ", ".join(reasons),
+                               "status": row.get("status"), "primary_status": row.get("primary_status"),
+                               "policy_approval_status": row.get("policy_approval_status") if collected else None,
+                               "policy_review_status": row.get("policy_review_status") if collected else None}
+        if not collected:
+            out["policy_state"] = "not-collected"
+        elif row.get("policy_approval_status") is None and row.get("policy_review_status") is None:
+            out["policy_state"] = "not-reported"
+        else:
+            out["policy_state"] = "collected"
+        if out["policy_state"] == "collected":
+            out["policy_topics_text"], out["policy_topic_count"] = _topics_text(row.get("policy_topic_entries"))
+        else:
+            out["policy_topics_text"] = out["policy_topic_count"] = None
+        for status in APPROVAL_STATUSES:
+            policy = status != "primary_status"
+            value = row.get(status)
+            if policy and not collected:
+                out[f"{status}_since"], out[f"{status}_basis"] = None, "not-collected"
+                continue
+            if value is None:
+                out[f"{status}_since"], out[f"{status}_basis"] = None, "not-reported"
+                continue
+
+            def counts(day: date) -> bool:
+                link = link_on.get((day, *key))
+                if link is None or link.get(status) != value:
+                    return False
+                day_known = known.get((key[0], day))
+                if day_known is None:
+                    return False
+                return not policy or (day_known and bool(link.get("policy_summary_collected")))
+
+            since = as_of
+            while counts(since - timedelta(days=1)):
+                since -= timedelta(days=1)
+            before = since - timedelta(days=1)
+            before_known = known.get((key[0], before))
+            if before_known is None or (policy and not before_known):
+                first = first_known[key[0]].get("policy" if policy else "primary")
+                basis = "after-gap" if first is not None and first < before else "coverage-start"
+            else:
+                previous = link_on.get((before, *key))
+                if previous is None:
+                    basis = "link-first-seen"
+                elif previous.get(status) is None:
+                    basis = "first-reported"
+                else:
+                    basis = "change-observed"
+            out[f"{status}_since"], out[f"{status}_basis"] = since, basis
+        expected[key] = out
+    return expected, unverified
+
+
+APPROVAL_COLUMNS = ("campaign_name", "campaign_status", "asset_group_name", "asset_type", "asset_text_or_name",
+                    "primary_status_reasons_text",
+                    "status", "primary_status", "policy_approval_status", "policy_review_status",
+                    "policy_state", "policy_topics_text", "policy_topic_count",
+                    *(f"{s}_{part}" for s in APPROVAL_STATUSES for part in ("since", "basis")))
+
+
+def check_asset_approvals(source, ds, as_of: date, *, examples: int,
+                          complete: _Complete | None = None) -> CheckResult:
+    """asset_approvals of snapshot_date = as_of against the walk over the raw
+    link snapshots: the links of the snapshot, their statuses, the policy
+    state, the topic and type pairs kept together, and each status's date and
+    basis."""
+    result = CheckResult(13, "asset_approvals", "PASS")
+    if not source.exists(ds.reporting, "asset_approvals"):
+        result.status = "FAIL"
+        result.lines.append("asset_approvals: missing")
+        return result
+    if not source.has_table(ds.raw, LINK_TABLE):
+        result.status = "FAIL"
+        result.lines.append(f"{ds.raw}.{LINK_TABLE}: missing")
+        return result
+    complete = complete or _Complete(source, ds, as_of)
+    try:
+        expected, unverified = expected_approvals(source, ds, as_of, complete)
+    except Exception as exc:  # noqa: BLE001
+        result.status = "FAIL"
+        result.lines.append(f"a source column of the walk cannot be read: {str(exc).splitlines()[0]}")
+        return result
+    published: dict[tuple, list[dict]] = defaultdict(list)
+    columns = ", ".join(dict.fromkeys((*APPROVAL_KEY, *APPROVAL_COLUMNS)))
+    for row in source.query(f"SELECT {columns} FROM {source.ref(ds.reporting, 'asset_approvals')}"
+                            f" WHERE snapshot_date = {_sql_date(as_of)}"):
+        published[tuple(row.get(c) for c in APPROVAL_KEY)].append(row)
+    found: dict[str, list[str]] = defaultdict(list)
+    for finding, accounts in unverified.items():
+        for account in accounts:
+            found[finding].append(f"account_id={account}")
+    for key in sorted(set(expected) - set(published), key=str):
+        found["link of the snapshot missing from the table"].append(_key_text(key, APPROVAL_KEY))
+    for key in sorted(set(published) - set(expected), key=str):
+        found["published link not in the snapshot"].append(_key_text(key, APPROVAL_KEY))
+    for key in sorted(set(published) & set(expected), key=str):
+        rows = published[key]
+        if len(rows) > 1:
+            found["published link repeated"].append(_key_text(key, APPROVAL_KEY))
+            continue
+        for column in APPROVAL_COLUMNS:
+            have, want = rows[0].get(column), expected[key][column]
+            if have != want:
+                found[f"{column} differs"].append(
+                    f"{_key_text(key, APPROVAL_KEY)}: published {_plain(have)!r}, raw walk {_plain(want)!r}")
+    result.lines.append(f"{sum(len(rows) for rows in published.values())} published links of"
+                        f" {as_of.isoformat()}, {len(expected)} in the raw snapshot; complete days"
+                        f" from {complete.origin}")
+    counts = _list_found(result.lines, found, examples)
+    if found:
+        result.status = "FAIL"
+    result.data = {"published": sum(len(rows) for rows in published.values()), "expected": len(expected),
+                   "failures": counts}
+    return result
+
+
 def run_checks(
     source: Any,
     ds: Datasets,
@@ -3007,6 +3987,7 @@ def run_checks(
     reconciliation_tolerance: float = DEFAULT_RECONCILIATION_TOLERANCE,
     reconciliation_floor: float = DEFAULT_COHORT_ABS_FLOOR,
     expected_as_of: date | None = None,
+    expected_run_id: str | None = None,
 ) -> list[CheckResult]:
     first, last, as_of = published_window(source, ds)
     # The days the run publishes, from as_of minus the reporting window to the
@@ -3040,7 +4021,25 @@ def run_checks(
                                          reporting_window_days=reporting_window_days, raw=raw))
     if "published_as_of" in wanted:
         results.append(check_published_as_of(source, ds, as_of, expected=expected_as_of,
-                                             reporting_window_days=reporting_window_days))
+                                             reporting_window_days=reporting_window_days,
+                                             expected_run_id=expected_run_id))
+    covered = complete = None
+    if wanted & {"breakdown_coverage", "breakdown_tables"}:
+        covered = _Covered(source, ds, _published_days(as_of, reporting_window_days))
+    if wanted & {"breakdown_tables", "asset_approvals"}:
+        complete = _Complete(source, ds, as_of)
+    if "breakdown_coverage" in wanted:
+        results.append(check_breakdown_coverage(source, ds, as_of, reporting_window_days=reporting_window_days,
+                                                examples=examples, covered=covered))
+    if "breakdown_tables" in wanted:
+        results.append(check_breakdown_tables(source, ds, as_of, reporting_window_days=reporting_window_days,
+                                              atol=atol, rtol=rtol, examples=examples, covered=covered,
+                                              complete=complete))
+    if "breakdown_cost_bound" in wanted:
+        results.append(check_breakdown_cost_bound(source, ds, as_of, reporting_window_days=reporting_window_days,
+                                                  examples=examples))
+    if "asset_approvals" in wanted:
+        results.append(check_asset_approvals(source, ds, as_of, examples=examples, complete=complete))
     window = {"start": start.isoformat(), "end": end.isoformat(), "as_of": as_of.isoformat()}
     allowed = set(allow)
     for result in results:
@@ -3053,7 +4052,7 @@ def run_checks(
 def render_text(results: Sequence[CheckResult], header: str) -> str:
     lines = [header, ""]
     for result in results:
-        lines.append(f"{result.number} {result.name:<16} {result.status:<5} {TITLES[result.name]}")
+        lines.append(f"{result.number:<2} {result.name:<20} {result.status:<5} {TITLES[result.name]}")
         lines += [f"    {line}" for line in result.lines]
         lines.append("")
     return "\n".join(lines)
@@ -3092,6 +4091,8 @@ def build_parser() -> argparse.ArgumentParser:
                              " and twin tables are read as they are")
     parser.add_argument("--as-of", dest="as_of",
                         help="the as_of the published tables must carry, ISO date (default: not compared)")
+    parser.add_argument("--expect-run-id", dest="expect_run_id",
+                        help="the run id the published tables must carry (default: not compared)")
     parser.add_argument("--start", help="first click date (default: as_of minus the reporting window)")
     parser.add_argument("--end", help="last click date (default: the day before as_of)")
     parser.add_argument("--ages", help="cohort ages, comma-separated (default: the config's cohort_days)")
@@ -3182,7 +4183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             exports=exports, allow=args.allow, checks=args.checks, series_campaign=args.series_campaign,
             atol=args.atol, rtol=args.rtol, examples=args.examples, reporting_window_days=reporting_window_days,
             reconciliation_tolerance=reconciliation_tolerance, reconciliation_floor=reconciliation_floor,
-            expected_as_of=_parse_date_arg(args.as_of),
+            expected_as_of=_parse_date_arg(args.as_of), expected_run_id=args.expect_run_id,
         )
     except (UsageError, ValueError, OSError) as exc:
         print(f"number_check: {exc}", file=sys.stderr)

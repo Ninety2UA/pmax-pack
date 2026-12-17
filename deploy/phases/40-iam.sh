@@ -108,9 +108,12 @@ else
   echo "project IAM policy read failed; every project binding is written"
 fi
 
+# Present only as a binding of that role with no condition key that holds the
+# member. A condition of any value, null and {} included, is no proof: the
+# binding is written. The policy goes to Python through a pipe, never a file.
 project_binding_present() {
   [[ "$PROJECT_POLICY_READ" -eq 1 ]] || return 1
-  uv run python -c '
+  printf '%s' "$PROJECT_POLICY_JSON" | uv run python -c '
 import json, sys
 member, role = sys.argv[1:3]
 try:
@@ -121,12 +124,12 @@ try:
             or not all(isinstance(binding, dict) and isinstance(binding.get("members"), list)
                        for binding in bindings)):
         raise ValueError
-    present = any(binding.get("role") == role and not binding.get("condition")
+    present = any(binding.get("role") == role and "condition" not in binding
                   and member in binding["members"] for binding in bindings)
 except (ValueError, TypeError, AttributeError, KeyError):
     sys.exit(2)
 sys.exit(0 if present else 1)
-' "$1" "$2" <<<"$PROJECT_POLICY_JSON"
+' "$1" "$2"
 }
 
 bind_project() {
@@ -140,47 +143,109 @@ bind_project() {
     --member="$member" --role="$role" --condition=None --format=none --quiet
 }
 
-bind_dataset() {
-  local dataset="$1"
-  local member="$2"
-  local role="$3"
+# bind_datasets DATASET MEMBER ROLE [DATASET MEMBER ROLE ...]: one helper
+# process makes the grants in the order given and stops at the first failure.
+bind_datasets() {
+  local -a grants=()
+  while [[ $# -ge 3 ]]; do
+    grants+=(--dataset="$1" --member="$2" --role="$3")
+    shift 3
+  done
   # Dataset-scoped grants use access entries; the bq dataset IAM binding
   # command is allowlist-gated (live refusal 2026-08-27).
   iam_cmd uv run python "$ROOT/deploy/lib/grant_dataset_access.py" \
-    --project="$PROJECT" --dataset="$dataset" --member="$member" --role="$role"
+    --project="$PROJECT" "${grants[@]}"
+}
+
+# One read of a resource's IAM policy, kept in memory and never printed or
+# written to a file. A read that fails leaves it empty, so every binding of
+# that resource is written.
+read_resource_policy() {
+  local target="$1" resource="$2" policy=""
+  shift 2
+  if [[ "$PLAN" -eq 1 ]]; then
+    print_command "$@"
+  elif ! policy="$("$@" 2>/dev/null)"; then
+    policy=""
+    echo "$resource IAM policy read failed; every $resource binding is written"
+  fi
+  printf -v "$target" '%s' "$policy"
+}
+
+# Present only as a binding of that role with no condition key that holds the
+# member, as for the project. An answer that cannot be read counts as absent.
+policy_binding_present() {
+  [[ -n "$1" ]] || return 1
+  printf '%s' "$1" | uv run python -c '
+import json, sys
+member, role = sys.argv[1:3]
+try:
+    policy = json.load(sys.stdin)
+    bindings = policy.get("bindings", [])
+    if not isinstance(bindings, list) or not all(
+            isinstance(binding, dict) and isinstance(binding.get("members", []), list)
+            for binding in bindings):
+        raise ValueError
+    present = any(binding.get("role") == role and "condition" not in binding
+                  and member in binding.get("members", []) for binding in bindings)
+except (ValueError, TypeError, AttributeError):
+    sys.exit(2)
+sys.exit(0 if present else 1)
+' "$2" "$3"
+}
+
+# bind_resource POLICY RESOURCE MEMBER ROLE COMMAND...: the write runs unless
+# the policy read shows the binding.
+bind_resource() {
+  local policy="$1" resource="$2" member="$3" role="$4"
+  shift 4
+  if [[ "$PLAN" -eq 0 ]] && policy_binding_present "$policy" "$member" "$role"; then
+    echo "$resource binding present, not written: $role"
+    return 0
+  fi
+  iam_cmd "$@"
 }
 
 RUNTIME_MEMBER="serviceAccount:$RUNTIME_SA"
 BUILD_MEMBER="serviceAccount:$BUILD_SA"
 bind_project "$RUNTIME_MEMBER" roles/bigquery.jobUser
 bind_project "$RUNTIME_MEMBER" roles/bigquery.readSessionUser
-for dataset in "$DATASET_RAW" "$DATASET_MARTS" "$DATASET_OPS" "$DATASET_VERIFY" \
-  "$DATASET_REPORTING" "$DATASET_REPORTING_VERIFY"; do
-  bind_dataset "$dataset" "$RUNTIME_MEMBER" roles/bigquery.dataEditor
-done
+bind_datasets \
+  "$DATASET_RAW" "$RUNTIME_MEMBER" roles/bigquery.dataEditor \
+  "$DATASET_MARTS" "$RUNTIME_MEMBER" roles/bigquery.dataEditor \
+  "$DATASET_OPS" "$RUNTIME_MEMBER" roles/bigquery.dataEditor \
+  "$DATASET_VERIFY" "$RUNTIME_MEMBER" roles/bigquery.dataEditor \
+  "$DATASET_REPORTING" "$RUNTIME_MEMBER" roles/bigquery.dataEditor \
+  "$DATASET_REPORTING_VERIFY" "$RUNTIME_MEMBER" roles/bigquery.dataEditor
 
 LOOKER_MEMBER="serviceAccount:$LOOKER_SA"
+# The project grant stays between the runtime's dataset grants and the Looker
+# grant, so a failure of it leaves the same grants as one call per grant did.
 bind_project "$LOOKER_MEMBER" roles/bigquery.jobUser
-bind_dataset "$DATASET_REPORTING" "$LOOKER_MEMBER" roles/bigquery.dataViewer
+bind_datasets "$DATASET_REPORTING" "$LOOKER_MEMBER" roles/bigquery.dataViewer
 # Read each list in a checked substitution; a failed read inside a process
 # substitution reached the loop as an empty list and skipped every grant.
 LOOKER_AGENT_MEMBERS="$(uv run python -c 'import json, sys; print("\n".join(json.loads(sys.argv[1])["agents"]))' "$LOOKER_CONFIG")" || \
   die "could not read looker_service_agents from the validated config"
 LOOKER_EDITOR_MEMBERS="$(uv run python -c 'import json, sys; print("\n".join(json.loads(sys.argv[1])["editors"]))' "$LOOKER_CONFIG")" || \
   die "could not read editors from the validated config"
+read_resource_policy LOOKER_SA_POLICY "Looker service account" \
+  gcloud iam service-accounts get-iam-policy "$LOOKER_SA" --project="$PROJECT" --format=json --quiet
 while IFS= read -r member; do
   [[ -n "$member" ]] || continue
-  iam_cmd gcloud iam service-accounts add-iam-policy-binding "$LOOKER_SA" \
+  bind_resource "$LOOKER_SA_POLICY" "Looker service account" "$member" roles/iam.serviceAccountTokenCreator \
+    gcloud iam service-accounts add-iam-policy-binding "$LOOKER_SA" \
     --project="$PROJECT" --member="$member" \
     --role=roles/iam.serviceAccountTokenCreator --condition=None --format=none --quiet
 done <<<"$LOOKER_AGENT_MEMBERS"
 while IFS= read -r member; do
   [[ -n "$member" ]] || continue
-  iam_cmd gcloud iam service-accounts add-iam-policy-binding "$LOOKER_SA" \
+  bind_resource "$LOOKER_SA_POLICY" "Looker service account" "$member" roles/iam.serviceAccountUser \
+    gcloud iam service-accounts add-iam-policy-binding "$LOOKER_SA" \
     --project="$PROJECT" --member="$member" \
     --role=roles/iam.serviceAccountUser --condition=None --format=none --quiet
 done <<<"$LOOKER_EDITOR_MEMBERS"
-unset LOOKER_AGENT_MEMBERS LOOKER_EDITOR_MEMBERS
+unset LOOKER_AGENT_MEMBERS LOOKER_EDITOR_MEMBERS LOOKER_SA_POLICY
 # Count existing conditional operator grants, including expired windows. The
 # operator removes obsolete conditions explicitly during hand-over/revocation.
 if [[ "$PLAN" -eq 1 ]]; then
@@ -252,34 +317,55 @@ fi
 unset LOOKER_CONFIG
 export LOOKER_SA LOOKER_PROBE_EXPIRES_AT
 
-iam_cmd gcloud secrets add-iam-policy-binding "$SECRET_NAME" \
+read_resource_policy SECRET_POLICY secret \
+  gcloud secrets get-iam-policy "$SECRET_NAME" --project="$PROJECT" --format=json --quiet
+bind_resource "$SECRET_POLICY" secret "$RUNTIME_MEMBER" roles/secretmanager.secretAccessor \
+  gcloud secrets add-iam-policy-binding "$SECRET_NAME" \
   --project="$PROJECT" --member="$RUNTIME_MEMBER" \
   --role=roles/secretmanager.secretAccessor --condition=None --quiet
-iam_cmd gcloud secrets add-iam-policy-binding "$SECRET_NAME" \
+bind_resource "$SECRET_POLICY" secret "$OPERATOR_MEMBER" roles/secretmanager.secretAccessor \
+  gcloud secrets add-iam-policy-binding "$SECRET_NAME" \
   --project="$PROJECT" --member="$OPERATOR_MEMBER" \
   --role=roles/secretmanager.secretAccessor --condition=None --quiet
-iam_cmd gcloud secrets add-iam-policy-binding "$SECRET_NAME" \
+bind_resource "$SECRET_POLICY" secret "$DEPLOYER_MEMBER" roles/secretmanager.secretVersionAdder \
+  gcloud secrets add-iam-policy-binding "$SECRET_NAME" \
   --project="$PROJECT" --member="$DEPLOYER_MEMBER" \
   --role=roles/secretmanager.secretVersionAdder --condition=None --quiet
+unset SECRET_POLICY
 
-iam_cmd gcloud storage buckets add-iam-policy-binding "gs://$REPORT_BUCKET" \
+read_resource_policy BUCKET_POLICY "report bucket" \
+  gcloud storage buckets get-iam-policy "gs://$REPORT_BUCKET" --project="$PROJECT" --format=json --quiet
+bind_resource "$BUCKET_POLICY" "report bucket" "$RUNTIME_MEMBER" roles/storage.objectUser \
+  gcloud storage buckets add-iam-policy-binding "gs://$REPORT_BUCKET" \
   --project="$PROJECT" --member="$RUNTIME_MEMBER" \
   --role=roles/storage.objectUser --condition=None --quiet
-iam_cmd gcloud storage buckets add-iam-policy-binding "gs://$CONFIG_BUCKET" \
+read_resource_policy BUCKET_POLICY "config bucket" \
+  gcloud storage buckets get-iam-policy "gs://$CONFIG_BUCKET" --project="$PROJECT" --format=json --quiet
+bind_resource "$BUCKET_POLICY" "config bucket" "$RUNTIME_MEMBER" roles/storage.objectViewer \
+  gcloud storage buckets add-iam-policy-binding "gs://$CONFIG_BUCKET" \
   --project="$PROJECT" --member="$RUNTIME_MEMBER" \
   --role=roles/storage.objectViewer --condition=None --quiet
 # Phase 50 builds in Cloud Build as the dedicated build identity, which reads the
 # uploaded source from the project's staging bucket and nothing else.
-iam_cmd gcloud storage buckets add-iam-policy-binding "gs://${PROJECT}_cloudbuild" \
+read_resource_policy BUCKET_POLICY "build bucket" \
+  gcloud storage buckets get-iam-policy "gs://${PROJECT}_cloudbuild" --project="$PROJECT" --format=json --quiet
+bind_resource "$BUCKET_POLICY" "build bucket" "$BUILD_MEMBER" roles/storage.objectViewer \
+  gcloud storage buckets add-iam-policy-binding "gs://${PROJECT}_cloudbuild" \
   --project="$PROJECT" --member="$BUILD_MEMBER" \
   --role=roles/storage.objectViewer --condition=None --quiet
+unset BUCKET_POLICY
 
-iam_cmd gcloud iam service-accounts add-iam-policy-binding "$RUNTIME_SA" \
+read_resource_policy RUNTIME_SA_POLICY "runtime service account" \
+  gcloud iam service-accounts get-iam-policy "$RUNTIME_SA" --project="$PROJECT" --format=json --quiet
+bind_resource "$RUNTIME_SA_POLICY" "runtime service account" "$DEPLOYER_MEMBER" roles/iam.serviceAccountUser \
+  gcloud iam service-accounts add-iam-policy-binding "$RUNTIME_SA" \
   --project="$PROJECT" --member="$DEPLOYER_MEMBER" \
   --role=roles/iam.serviceAccountUser --condition=None --quiet
-iam_cmd gcloud iam service-accounts add-iam-policy-binding "$RUNTIME_SA" \
+bind_resource "$RUNTIME_SA_POLICY" "runtime service account" "$OPERATOR_MEMBER" roles/iam.serviceAccountTokenCreator \
+  gcloud iam service-accounts add-iam-policy-binding "$RUNTIME_SA" \
   --project="$PROJECT" --member="$OPERATOR_MEMBER" \
   --role=roles/iam.serviceAccountTokenCreator --condition=None --quiet
+unset RUNTIME_SA_POLICY
 
 if [[ "$PLAN" -eq 1 ]]; then
   print_command gcloud iam roles describe snapshotExpiry --project="$PROJECT" --quiet

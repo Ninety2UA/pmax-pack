@@ -37,6 +37,9 @@ def test_bash_quoted_words_round_trip():
     ("PLAN  gcloud run jobz list --region=europe-west1", "gcloud run"),
     ("PLAN  gcloud config get-value account", "not a command"),
     ("PLAN  gcloud scheduler jobs pause pmax-pack-daily --location=europe-west1 --quiet", None),
+    # Phase 50 resets the command with an empty value, as the SDK's help says.
+    ("PLAN  gcloud run jobs deploy pmax-pack-daily --region=europe-west1 --command= --args=run --quiet", None),
+    ("PLAN  gcloud run jobs deploy pmax-pack-daily --region=europe-west1 --comand= --args=run", "unknown flag --comand"),
     ("PLAN  bq --headless=true --project_id=p --location=EU --format=json query --use_legacy_sql=false 'SELECT 1'", None),
     ("PLAN  bq query --headless=true --use_legacy_sql=false 'SELECT 1'", "global flag --headless after the subcommand"),
     ("PLAN  bq --headless=true query --use_legacy_sqll=false 'SELECT 1'", "unknown flag --use_legacy_sqll"),
@@ -105,9 +108,19 @@ def _fake(tmp_path: Path, state: dict, *call: str, **env: str):
     state_path = tmp_path / "state.json"
     if not state_path.exists():
         state_path.write_text(json.dumps({"project": "p", **state}))
+    # A cache folder of the caller's could hold another SDK's flag lists.
+    inherited = {key: value for key, value in os.environ.items() if key != "FAKE_BQ_HELP_CACHE"}
     return subprocess.run([sys.executable, str(FAKE), *call], capture_output=True, text=True, check=False,
-                          env={**os.environ, "FAKE_CLOUD_STATE": str(state_path),
+                          env={**inherited, "FAKE_CLOUD_STATE": str(state_path),
                                "FAKE_CLOUD_LOG": str(tmp_path / "calls.jsonl"), **env})
+
+
+def test_an_inherited_help_cache_does_not_reach_the_fake(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("FAKE_BQ_HELP_CACHE", str(tmp_path))
+    result = _fake(tmp_path, {"query_rows": [{"n": "1"}]}, "bq", "--headless=true", "--project_id=p",
+                   "--format=json", "query", "--use_legacy_sql=false", "SELECT 1 AS n")
+    assert result.returncode == 0, result.stderr
+    assert [path.name for path in tmp_path.glob("*.json")] == ["state.json"]
 
 
 def test_fake_answers_an_absent_resource_as_each_real_cli_does(tmp_path: Path):
@@ -167,13 +180,15 @@ def test_tables_a_statement_reads(sql, tables):
     assert len(lint.read_tables(sql)) == tables
 
 
-def test_a_script_is_held_to_the_floor_per_statement():
+def test_a_script_is_held_to_the_sum_of_its_statements_floors():
+    # A cap bounds the whole script: two reads of one view bill 10 MiB each.
     script = ("IF EXISTS (SELECT 1 FROM `p.d.INFORMATION_SCHEMA.TABLES` WHERE table_name = 't') THEN\n"
               "  ALTER TABLE `p.d.t` DROP COLUMN IF EXISTS c;\nEND IF;\n"
               "IF EXISTS (SELECT 1 FROM `p.d.INFORMATION_SCHEMA.TABLES` WHERE table_name = 'u') THEN\n"
               "  ALTER TABLE `p.d.u` DROP COLUMN IF EXISTS c;\nEND IF;\n")
-    assert lint.bytes_floor(script) == lint.BYTES_PER_TABLE
-    assert lint.bytes_cap_findings(script, 10485760) == []
+    assert lint.bytes_floor(script) == 2 * lint.BYTES_PER_TABLE
+    assert lint.bytes_cap_findings(script, 20971520) == []
+    assert lint.bytes_cap_findings(script, 10485760) != []
 
 
 @pytest.mark.parametrize("cap,finding", [

@@ -17,11 +17,14 @@ esac
 # one recorded proof, kept in the parity evidence that the RUNBOOK's Go/No-Go
 # table names for labels, so they stay.
 RESOURCE_LABELS="$(uv run python - "$CONFIG_LOCAL" "$PLAN" "$DATASETS_CSV" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
+import re
 import shlex
 import subprocess
 import sys
+import time
 from pmax_pack.config import load_config
 
 config = load_config(sys.argv[1])
@@ -31,15 +34,8 @@ region = config.deployment.region
 result = {"datasets": {}, "buckets": {}, "jobs": {}}
 
 
-def labels(command: list[str], *, job: bool = False) -> dict:
+def labels(response: subprocess.CompletedProcess, *, job: bool = False) -> dict:
     """Retain only the live labels from a resource describe response."""
-    if plan:
-        # Stdout is this capture's JSON; the shell prints these lines on its
-        # own stdout below, where every other phase's plan lines go.
-        result.setdefault("plan", []).append("PLAN  " + shlex.join(command))
-        return {}
-    response = subprocess.run(command, text=True, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, check=False)
     if response.returncode:
         raise SystemExit("resource label describe failed")
     try:
@@ -55,21 +51,64 @@ def labels(command: list[str], *, job: bool = False) -> dict:
             "other_label_count": len(set(value) - {"app", "env"})}
 
 
-# The datasets phase 00 exported for phase 20 to create and label.
-for dataset in dict.fromkeys(sys.argv[3].split(",")):
-    result["datasets"][dataset] = labels([
-        "bq", "--headless=true", f"--project_id={project}", "--format=json", "show", "--dataset",
-        f"{project}:{dataset}",
-    ])
-for bucket in (config.buckets.report_bucket, config.buckets.config_bucket):
-    result["buckets"][bucket] = labels([
-        "gcloud", "storage", "buckets", "describe", f"gs://{bucket}",
-        f"--project={project}", "--format=json(labels)", "--quiet",
-    ])
-result["jobs"]["pmax-pack-daily"] = labels([
+# (kind, name, command) in the order the answers are judged: the datasets
+# phase 00 exported for phase 20 to create and label, the two buckets, the job.
+reads = [("datasets", dataset, [
+    "bq", "--headless=true", f"--project_id={project}", "--format=json", "show", "--dataset",
+    f"{project}:{dataset}",
+]) for dataset in dict.fromkeys(sys.argv[3].split(","))]
+reads += [("buckets", bucket, [
+    "gcloud", "storage", "buckets", "describe", f"gs://{bucket}",
+    f"--project={project}", "--format=json(labels)", "--quiet",
+]) for bucket in (config.buckets.report_bucket, config.buckets.config_bucket)]
+reads.append(("jobs", "pmax-pack-daily", [
     "gcloud", "run", "jobs", "describe", "pmax-pack-daily", f"--project={project}",
     f"--region={region}", "--format=json(metadata.labels)", "--quiet",
-], job=True)
+]))
+if plan:
+    # Stdout is this capture's JSON; the shell prints these lines on its
+    # own stdout below, where every other phase's plan lines go.
+    result["plan"] = ["PLAN  " + shlex.join(command) for _kind, _name, command in reads]
+    for kind, name, _command in reads:
+        result[kind][name] = {}
+else:
+    # The first read runs alone, so the rest find a fresh token in the shared
+    # credential store; the rest run at once. Their answers are judged in the
+    # order above, so the first failing resource of that order decides the
+    # message. A read whose whole failure is the lock of that store
+    # (concurrent gcloud and bq processes) is made again, three attempts in
+    # all; a read still locked then stops the capture with that reason. A
+    # lock warning beside another error is that other error.
+    refusal = re.compile(r"(HTTP ?Error|HTTP|status|code|error)[^a-z0-9]{0,3}40[13]([^0-9]|$)"
+                         r"|PERMISSION_DENIED|UNAUTHENTICATED|access denied|permission denied"
+                         r"|does not have permission", re.I)
+
+    def lock_is_the_whole_failure(response: subprocess.CompletedProcess) -> bool:
+        lines = [line for line in response.stderr.splitlines() if line.strip()]
+        return (response.returncode != 0 and not response.stdout.strip() and bool(lines)
+                and all("database is locked" in line for line in lines)
+                and not refusal.search(response.stderr))
+
+    def describe(command: list[str]) -> subprocess.CompletedProcess:
+        for attempt in range(1, 4):
+            response = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, check=False)
+            if not lock_is_the_whole_failure(response):
+                return response
+            if attempt < 3:
+                time.sleep(attempt)
+        raise SystemExit("resource label describe failed: the local credential store of gcloud and bq "
+                         "stayed locked (database is locked) through three attempts; close other gcloud "
+                         "and bq processes and run the pass again")
+
+    (first_kind, first_name, first_command), *rest = reads
+    result[first_kind][first_name] = labels(describe(first_command), job=first_kind == "jobs")
+    # map yields in that order, so an exception of a later read is raised
+    # only after every earlier answer was judged.
+    with ThreadPoolExecutor(max_workers=max(1, len(rest))) as pool:
+        responses = pool.map(describe, [command for _kind, _name, command in rest])
+        for (kind, name, _command), response in zip(rest, responses):
+            result[kind][name] = labels(response, job=kind == "jobs")
 result["observed_at"] = datetime.now(timezone.utc).isoformat()
 print(json.dumps(result))
 PY
@@ -112,7 +151,8 @@ else
   uv run python - "$PARITY_EVIDENCE" "$IMAGE_REF" "$PARITY_RUN_ID" \
     "$PARITY_DATE" "$PARITY_RECORD" "${RUN_RECORD_PRESERVED:-0}" \
     "$PACKAGED_PARITY_PINS" "$RESOURCE_LABELS" "$VALIDATION_RECORD" \
-    "${FIRST_DEPLOY_CONTINUATION:-0}" <<'PY'
+    "${FIRST_DEPLOY_CONTINUATION:-0}" "$RECORD_DIR" "${LADDER_GENERATION:-}" \
+    "${BASH_SOURCE[0]%/*}/../lib" <<'PY'
 from __future__ import annotations
 
 import json
@@ -160,7 +200,26 @@ record = {
 }
 path = Path(sys.argv[5])
 preserve_existing = sys.argv[6] == "1"
-if path.exists() and preserve_existing:
+# On an upgrade the parity identity is the one bound to the generation's
+# review target in the ladder continuation: kept while that target is
+# pending, fresh for a new target and for a new generation. The record and
+# validation files decide nothing then.
+sys.path.insert(0, sys.argv[13])
+from review_binding import BindingStop, bind_parity, recover_validation  # noqa: E402
+
+records = Path(sys.argv[11])
+try:
+    identity = None
+    if sys.argv[10] != "1":
+        identity = bind_parity(records, image=image_ref, generation=sys.argv[12],
+                               parity_run_id=expected_run_id, date=sys.argv[4])
+    if identity is None:
+        recover_validation(records, image=image_ref, path=Path(sys.argv[9]))
+except BindingStop as exc:
+    raise SystemExit(f"phase-80 review binding: {exc}") from None
+if identity is not None:
+    record.update(identity)
+elif path.exists() and preserve_existing:
     try:
         existing = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:

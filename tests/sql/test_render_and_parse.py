@@ -12,6 +12,7 @@ from sqlglot.errors import ParseError
 
 from pmax_pack.pipeline import RunContext
 from pmax_pack.runner import load_manifest, render
+from harness import parse_bigquery
 from harness import render_inputs as harness_inputs
 
 PRODUCT_ROOT = Path(__file__).parents[2]
@@ -45,7 +46,7 @@ def test_fixture_manifest_sql_renders_and_parses(
             assert "AS passed" in sql, step.name
             assert "AS observed" in sql, step.name
             assert "AS expected" in sql, step.name
-        assert parse(sql, read="bigquery"), step.name
+        assert parse_bigquery(sql), step.name
 
 
 def test_production_manifest_sql_renders_and_parses_when_present(
@@ -61,7 +62,7 @@ def test_production_manifest_sql_renders_and_parses_when_present(
     referenced = {step.sql_path.resolve() for step in manifest.steps}
     assert referenced == {path.resolve() for path in sql_files}
     for step in manifest.steps:
-        assert parse(render(step, config, ctx), read="bigquery"), step.name
+        assert parse_bigquery(render(step, config, ctx)), step.name
 
 
 def test_gaql_planted_under_sql_fails_bigquery_parse(
@@ -124,7 +125,7 @@ def test_production_manifest_render_matrix(
     )
     manifest = load_manifest(PRODUCT_ROOT / "src" / "pmax_pack" / "manifest.yaml")
     for step in manifest.steps:
-        assert parse(render(step, config, ctx), read="bigquery"), step.name
+        assert parse_bigquery(render(step, config, ctx)), step.name
     assert _mismatches(manifest, config, ctx) == []
 
 
@@ -147,7 +148,7 @@ def test_table_scripts_hold_no_ddl_and_every_target_has_a_ddl_step(
         if step.kind != "table":
             continue
         assert not step.creates, step.name
-        for statement in parse(render(step, config, ctx), read="bigquery"):
+        for statement in parse_bigquery(render(step, config, ctx)):
             if isinstance(statement, exp.Create):
                 temporary = any(
                     isinstance(item, exp.TemporaryProperty)

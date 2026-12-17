@@ -14,6 +14,7 @@ import sys
 import textwrap
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +42,21 @@ def _submission(timeout: float = 300):
 
     return Submission(timeout, False)
 BOUND_SECONDS = 5
+
+
+def _own_load_pool(monkeypatch) -> ThreadPoolExecutor:
+    """Give the loader a pool of this test's own.
+
+    A test that leaves load workers blocked at SIGTERM releases them at its
+    end and shuts this pool down with ``wait=True``: a worker still finishing
+    its load after the next test's reset would put its job on that test's
+    registry.
+    """
+    from pmax_pack import loader
+
+    pool = ThreadPoolExecutor(max_workers=loader.POOL_SIZE, thread_name_prefix="pmax-load")
+    monkeypatch.setattr(loader, "_LOAD_POOL", pool)
+    return pool
 
 
 def _sigterm() -> None:
@@ -147,7 +163,7 @@ def test_run_manifest_without_an_executor_returns_inside_the_bound(tmp_path):
 
 
 def test_sigterm_during_flush_staged_drains_for_the_loads_still_in_their_rpc(
-    storage_client, storage_store,
+    monkeypatch, storage_client, storage_store,
 ):
     """The instrumented client and a real Lease.
 
@@ -178,6 +194,7 @@ def test_sigterm_during_flush_staged_drains_for_the_loads_still_in_their_rpc(
         def cancel_job(self, job_id, location=None, retry="default", timeout=None):
             cancelled.append(job_id)
 
+    pool = _own_load_pool(monkeypatch)
     raw = BlockingBQ()
     client = InstrumentedClient(raw, JobAccounting(run_id="r1", env="prod"))
     lease = Lease(storage_client, "report-bucket", "lease.json")
@@ -220,9 +237,12 @@ def test_sigterm_during_flush_staged_drains_for_the_loads_still_in_their_rpc(
     finally:
         release.set()
         timer.join(timeout=10)
+        pool.shutdown(wait=True)
 
 
-def test_sigterm_in_a_fact_landing_load_through_the_load_stage(storage_client, storage_store):
+def test_sigterm_in_a_fact_landing_load_through_the_load_stage(
+    monkeypatch, storage_client, storage_store,
+):
     """A real RowSpool fact swap through bind_load_stage.
 
     SIGTERM arrives while the landing load is in its RPC: the stage stops
@@ -245,6 +265,7 @@ def test_sigterm_in_a_fact_landing_load_through_the_load_stage(storage_client, s
             release.wait(timeout=30)
             return job
 
+    pool = _own_load_pool(monkeypatch)
     raw = BlockingBQ()
     client = InstrumentedClient(raw, JobAccounting(run_id="r1", env="prod"))
     ctx = _ctx()
@@ -273,6 +294,7 @@ def test_sigterm_in_a_fact_landing_load_through_the_load_stage(storage_client, s
     finally:
         release.set()
         timer.join(timeout=10)
+        pool.shutdown(wait=True)
         spool.close()
 
 

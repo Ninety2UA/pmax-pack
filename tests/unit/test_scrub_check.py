@@ -525,3 +525,176 @@ def test_word_term_still_matches_inside_a_longer_word(tmp_path: Path):
     (scan / "note.md").write_text("see AcmeFakeBankClient\n", encoding="utf-8")
     assert _run([str(scan), "--terms", str(terms)]).returncode == 1
 
+
+
+# --- the term checks against a frozen copy of the plain line-by-term loop ----
+#
+# The reference below is the term matcher as it stood before the scan learned
+# to skip terms that are absent from a file: every line against every term, a
+# fresh pattern for every figure. It is kept here, not imported from the
+# script, so a change to the script cannot change the reference with it.
+
+
+def _scrub_module():
+    spec = importlib.util.spec_from_file_location("scrub_check_terms", SCRUB)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _reference_scan(module, data: bytes, terms: list[str]) -> list[tuple[str, int, str]]:
+    import re
+
+    def term_hit(term: str, folded_text: str) -> bool:
+        folded = term.casefold()
+        if not re.fullmatch(r"[0-9][0-9.,]*[0-9]", folded):
+            return folded in folded_text
+        return re.search(
+            r"(?<![0-9])(?<![0-9]\.)" + re.escape(folded) + r"(?![0-9])(?!\.[0-9])",
+            folded_text,
+        ) is not None
+
+    def scan_text(loc, text, terms, suffix=""):
+        hits = []
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for pat, label in module._FIELD_PATTERNS:
+                if pat.search(line):
+                    hits.append((loc, lineno, label + suffix))
+            for pat, label in module._CONTENT_PATTERNS:
+                if pat.search(line):
+                    hits.append((loc, lineno, label + suffix))
+            if module.ASSIGNMENT_RE.search(line):
+                hits.append((loc, lineno, "credential_assignment" + suffix))
+            folded = line.casefold()
+            for term in terms:
+                if term and term_hit(term, folded):
+                    hits.append((loc, lineno, "denylist-term" + suffix))
+        return hits
+
+    def scan_binary(loc, data, terms):
+        hits = scan_text(loc, data.decode("utf-8", "replace"), terms, " (binary)")
+        for encoding in ("utf-16-le", "utf-16-be"):
+            for start in (0, 1):
+                folded = data[start:].decode(encoding, "replace").casefold()
+                for term in terms:
+                    if term and term_hit(term, folded):
+                        hits.append((loc, 1, f"denylist-term ({encoding})"))
+        if data.startswith(module.PNG_SIGNATURE):
+            try:
+                chunks = module._png_text_chunks(data)
+            except Exception:
+                hits.append((loc, 1, "scan-error (png text chunk)"))
+                chunks = []
+            for chunk in chunks:
+                hits.extend(scan_text(loc, chunk, terms, " (png text chunk)"))
+        return hits
+
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return scan_binary("f", data, terms)
+    return scan_text("f", text, terms)
+
+
+def _new_scan(module, data: bytes, terms: list[str]) -> list[tuple[str, int, str]]:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return module._scan_binary("f", data, list(terms))
+    return module._scan_text("f", text, list(terms))
+
+
+def _same_term_hits(data: bytes, terms: list[str]) -> list[tuple[str, int, str]]:
+    module = _scrub_module()
+    expected = _reference_scan(module, data, terms)
+    assert _new_scan(module, data, terms) == expected
+    return expected
+
+
+def _term_lines(hits: list[tuple[str, int, str]]) -> list[int]:
+    return [line for _, line, label in hits if label.startswith("denylist-term")]
+
+
+@pytest.mark.parametrize("text,hit_lines", [
+    ("4321\n", [1]),
+    ("x4321\n4321x\n", [1, 2]),
+    ("14321\n43210\n", []),
+    ("1.4321\n4321.5\n", []),
+    ("4321. done\nsee 4321,\n", [1, 2]),
+    ("at line end 4321", [1]),
+])
+def test_figure_term_hits_equal_the_reference(text: str, hit_lines: list[int]):
+    hits = _same_term_hits(text.encode(), ["4321"])
+    assert _term_lines(hits) == hit_lines
+
+
+@pytest.mark.parametrize("text,hit", [("1,234\n", True), ("1234\n", False), ("1.234\n", False)])
+def test_figure_inside_a_longer_figure_equals_the_reference(text: str, hit: bool):
+    assert bool(_term_lines(_same_term_hits(text.encode(), ["234"]))) is hit
+
+
+@pytest.mark.parametrize("term,text,hit", [
+    ("acmefake", "ACMEFAKE\n", True),
+    ("STRASSE", "Straße\n", True),
+    ("straße", "STRASSE\n", True),
+    ("i̇stanbul", "İstanbul\n", True),
+    ("istanbul", "İstanbul\n", False),
+])
+def test_case_folded_terms_equal_the_reference(term: str, text: str, hit: bool):
+    assert bool(_term_lines(_same_term_hits(text.encode(), [term]))) is hit
+
+
+def test_a_one_digit_term_inside_a_number_equals_the_reference():
+    # A single digit is no figure: it hits as a plain substring, inside 27 too.
+    assert _term_lines(_same_term_hits(b"27\nnone\n", ["7"])) == [1]
+
+
+def test_repeated_terms_and_lines_equal_the_reference():
+    once = _same_term_hits(b"acme and acme\nnothing\nacme\n", ["acme"])
+    assert _term_lines(once) == [1, 3]
+    twice = _same_term_hits(b"acme and acme\nnothing\nacme\n", ["acme", "", "acme"])
+    assert _term_lines(twice) == [1, 1, 3, 3]
+
+
+def test_binary_and_png_term_hits_equal_the_reference():
+    import zlib
+
+    terms = ["acmefake", "4321"]
+    png = _png((b"tEXt", b"Author\0AcmeFake 4321"),
+               (b"zTXt", b"Comment\0\0" + zlib.compress(b"acmefake again")))
+    assert len(_term_lines(_same_term_hits(png, terms))) >= 3
+    for encoding in ("utf-16-le", "utf-16-be"):
+        for offset in (b"", b"\x00"):
+            data = b"\xff\xfe\x80" + offset + "note AcmeFake 4321".encode(encoding)
+            hits = _same_term_hits(data, terms)
+            assert any(label.startswith(f"denylist-term ({encoding})") for _, _, label in hits)
+    stray = b"plain acmefake text\n\xff one stray byte\n4321\n"
+    assert _term_lines(_same_term_hits(stray, terms)) == [1, 3]
+
+
+def test_unusual_line_ends_equal_the_reference():
+    text = "acme\rnext acme\x0cpage acme sep 4321\n"
+    hits = _same_term_hits(text.encode(), ["acme", "4321"])
+    assert _term_lines(hits) == [1, 2, 3, 4]
+
+
+def test_no_terms_and_no_hit_equal_the_reference():
+    assert _same_term_hits(b"acme\n", []) == []
+    assert _same_term_hits(b"nothing to see\n", ["acme", "4321"]) == []
+
+
+def test_product_tree_term_hits_equal_the_reference():
+    """Synthetic terms only: words and a figure that occur in tracked files,
+    a case variant, and terms that occur nowhere."""
+    terms = ["duckdb", "Cohort", "2026", "zq-term-found-nowhere", "98765.4321"]
+    module = _scrub_module()
+    total = 0
+    private_list = PRODUCT / "deployments" / "scrub-terms.txt"
+    for path in module._iter_files(PRODUCT):
+        if path == private_list:
+            continue
+        data = path.read_bytes()
+        expected = _reference_scan(module, data, terms)
+        assert _new_scan(module, data, terms) == expected, path
+        total += len(_term_lines(expected))
+    assert total > 0
