@@ -37,6 +37,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 from typing import Any
 
@@ -53,9 +54,27 @@ def _faults() -> set[str]:
     return {fault for fault in os.environ.get("PROOF_FAULT", "").split(",") if fault}
 
 
+# One lock for the append and every read of the call log, and one write call
+# for each line: a reader on another thread then never parses a line that is
+# still being written (the dry-run fake of the plan harness does the same).
+_LOG_LOCK = threading.Lock()
+
+
 def _log(entry: dict[str, Any]) -> None:
-    with open(os.environ["U11_LOG"], "a", encoding="utf-8") as stream:
-        stream.write(json.dumps(entry) + "\n")
+    line = (json.dumps(entry) + "\n").encode()
+    with _LOG_LOCK:
+        fd = os.open(os.environ["U11_LOG"], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            while line:
+                line = line[os.write(fd, line):]
+        finally:
+            os.close(fd)
+
+
+def _log_entries() -> list[dict[str, Any]]:
+    with _LOG_LOCK:
+        text = Path(os.environ["U11_LOG"]).read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines()]
 
 
 def _state_path() -> Path:
@@ -94,7 +113,7 @@ def _adds_last_column(script: str) -> bool:
 
 def live_columns() -> list[str]:
     columns = anchor_columns()
-    calls = [json.loads(line) for line in Path(os.environ["U11_LOG"]).read_text().splitlines()]
+    calls = _log_entries()
     if any(call["command"] == "bq" and call["args"] and _adds_last_column(call["args"][-1]) for call in calls):
         columns += _added()
     if "live_extra_column" in _faults():

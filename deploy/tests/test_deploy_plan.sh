@@ -302,7 +302,7 @@ requests.post = tokeninfo
             code = prelude + '\nexec(compile(' + repr(code) + ', "<adc-check>", "exec"))'
         if '# MIGRATION_DRY_CLIENT' in code:
             prelude = """
-import json, os, re
+import json, os, re, threading
 from types import SimpleNamespace
 from pathlib import Path
 from google.api_core.exceptions import NotFound
@@ -311,17 +311,31 @@ from google.cloud import bigquery
 # created: a table made through this client, or a CREATE TABLE sent by bq.
 ROLES = {"pmax_raw": "raw", "pmax_marts": "marts", "pmax_reporting": "reporting",
          "pmax_parity_scratch": "parity_scratch"}
+# The dry run calls this client from up to 24 threads, and each query reads
+# the log back. On Linux a reader can see a line another thread is still
+# writing, so the append and every read of the log take this one lock, and a
+# line goes out in one write call.
+LOG_LOCK = threading.Lock()
 def log(entry):
-    with open(os.environ["U11_LOG"], "a") as stream:
-        stream.write(json.dumps(entry) + "\\n")
+    line = (json.dumps(entry) + "\\n").encode()
+    with LOG_LOCK:
+        fd = os.open(os.environ["U11_LOG"], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            while line:
+                line = line[os.write(fd, line):]
+        finally:
+            os.close(fd)
+def log_entries():
+    with LOG_LOCK:
+        text = Path(os.environ["U11_LOG"]).read_text()
+    return [json.loads(line) for line in text.splitlines()]
 # (role, table) of each live object, with what get_table returns for it: the
 # table this client created, a table or view as BigQuery makes it from a CREATE
 # statement sent by bq, or a bare object for the anchor inventory.
 def live_objects():
     inventory = json.loads((Path(os.environ["U11_SOURCE_ROOT"]) / "deploy/tests/fixtures/anchor-schema-inventory.json").read_text())
     tables = {(role, table): object() for role, names in inventory.items() for table in names}
-    for line in Path(os.environ["U11_LOG"]).read_text().splitlines():
-        entry = json.loads(line)
+    for entry in log_entries():
         if entry["command"] == "bq_create":
             dataset, table = entry["args"][0].split(".")[1:]
             tables[(ROLES.get(dataset, dataset), table)] = (
