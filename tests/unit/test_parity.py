@@ -660,7 +660,7 @@ def test_live_google_input_load_records_only_successful_current_run_tables(
         "AdsReportFetcher",
         lambda api_client: object(),
     )
-    monkeypatch.setattr(ads_client, "fetch_family", lambda *args: [])
+    monkeypatch.setattr(ads_client, "fetch_family", lambda *args, **kwargs: [])
     loaded: list[str] = []
     monkeypatch.setattr(
         loader,
@@ -1006,3 +1006,67 @@ def test_parity_cli_refuses_the_account_before_building_any_client(monkeypatch, 
     monkeypatch.setattr(bigquery, "Client", lambda *a, **k: pytest.fail("client built"))
     with pytest.raises(ValueError, match="configured accounts"):
         parity.cli_main(source="live", account="2220002220", run_date="2026-08-25")
+
+
+def test_the_live_google_load_reads_composite_fields_from_the_proto(monkeypatch):
+    """gaarf collapses campaign.asset_automation_settings to "Not set", which
+    reads as no opt-out on every campaign; the live load must parse each
+    query that selects a composite field through the overlay."""
+    import gaarf.report_fetcher
+
+    from google.ads.googleads.v25.services.types.google_ads_service import GoogleAdsRow
+
+    import pmax_pack.ads_client as ads_client
+    import pmax_pack.loader as loader
+    from pmax_pack.ads_client import COMPOSITE_SUBFIELDS, overlay_repeated_composites
+
+    def own_parser(parser, batch):
+        yield from ()
+
+    patched: dict[str, bool] = {}
+
+    class Fetcher:
+        _parse_batch = staticmethod(own_parser)
+
+        def __init__(self, api_client):
+            pass
+
+        def fetch(self, query, **kwargs):
+            patched[query] = self._parse_batch is not own_parser
+            return []
+
+    monkeypatch.setattr(ads_client, "build_client", lambda *args: object())
+    monkeypatch.setattr(gaarf.report_fetcher, "AdsReportFetcher", Fetcher)
+    monkeypatch.setattr(loader, "load_rows", lambda *args, **kwargs: None)
+    overlays = []
+    fetch_family = ads_client.fetch_family
+
+    def recording_fetch(fetcher, query, account, macros, **kwargs):
+        overlays.append((query, kwargs.get("overlay")))
+        return fetch_family(fetcher, query, account, macros, **kwargs)
+
+    monkeypatch.setattr(ads_client, "fetch_family", recording_fetch)
+
+    parity.load_google_inputs_live(
+        bq_client=object(), project="p", dataset="d", account="1",
+        run_date=date(2026, 8, 1),
+    )
+
+    assert len(patched) == len(parity.GOOGLE_GAQL_TABLES)
+    with_composite = {
+        query for query in patched if any(path in query for path in COMPOSITE_SUBFIELDS)
+    }
+    assert with_composite, "campaign_settings selects asset_automation_settings"
+    assert {query for query, was_patched in patched.items() if was_patched} == with_composite
+
+    (overlay,) = [o for query, o in overlays if "asset_automation_settings" in query]
+    row = GoogleAdsRow(campaign={"asset_automation_settings": [{
+        "asset_automation_type": "FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION",
+        "asset_automation_status": "OPTED_OUT",
+    }]})
+    (cell,) = overlay_repeated_composites(
+        row, ["campaign.asset_automation_settings"], ["asset_automation_settings"],
+        ["Not set"], overlay,
+    )
+    assert derive_url_expansion_opt_out(cell) is True
+    assert derive_url_expansion_opt_out("Not set") is False

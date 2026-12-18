@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Read-only target, config, identity, and credential checks.
 
+# shellcheck source=release-proof.sh
+# shellcheck disable=SC1091
+source "${BASH_SOURCE[0]%/*}/release-proof.sh"
+
 for tool in gcloud bq uv docker; do
   command -v "$tool" >/dev/null 2>&1 || die "required tool is missing: $tool"
 done
@@ -85,16 +89,20 @@ else
   echo "Cloud Run API is not enabled: no job can exist yet."
 fi
 
+# Whether this launch installs or upgrades: the unfinished generation of the
+# ladder continuation and the image the Job runs decide
+# (detect_first_deploy_continuation), before anything reads the answer.
 # A first deploy that stopped after phase 50 (job created) and before phase 65
 # (config object uploaded) resumes with its --config-file. Three facts must
-# hold: the local ladder record names an unfinished first deploy, the operator
-# passed --config-file, and the config object is proven absent (404). Phase 65
+# hold: the Job is that unfinished first deploy's own, the operator passed
+# --config-file, and the config object is proven absent (404). Phase 65
 # then uploads with --if-generation-match=0, which still refuses to replace an
 # object that appeared in between.
+reconcile_ladder_marks
 resolve_ladder_image
+detect_first_deploy_continuation
 FIRST_DEPLOY_CONFIG_PENDING=0
-if [[ "$JOB_EXISTS" -eq 1 && "$UPGRADE" -eq 0 && -n "$CONFIG_FILE" \
-  && "${LADDER_GENERATION:-NONE}" != NONE && "${LADDER_ORIGIN_UPGRADE:-1}" == 0 ]]; then
+if [[ "$JOB_EXISTS" -eq 1 && "$UPGRADE" -eq 0 && -n "$CONFIG_FILE" && "$LADDER_LAUNCH_ORIGIN" -eq 0 ]]; then
   if gcloud storage objects describe "$CONFIG_URI" --project="$PROJECT" \
     --format=json --quiet >/dev/null 2>"$WORK_DIR/config-read.err"; then
     die "the config object $CONFIG_URI exists; resume this first deploy without --config-file"
@@ -131,16 +139,18 @@ fi
 echo "Config source: $CONFIG_SOURCE"
 
 resolve_ladder_image
-detect_first_deploy_continuation
 uv run python - "$CONFIG_LOCAL" "$PHASE_STATE" "$UPGRADE" "$FIRST_DEPLOY_CONTINUATION" \
   "$FIRST_DEPLOY_CONFIG_PENDING" <<'PY'
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
+import os
 import shlex
 import sys
 from pathlib import Path
 import yaml
 
+from pmax_pack.cli import history_window_start
 from pmax_pack.config import load_config
 from pmax_pack.retention import confirmation_value
 
@@ -156,6 +166,14 @@ if (upgrade == "0" or config_pending == "1") and "storage" not in document:
     document["storage"] = config.storage
     Path(source).write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
     config = load_config(source)
+if config.storage == "incremental":
+    # Phase 70's history rebuild must be one the rebuild accepts on the run
+    # day phase 25 takes; refuse here, before anything changes.
+    try:
+        run_day = date.fromisoformat(os.environ.get("PMAX_RUN_DAY") or datetime.now(timezone.utc).date().isoformat())
+        history_window_start(run_day, config.start_date, config.reporting_window_days)
+    except ValueError as exc:
+        raise SystemExit(f"incremental history rebuild: {exc}") from None
 # The ci_scratch pair in the config served a CI workflow that no longer exists.
 # The ladder does not create, label or check those two datasets, and it never
 # deletes one that an earlier deploy created.
@@ -226,24 +244,38 @@ if [[ -n "${PMAX_SIGNED_REVIEW:-}" ]]; then
     esac
   fi
   [[ -f "$PMAX_SIGNED_REVIEW" ]] || die "PMAX_SIGNED_REVIEW must name the operator-signed YAML review"
-  if [[ "$ANCHOR_REHEARSAL_REQUIRED" -eq 1 ]]; then
+fi
+
+# Any launch of an upgrade, signed or not, can reach a phase that runs the
+# anchor's code, so the checkout is required and verified here, before phase
+# 50 deploys anything. A first install and its continuation have no anchor.
+if [[ "$ANCHOR_REHEARSAL_REQUIRED" -eq 1 ]]; then
   [[ -f "${PMAX_ANCHOR_CHECKOUT:-}/src/pmax_pack/manifest.yaml" && \
      -f "${PMAX_ANCHOR_CHECKOUT:-}/src/pmax_pack/cli.py" && \
      -f "${PMAX_ANCHOR_CHECKOUT:-}/pyproject.toml" ]] || \
-    die "signed pass requires PMAX_ANCHOR_CHECKOUT pointing to the anchor product root"
+    die "an upgrade requires PMAX_ANCHOR_CHECKOUT pointing to the anchor product root"
   # The anchor runs with the config that was live with it. An upgrade never
   # replaces the config object, so that is the config this pass read, unless
   # the operator saved older bytes before changing a key at step 0.
   PMAX_ANCHOR_CONFIG="${PMAX_ANCHOR_CONFIG:-$CONFIG_LOCAL}"
-  [[ -f "$PMAX_ANCHOR_CONFIG" ]] || die "signed pass requires PMAX_ANCHOR_CONFIG, the config live with the anchor"
-  # Commit named and checked out clean; digest equal to the pre-upgrade image.
-  verify_anchor_checkout
+  [[ -f "$PMAX_ANCHOR_CONFIG" ]] || die "an upgrade requires PMAX_ANCHOR_CONFIG, the config live with the anchor"
+  # Commit named and checked out clean, before the checkout's config parser
+  # runs below, in a plan too; digest equal to the pre-upgrade image.
+  verify_anchor_checkout local
   uv run python "$PHASE_ROOT/../lib/anchor_config.py" "$CONFIG_LOCAL" "$PMAX_ANCHOR_CONFIG" \
     "$PMAX_ANCHOR_CHECKOUT" "${PMAX_RUN_DAY:-$(date -u +%Y-%m-%d)}" "$REPORTING_WINDOW_DAYS" >/dev/null || \
     die "anchor config does not fit this deployment"
+  # A rollback runs the anchor's ladder on this config object. On an
+  # incremental deployment its phase 70 rebuilds history from the anchor's own
+  # start and wall, which the anchor's rebuild refuses when that start is later
+  # than the run day less reporting_window_days. Such an upgrade could not be
+  # rolled back, so it stops here, before anything changes, in a plan too.
+  uv run python "$PHASE_ROOT/../lib/anchor_config.py" route "$CONFIG_LOCAL" \
+    "$PMAX_ANCHOR_CHECKOUT" "${PMAX_RUN_DAY:-$(date -u +%Y-%m-%d)}" || \
+    die "the rollback to the anchor could not run on this upgrade's run day; this launch has changed nothing"
   export PMAX_ANCHOR_CONFIG
-  fi
 fi
+release_proof_before_any_write
 
 echo "Credential scope: every allowlisted account must resolve under the configured login manager."
 echo "Extraction bound: the deployed config accounts list is the only extraction bound."

@@ -21,12 +21,16 @@ PRIVATE_TERMS = PRODUCT / "deployments" / "scrub-terms.txt"
 # Stand-in gate targets for the mini product: the passing one reports where it
 # ran and leaves a file behind, so a test can prove the gates ran in a copy of
 # the export and that nothing they write reaches the push.
+# The history-cases target stands in for the cases that need the source
+# repository's history and reports where it ran.
+PASSING_HISTORY = 'history-cases:\n\t@echo "HISTORY_RAN_IN=$$(pwd)"\n'
+FAILING_HISTORY = 'history-cases:\n\t@echo "HISTORY_RAN_IN=$$(pwd)"\n\t@exit 4\n'
 PASSING_GATES = (
     "gates:\n"
     '\t@echo "GATES_RAN_IN=$$(pwd)"\n'
     "\t@echo gate output >gate-artifact.txt\n"
-)
-FAILING_GATES = 'gates:\n\t@echo "GATES_RAN_IN=$$(pwd)"\n\t@exit 3\n'
+) + PASSING_HISTORY
+FAILING_GATES = 'gates:\n\t@echo "GATES_RAN_IN=$$(pwd)"\n\t@exit 3\n' + PASSING_HISTORY
 
 
 def _chmod_exec(path: Path) -> None:
@@ -107,8 +111,17 @@ def _mini_product(tmp_path: Path) -> Path:
     return root
 
 
-def _run_publish(root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
+def _run_publish(root: Path, args: list[str], extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, **(extra or {})}
+    # A stand-in uv: the mini product has no lock file to build from.
+    tools = root.parent / "tools"
+    tools.mkdir(exist_ok=True)
+    # `uv fail` stands in for a uv step that fails.
+    (tools / "uv").write_text('#!/bin/sh\necho "UV_RAN=$* IN=$(pwd)"\n[ "$1" != fail ] || exit 5\n'
+                              '[ ! -e "$UV_FAILS" ]\n', encoding="utf-8")
+    _chmod_exec(tools / "uv")
+    env["PATH"] = f"{tools}{os.pathsep}{env['PATH']}"
+    env["UV_FAILS"] = str(tools / "uv-fails")
     env["GIT_AUTHOR_NAME"] = "pmax-pack publish"
     env["GIT_AUTHOR_EMAIL"] = "pmax-pack@ninety2.example"
     env["GIT_COMMITTER_NAME"] = "pmax-pack publish"
@@ -702,16 +715,134 @@ def test_failing_gates_block_the_push(tmp_path: Path):
     assert _rev(bare, "refs/heads/release/v0.1.0").returncode != 0
 
 
-def test_missing_gates_target_blocks_the_push(tmp_path: Path):
+def test_the_history_cases_run_in_the_source_tree_before_the_gates(tmp_path: Path):
     root = _mini_product(tmp_path)
-    (root / "Makefile").unlink()
-    _commit_all(root, "no makefile")
     terms = tmp_path / "terms.txt"
     terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
     bare = _seed_bare(tmp_path)
     result = _run_publish(root, _push_args(bare, terms, "release"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    steps = [ln for ln in result.stdout.splitlines() if ln.startswith(("HISTORY_RAN_IN=", "GATES_RAN_IN="))]
+    assert [step.split("=", 1)[0] for step in steps] == ["HISTORY_RAN_IN", "GATES_RAN_IN"], steps
+    assert Path(steps[0].split("=", 1)[1]).resolve() == root.resolve()
+
+
+def test_failing_history_cases_block_the_push_before_the_gates(tmp_path: Path):
+    root = _mini_product(tmp_path)
+    (root / "Makefile").write_text(PASSING_GATES.replace(PASSING_HISTORY, FAILING_HISTORY), encoding="utf-8")
+    _commit_all(root, "history cases fail")
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    result = _run_publish(root, _push_args(bare, terms, "release"))
+    blob = result.stdout + result.stderr
+    assert result.returncode == 1, blob
+    assert "HISTORY_RAN_IN=" in blob and "GATES_RAN_IN=" not in blob
+    assert "the history cases failed or skipped in the source tree" in blob
+    assert _rev(bare, "refs/heads/release/v0.1.0").returncode != 0
+
+
+def test_the_environment_is_built_before_the_gates_start(tmp_path: Path):
+    root = _mini_product(tmp_path)
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    result = _run_publish(root, _push_args(bare, terms, "release"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    steps = [ln for ln in result.stdout.splitlines() if ln.startswith(("UV_RAN=", "GATES_RAN_IN="))]
+    assert len(steps) == 2, steps
+    built, ran = steps[0].split(" IN="), steps[1].split("GATES_RAN_IN=")
+    assert built[0] == "UV_RAN=sync --locked" and built[1] == ran[1]
+
+
+def test_an_environment_that_cannot_be_built_blocks_the_push(tmp_path: Path):
+    root = _mini_product(tmp_path)
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "uv-fails").touch()
+    result = _run_publish(root, _push_args(bare, terms, "release"))
+    assert result.returncode == 1 and "uv sync --locked failed" in result.stderr, result.stdout + result.stderr
+    assert "GATES_RAN_IN=" not in result.stdout
+    assert _rev(bare, "refs/heads/release/v0.1.0").returncode != 0
+
+
+def test_missing_gates_target_blocks_the_push(tmp_path: Path):
+    root = _mini_product(tmp_path)
+    # The history cases pass, so the push stops at the missing gates target.
+    (root / "Makefile").write_text(PASSING_HISTORY, encoding="utf-8")
+    _commit_all(root, "no gates target")
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    result = _run_publish(root, _push_args(bare, terms, "release"))
+    blob = result.stdout + result.stderr
+    assert result.returncode == 1, blob
+    assert "HISTORY_RAN_IN=" in blob
+    assert "make gates failed inside the exported tree" in blob
+    assert _rev(bare, "refs/heads/release/v0.1.0").returncode != 0
+
+
+# The same failing steps, run through $(UV), which an exported UV could replace.
+UV_HISTORY = 'UV ?= uv\nhistory-cases:\n\t@echo "HISTORY_RAN_IN=$$(pwd)"\n\t$(UV) fail\n'
+UV_GATES = 'UV ?= uv\ngates:\n\t@echo "GATES_RAN_IN=$$(pwd)"\n\t$(UV) fail\n' + PASSING_HISTORY
+
+
+@pytest.mark.parametrize("inherited,failing", [
+    ({"MAKEFLAGS": "n"}, "history"), ({"MAKEFLAGS": "n"}, "gates"),
+    ({"MAKEFLAGS": "i"}, "history"), ({"MAKEFLAGS": "i"}, "gates"),
+    ({"UV": "true"}, "uv history"), ({"UV": "true"}, "uv gates"),
+    ("MAKEFLAGS += -n\n", "history"), ("MAKEFLAGS += -n\n", "gates"),
+    (".IGNORE:\n", "history"), (".IGNORE:\n", "gates"),
+], ids=["dry run, failing history cases", "dry run, failing gates", "ignored errors, failing history cases",
+        "ignored errors, failing gates", "UV=true, failing history cases", "UV=true, failing gates",
+        "MAKEFILES dry run, failing history cases", "MAKEFILES dry run, failing gates",
+        "MAKEFILES .IGNORE, failing history cases", "MAKEFILES .IGNORE, failing gates"])
+def test_inherited_make_flags_cannot_pass_a_failing_step(tmp_path: Path, inherited, failing: str):
+    # A dry run skips the recipes, ignored errors swallow their exit, and a
+    # replaced uv or an extra makefile changes what runs; each would let a
+    # failing step pass.
+    root = _mini_product(tmp_path)
+    makefile = {"gates": FAILING_GATES, "history": PASSING_GATES.replace(PASSING_HISTORY, FAILING_HISTORY),
+                "uv history": PASSING_GATES.replace(PASSING_HISTORY, "") + UV_HISTORY,
+                "uv gates": UV_GATES}[failing]
+    (root / "Makefile").write_text(makefile, encoding="utf-8")
+    _commit_all(root, f"failing {failing}")
+    if isinstance(inherited, str):
+        extra = tmp_path / "extra.mk"
+        extra.write_text(inherited, encoding="utf-8")
+        inherited = {"MAKEFILES": str(extra)}
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    result = _run_publish(root, _push_args(bare, terms, "release"), {**inherited, "MAKELEVEL": "1"})
     assert result.returncode == 1, result.stdout + result.stderr
     assert _rev(bare, "refs/heads/release/v0.1.0").returncode != 0
+
+
+def test_no_step_reads_an_inherited_uv_env_file(tmp_path: Path):
+    # An env file a nested `uv run` reads could bring back a variable that
+    # narrows a run; both make steps run with none.
+    root = _mini_product(tmp_path)
+    seen = '\t@echo "{0}_ENV=$${{UV_ENV_FILE-unset}} {0}_NO_ENV=$${{UV_NO_ENV_FILE-unset}}"\n'
+    gates = PASSING_GATES.replace("gate-artifact.txt\n", "gate-artifact.txt\n" + seen.format("GATES"))
+    (root / "Makefile").write_text(gates + seen.format("HISTORY"), encoding="utf-8")
+    _commit_all(root, "report the env file")
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    env_file = tmp_path / "narrow.env"
+    env_file.write_text("PYTEST_ADDOPTS=-k nothing\n", encoding="utf-8")
+    result = _run_publish(root, _push_args(bare, terms, "release"), {"UV_ENV_FILE": str(env_file)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    for step in ("HISTORY", "GATES"):
+        assert f"{step}_ENV=unset {step}_NO_ENV=1" in result.stdout, result.stdout
+
+
+def test_the_history_cases_target_runs_the_history_module():
+    assert "history-cases:\n\t$(UV) run --no-env-file python deploy/tests/history_commits.py run .\n" in \
+        (PRODUCT / "Makefile").read_text(encoding="utf-8")
 
 
 def test_dry_run_export_passes_the_private_term_list(tmp_path: Path):

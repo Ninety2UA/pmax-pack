@@ -582,7 +582,7 @@ def load_google_inputs_live(
     from google.cloud.bigquery import SchemaField
     from gaarf.report_fetcher import AdsReportFetcher
 
-    from pmax_pack.ads_client import build_client, fetch_family
+    from pmax_pack.ads_client import build_client, composite_overlay, fetch_family
     from pmax_pack.loader import load_rows
 
     ads_client = build_client(credential_path, api_version)
@@ -591,7 +591,9 @@ def load_google_inputs_live(
     for name in GOOGLE_GAQL_TABLES:
         path = REFERENCE_ROOT / "google_ads_queries" / f"{name}.sql"
         query = rewrite_google_gaql(name, path.read_text(encoding="utf-8"))
-        report = fetch_family(fetcher, query, account, macros)
+        report = fetch_family(
+            fetcher, query, account, macros, overlay=composite_overlay(query),
+        )
         rows = _project_google_rows(name, _report_rows(report))
         schema = [SchemaField(column, kind) for column, kind in _INPUT_COLUMNS[name]]
         load_rows(

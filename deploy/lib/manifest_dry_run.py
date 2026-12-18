@@ -2,8 +2,9 @@
 """Dry-run every rendered manifest statement through one BigQuery client.
 
 Phase 68 imports this module to validate every manifest statement against the
-live marts right after its schema migration. Run by hand, it validates the same
-statements against the configured twin datasets (`marts_verify` and
+live marts right after its schema migration, with several dry runs in flight
+(PMAX_MIGRATION_DRY_WORKERS). Run by hand, it validates the same statements
+one at a time against the configured twin datasets (`marts_verify` and
 `reporting_verify`) instead:
 
     uv run python deploy/lib/manifest_dry_run.py --config CONFIG.yaml --as-of YYYY-MM-DD
@@ -18,6 +19,8 @@ schedule calls this entry point and it creates no dataset.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import threading
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -55,11 +58,16 @@ def manifest_items(manifest: Any, config: Any, ctx: Any, render: Callable[..., s
 
 
 def validate(items: list[tuple[str, str, int]], *, config: Any, day: date,
-             labels: dict[str, str], plan: bool, run_id: str) -> None:
+             labels: dict[str, str], plan: bool, run_id: str, max_workers: int = 1) -> None:
     """Dry-run every statement through one BigQuery client in this process.
 
-    One client replaces a bq start-up per statement. A dry run that does not
-    validate raises before the next statement, so the first error stops the run.
+    One client replaces a bq start-up per statement. With one worker a dry run
+    that does not validate raises before the next statement, so the first error
+    stops the run. With more, at most ``max_workers`` dry runs are in flight; no
+    statement is handed out once a failure was seen, and a statement already
+    handed out is prepared first and then sent only if no failure is known at
+    that moment. The ones sent are waited for, and the failure of the lowest
+    statement index is raised as the serial loop would have raised it.
     """
     location = config.deployment.bigquery_location
     if plan:
@@ -68,21 +76,81 @@ def validate(items: list[tuple[str, str, int]], *, config: Any, day: date,
                   f"maximum_bytes_billed={cap})", flush=True)
             print("PLAN  " + sql, flush=True)
         return
+    if not 1 <= max_workers <= 32:
+        raise SystemExit("max_workers must be from 1 to 32")
     from google.cloud import bigquery
 
     client = bigquery.Client(project=config.deployment.project, location=location)
-    for name, sql, cap in items:
-        print(f"VALIDATE  {name}", flush=True)
+
+    def check(name: str, sql: str, cap: int, stop: threading.Event | None = None) -> None:
         parameters = []
         if "@as_of" in sql:
             parameters.append(bigquery.ScalarQueryParameter("as_of", "DATE", day))
         if "@run_id" in sql:
             parameters.append(bigquery.ScalarQueryParameter("run_id", "STRING", run_id))
-        job = client.query(sql, job_config=bigquery.QueryJobConfig(
+        # The family E swap script reads its fetch window.
+        if "@window_start" in sql:
+            parameters.append(bigquery.ScalarQueryParameter(
+                "window_start", "DATE", day - timedelta(days=config.reporting_window_days)))
+        if "@window_end" in sql:
+            parameters.append(bigquery.ScalarQueryParameter("window_end", "DATE", day))
+        job_config = bigquery.QueryJobConfig(
             dry_run=True, use_query_cache=False, use_legacy_sql=False,
-            maximum_bytes_billed=cap, labels=labels, query_parameters=parameters))
+            maximum_bytes_billed=cap, labels=labels, query_parameters=parameters)
+        # The last look at the stop flag, right before the call: preparing the
+        # statement can take long enough for another worker to fail meanwhile.
+        if stop is not None and stop.is_set():
+            return
+        job = client.query(sql, job_config=job_config)
         if job.errors:
             raise SystemExit(f"dry run failed for {name}: {job.errors}")
+
+    if max_workers == 1:
+        for name, sql, cap in items:
+            print(f"VALIDATE  {name}", flush=True)
+            check(name, sql, cap)
+        return
+
+    from pmax_pack.cli import _widen_http_pool
+
+    _widen_http_pool(client)
+    failures: dict[int, BaseException] = {}
+    in_flight: dict[Future, int] = {}
+    # Set by the first worker that fails, before its future completes: a
+    # statement handed out after that is not started.
+    stopped = threading.Event()
+
+    def check_or_stop(name: str, sql: str, cap: int) -> None:
+        try:
+            check(name, sql, cap, stopped)
+        except SystemExit:
+            stopped.set()
+            raise
+        except Exception as error:
+            stopped.set()
+            # With several statements in flight the last VALIDATE line need
+            # not be the one that failed, so the error names it.
+            raise SystemExit(f"dry run failed for {name}: {error}") from error
+
+    def collect(done: set[Future]) -> None:
+        for future in done:
+            index = in_flight.pop(future)
+            failure = future.exception()
+            if failure is not None:
+                failures[index] = failure
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for index, (name, sql, cap) in enumerate(items):
+            collect({future for future in in_flight if future.done()})
+            while not failures and not stopped.is_set() and len(in_flight) >= max_workers:
+                collect(wait(in_flight, return_when=FIRST_COMPLETED).done)
+            if failures or stopped.is_set():
+                break
+            print(f"VALIDATE  {name}", flush=True)
+            in_flight[pool.submit(check_or_stop, name, sql, cap)] = index
+        collect(wait(in_flight).done)
+    if failures:
+        raise failures[min(failures)]
 
 
 def twin_config(config: Any) -> Any:

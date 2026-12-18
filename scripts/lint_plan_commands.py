@@ -10,7 +10,8 @@ printed `bq query` must parse with sqlglot in the BigQuery dialect; the bodies
 of procedural blocks (IF ... THEN ... END IF, FOR ... DO ... END FOR) are
 unwrapped first so the statements inside them are parsed too. A printed
 `--maximum_bytes_billed` must cover 10 MiB for every table and INFORMATION_SCHEMA
-view each statement reads, the minimum on-demand BigQuery bills per table.
+view each statement reads, summed over the statements of one command: the
+minimum on-demand BigQuery bills per table, and a cap bounds a script whole.
 
 Offline and read-only: nothing is cached, nothing reaches a project. The SDK
 root comes from CLOUDSDK_ROOT_DIR or the resolved `gcloud` on PATH.
@@ -29,11 +30,12 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import sqlglot
-from sqlglot import exp
-from sqlglot.errors import ParseError
+# sqlglot takes most of this file's start time and only the functions that
+# parse need it, so each of them imports it itself.
+if TYPE_CHECKING:
+    from sqlglot import exp
 
 # Leaves the plan prints whose arguments are not a CLI call.
 STDIN_NOTE = re.compile(r"^<")
@@ -138,7 +140,10 @@ def _bq_help(*args: str) -> dict[str, bool]:
     bq = str(sdk_root() / "bin/bq")
     result = subprocess.run([bq, *args], capture_output=True, text=True, check=False,
                             stdin=subprocess.DEVNULL)
-    # `bq help` exits 1 after printing the help; the flag list is the evidence.
+    # `bq help` exits 1 after printing the help. Any other end, such as a
+    # signal, can leave the list short, and a short list refuses valid flags.
+    if result.returncode not in (0, 1):
+        raise SystemExit(f"lint_plan_commands: `bq {' '.join(args)}` did not finish (exit {result.returncode})")
     flags = {match.group(1): "[no]" in match.group(0) for match in HELP_FLAG.finditer(result.stdout)}
     if not flags:
         raise SystemExit(f"lint_plan_commands: `bq {' '.join(args)}` listed no flags")
@@ -385,6 +390,10 @@ def unwrap_procedural(sql: str) -> list[str]:
 
 
 def check_sql(sql: str) -> list[str]:
+    import sqlglot
+    from sqlglot import exp
+    from sqlglot.errors import ParseError
+
     logging.getLogger("sqlglot").setLevel(logging.ERROR)
     statements = unwrap_procedural(sql)
     if not statements:
@@ -409,12 +418,16 @@ def check_sql(sql: str) -> list[str]:
 # INFORMATION_SCHEMA view included, and refuses a job whose minimum is above
 # its --maximum_bytes_billed before it runs.
 BYTES_PER_TABLE = 10485760
-# The table a statement creates, inserts into, drops or alters is written, not read.
-_WRITE_TARGETS = (exp.Create, exp.Insert, exp.Drop, exp.Alter)
 
 
 def read_tables(statement: str) -> set[str]:
     """Distinct tables and INFORMATION_SCHEMA views one statement reads."""
+    import sqlglot
+    from sqlglot import exp
+    from sqlglot.errors import ParseError
+
+    # The table a statement creates, inserts into, drops or alters is written, not read.
+    write_targets = (exp.Create, exp.Insert, exp.Drop, exp.Alter)
     logging.getLogger("sqlglot").setLevel(logging.ERROR)
     try:
         parsed = sqlglot.parse(statement, read="bigquery")
@@ -428,7 +441,7 @@ def read_tables(statement: str) -> set[str]:
         for table in tree.find_all(exp.Table):
             # INSERT INTO t (columns) wraps the target in a Schema node.
             node = table.parent if isinstance(table.parent, exp.Schema) else table
-            if isinstance(node.parent, _WRITE_TARGETS) and node.arg_key == "this":
+            if isinstance(node.parent, write_targets) and node.arg_key == "this":
                 continue
             parts = [part.name for part in table.parts]
             if len(parts) == 1 and parts[0] in ctes:
@@ -439,12 +452,13 @@ def read_tables(statement: str) -> set[str]:
 
 
 def bytes_floor(sql: str) -> int:
-    """The smallest --maximum_bytes_billed every statement of SQL fits under.
+    """The smallest --maximum_bytes_billed the whole of SQL fits under.
 
-    Applied per statement: a script runs each statement as its own child job.
+    A cap bounds a script as a whole, so the floors of its statements add
+    up: each statement bills at least its tables' minimum.
     """
-    return max((len(read_tables(statement)) * BYTES_PER_TABLE
-                for statement in unwrap_procedural(sql)), default=0)
+    return sum(len(read_tables(statement)) * BYTES_PER_TABLE
+               for statement in unwrap_procedural(sql))
 
 
 def bytes_cap(args: list[str]) -> int | None:
@@ -475,6 +489,8 @@ BQ_DEFAULT_MAX_ROWS = 100
 def _top_level_aggregate(projection: exp.Expression) -> bool:
     """True when the projection aggregates over the whole result: an
     aggregate that is not inside a window or a subquery of its own."""
+    from sqlglot import exp
+
     for node in projection.walk():
         if isinstance(node, exp.AggFunc):
             parent = node.parent
@@ -492,6 +508,10 @@ def at_most_default_rows(statement: str) -> bool:
     it returns no rows (DDL, DML), or its result is one row by its shape (no
     FROM, an aggregate without GROUP BY, QUALIFY ROW_NUMBER() OVER (ORDER BY
     ...) = 1 with no PARTITION BY), or a LIMIT of 100 or less."""
+    import sqlglot
+    from sqlglot import exp
+    from sqlglot.errors import ParseError
+
     logging.getLogger("sqlglot").setLevel(logging.ERROR)
     try:
         tree = sqlglot.parse_one(statement, read="bigquery")

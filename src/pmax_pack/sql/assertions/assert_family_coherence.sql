@@ -90,6 +90,13 @@ observed_tombstone AS (
   WHERE snapshot_date = @as_of
   GROUP BY account_id, conversion_action_id
   HAVING COUNTIF(inferred_removed) > 0 AND COUNTIF(NOT inferred_removed) > 0
+  UNION ALL
+  SELECT 'listing_group_filter', account_id,
+    CONCAT(CAST(asset_group_id AS STRING), ':', CAST(listing_group_filter_id AS STRING))
+  FROM `{{ project }}.{{ marts_dataset }}.int_entities_listing_group_filter`
+  WHERE snapshot_date = @as_of
+  GROUP BY account_id, asset_group_id, listing_group_filter_id
+  HAVING COUNTIF(inferred_removed) > 0 AND COUNTIF(NOT inferred_removed) > 0
 ),
 violations AS (
   SELECT 'metric_mismatch' AS violation FROM metric_mismatches

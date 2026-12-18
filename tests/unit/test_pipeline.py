@@ -1048,7 +1048,7 @@ def test_run_terminated_in_prepare_writes_exit_row_and_releases(
 
 
 def test_load_stage_checks_the_lease_and_passes_the_requested_end(
-    monkeypatch, bq_client, storage_client, storage_store
+    monkeypatch, bq_client, storage_client, storage_store, families_a_to_d_only,
 ):
     """The nightly load verifies ownership before replacing raw."""
     from pmax_pack.ledger import LeaseLost
@@ -1070,7 +1070,9 @@ def test_load_stage_checks_the_lease_and_passes_the_requested_end(
         now_fn=lambda: NOW, lease=lease,
     )
     ctx = _ctx()
-    assert stage.fn(ctx) == {"load_path_jobs": 2, "rejected_rows": {}}
+    detail = stage.fn(ctx)
+    assert detail.pop("memory")["source"]
+    assert detail == {"load_path_jobs": 2, "rejected_rows": {}}
     assert seen["window_end"] == ctx.window_end
     storage_store["lease.json"]["generation"] += 1
     with pytest.raises(LeaseLost, match="taken over"):
@@ -1133,7 +1135,7 @@ def test_close_unfinished_runs_never_fails_the_run():
 
 @pytest.mark.parametrize("stage_name", ["load", "backfill"])
 def test_rejected_counts_survive_a_later_failure_and_reach_the_stage_detail(
-    monkeypatch, stage_name,
+    monkeypatch, stage_name, families_a_to_d_only,
 ):
     """Both stages record rejected rows; a table that loaded before
     a later one failed keeps its count for the report."""

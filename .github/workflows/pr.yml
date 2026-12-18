@@ -41,7 +41,7 @@ jobs:
       - name: Sync locked dependencies
         run: uv sync --locked
 
-      # -j4 runs the unit tests, the four deploy harnesses, the lints and
+      # -j4 runs the unit tests, the deploy harnesses, the lints and
       # the scrub side by side; each harness works in its own temporary directory.
       - name: Gates (the same make target as a local run and a release push)
         run: make -j4 gates

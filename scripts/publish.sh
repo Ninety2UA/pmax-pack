@@ -50,6 +50,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$TARGET" && -n "$VERSION" && -n "$TERMS" ]] || usage
+# Make flags a caller exports (a dry run, ignored errors, a job server, extra
+# makefiles) would let both make calls below exit 0 without running or checking
+# their recipes, and an env file a nested `uv run` reads could narrow a run.
+# Both make calls also name the real uv, so an exported UV cannot replace it.
+unset MAKEFLAGS MFLAGS MAKELEVEL GNUMAKEFLAGS MAKEFILES UV_ENV_FILE
+export UV_NO_ENV_FILE=1
 # Release is the only mode; --mode release stays accepted for existing callers.
 if [[ "$MODE" != "release" ]]; then
   usage
@@ -134,8 +140,8 @@ git_ident() {
     "${@:2}"
 }
 
-# Every push is preceded by `make gates` inside the exported tree, so what
-# lands on the target is what passed. The gates run in a throwaway git copy of
+# Every push is preceded by `make -j4 gates`, the command CI runs, inside the
+# exported tree, so what lands on the target is what passed. The gates run in a throwaway git copy of
 # the export (the public repository is a git checkout), never in the export
 # itself, so the virtualenv and caches they create cannot reach the push.
 # A dry run exits above and never runs them.
@@ -143,13 +149,27 @@ if ! command -v make >/dev/null 2>&1; then
   echo "publish.sh: refusing: make is not installed, so the gates cannot run" >&2
   exit 1
 fi
+# The harness cases that check out an earlier release's source by its commit
+# skip in the export, which has no history, so they run first here in the
+# source tree, where they must run: a skip or a failure refuses the push.
+echo "publish: running the history cases in the source tree" >&2
+if ! (cd "$ROOT" && make UV=uv history-cases </dev/null); then
+  echo "publish.sh: refusing: the history cases failed or skipped in the source tree; nothing was pushed" >&2
+  exit 1
+fi
 GATES="$(mktemp -d "${TMPDIR:-/tmp}/pmax-pack-gates.XXXXXX")"
 cp -R "$EXPORT/." "$GATES/"
 git -C "$GATES" init -q --initial-branch=main
 git -C "$GATES" add -A
 git_ident "$GATES" commit -q -m "pmax-pack gates ${VERSION}"
+# The parts of the gates start side by side, so the environment is built before
+# them, as CI does, and not by whichever part comes first.
+if ! (cd "$GATES" && uv sync --locked </dev/null); then
+  echo "publish.sh: refusing: uv sync --locked failed inside the exported tree; nothing was pushed" >&2
+  exit 1
+fi
 echo "publish: running make gates inside the exported tree" >&2
-if ! (cd "$GATES" && make gates </dev/null); then
+if ! (cd "$GATES" && make UV=uv -j4 gates </dev/null); then
   echo "publish.sh: refusing: make gates failed inside the exported tree; nothing was pushed" >&2
   exit 1
 fi

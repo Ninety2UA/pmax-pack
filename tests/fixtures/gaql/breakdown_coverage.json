@@ -1,0 +1,32 @@
+[
+  {
+    "account_id": 339309795942466,
+    "date": "2026-08-20",
+    "row_count": 0,
+    "table_name": "breakdown_placement"
+  },
+  {
+    "account_id": 339309795942466,
+    "date": "2026-08-20",
+    "row_count": 1,
+    "table_name": "breakdown_search_term"
+  },
+  {
+    "account_id": 339309795942466,
+    "date": "2026-08-20",
+    "row_count": 1,
+    "table_name": "breakdown_country"
+  },
+  {
+    "account_id": 339309795942466,
+    "date": "2026-08-20",
+    "row_count": 1,
+    "table_name": "breakdown_product"
+  },
+  {
+    "account_id": 339309795942466,
+    "date": "2026-08-20",
+    "row_count": 1,
+    "table_name": "breakdown_product_group"
+  }
+]

@@ -24,12 +24,16 @@ gcloud or `Access Denied` from bq, so a phase can be shown to tell "absent" from
 "refused"; FAKE_CLOUD_FAIL_DETAIL is appended to that answer. The SQL of every
 `bq query` is parsed as the plan lint parses it, and a `--maximum_bytes_billed`
 below 10 MiB for each table a statement reads is refused in BigQuery's words.
-Writes change the state; every
-call is appended to FAKE_CLOUD_LOG as one JSON line.
+A query answers the rows of the first entry of the state's `query_answers`
+({"contains": text, "rows": [...]}) whose text its SQL holds, else
+`query_rows`. Writes change the state; every
+call is appended to FAKE_CLOUD_LOG as one JSON line. With FAKE_BQ_HELP_CACHE
+naming a folder, the flag lists read from the installed `bq` are kept there.
 """
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -46,6 +50,47 @@ VOLUME_KIND = "secret"
 _spec = importlib.util.spec_from_file_location("lint_plan_commands", PRODUCT / "scripts/lint_plan_commands.py")
 lint = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lint)
+
+
+def _is_flag_list(value: Any) -> bool:
+    return isinstance(value, dict) and bool(value) and all(type(kind) is bool for kind in value.values())
+
+
+def _kept_bq_help(*args: str) -> dict[str, bool]:
+    """The lint's `bq` flag list for one help call, from the FAKE_BQ_HELP_CACHE folder.
+
+    Every faked bq call is a process of its own, and each would start the
+    installed `bq` again for the same flags. The key is the SDK root and the
+    arguments; one process at a time asks `bq` for a key. A lookup that fails
+    keeps nothing, and a file that holds no flag list is asked for again.
+    """
+    key = hashlib.sha256(json.dumps([str(lint.sdk_root().resolve()), *args]).encode()).hexdigest()
+    kept = Path(os.environ["FAKE_BQ_HELP_CACHE"], key + ".json")
+
+    def read() -> dict[str, bool] | None:
+        try:
+            value = json.loads(kept.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return value if _is_flag_list(value) else None
+
+    flags = read()
+    if flags is None:
+        with open(kept.with_suffix(".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            flags = read()
+            if flags is None:
+                # The lint's own cache ignores the SDK root, so it is passed by.
+                flags = _ask_bq(*args)
+                written = kept.with_suffix(f".{os.getpid()}")
+                written.write_text(json.dumps(flags), encoding="utf-8")
+                os.replace(written, kept)
+    return flags
+
+
+_ask_bq = lint._bq_help.__wrapped__
+if os.environ.get("FAKE_BQ_HELP_CACHE"):
+    lint._bq_help = _kept_bq_help
 
 
 class CloudError(Exception):
@@ -225,6 +270,9 @@ class Cloud:
         if has("alpha services quota update"):
             self.state["quota_override"] = {"value": flag(args, "--value"), "metric": flag(args, "--metric")}
             return ""
+        if has("run jobs executions list"):
+            # Nothing in this cloud starts an execution, so a job has none.
+            return render(self.state.get("executions", {}).get(flag(args, "--job"), []), fmt)
         if has("run jobs list"):
             jobs = [job for job in self.resources("jobs").values() if matches(job, flag(args, "--filter"))]
             return render(jobs, fmt)
@@ -241,14 +289,36 @@ class Cloud:
                                  "its mounted volume is of a different source type.")
             job = self.resources("jobs").setdefault(words[3], {"metadata": {"name": words[3]}})
             job["deploy_args"] = args
+            # A deploy keeps the command it does not name: --command= resets it.
+            command = flag(args, "--command")
+            if command is None:
+                command = ",".join(dotted(job, "spec.template.spec.template.spec.containers[0].command") or [])
             image = flag(args, "--image")
             version = (flag(args, "--set-secrets") or "").rsplit(":", 1)[-1]
             mounted = self.state.get("secret_name", "pmax-google-ads")
-            job["spec"] = {"template": {"spec": {"template": {"spec": {
-                "containers": [{"image": image, "volumeMounts": [{"name": "vol-1", "mountPath": "/secrets"}]}],
+            timeout = flag(args, "--task-timeout") or "600s"
+            seconds = int(timeout[:-1]) * {"s": 1, "m": 60, "h": 3600}[timeout[-1]]
+            # The fields a describe returns them in: everything the deploy sets.
+            env = [dict(zip(("name", "value"), item.split("=", 1)))
+                   for item in (flag(args, "--set-env-vars") or "").split(",") if "=" in item]
+            job["spec"] = {"template": {"spec": {"taskCount": int(flag(args, "--tasks") or 1), "template": {"spec": {
+                "maxRetries": int(flag(args, "--max-retries") or 3), "timeoutSeconds": str(seconds),
+                "serviceAccountName": flag(args, "--service-account"),
+                "containers": [{"image": image, "args": (flag(args, "--args") or "").split(","), "env": env,
+                                "resources": {"limits": {"cpu": "1000m", "memory": flag(args, "--memory") or "512Mi"}},
+                                "volumeMounts": [{"name": "vol-1", "mountPath": "/secrets"}],
+                                **({"command": command.split(",")} if command else {})}],
                 "volumes": [{"name": "vol-1", VOLUME_KIND: {"secretName": mounted,
                                                          "items": [{"key": version, "path": "google-ads.yaml"}]}}]}}}}}
-            job["metadata"]["labels"] = dict(item.split("=", 1) for item in (flag(args, "--labels") or "").split(",") if "=" in item)
+            # --labels is an alias of --update-labels: labels it does not name stay.
+            job["metadata"]["labels"] = {**job["metadata"].get("labels", {}), **dict(
+                item.split("=", 1) for item in (flag(args, "--labels") or "").split(",") if "=" in item)}
+            # Every deploy removes a breakglass exception it does not set again.
+            job["metadata"].get("annotations", {}).pop("run.googleapis.com/binary-authorization-breakglass", None)
+            # Each deploy is a new generation, and a deploy the fake accepts is ready.
+            job["metadata"]["generation"] = int(job["metadata"].get("generation", 0)) + 1
+            job["status"] = {"observedGeneration": job["metadata"]["generation"],
+                             "conditions": [{"type": "Ready", "status": "True"}]}
             return ""
         if has("run jobs add-iam-policy-binding"):
             self.bind(self.get("jobs", words[3], f"job {words[3]}").setdefault("policy", {"bindings": []}))
@@ -259,6 +329,8 @@ class Cloud:
             if words[3] in self.resources("buckets"):
                 raise CloudError("ERROR: HTTPError 409: The requested bucket name is not available.")
             self.resources("buckets")[words[3]] = {"name": words[3].removeprefix("gs://"), "labels": {}}
+            if "--public-access-prevention" in args:
+                self.resources("buckets")[words[3]]["public_access_prevention"] = "enforced"
             return ""
         if has("storage buckets update"):
             bucket = self.get("buckets", words[3], f"bucket {words[3]}", storage_not_found(words[3]))
@@ -268,7 +340,14 @@ class Cloud:
                     bucket["labels"][key] = value
             if flag(args, "--lifecycle-file"):
                 bucket["lifecycle"] = json.loads(Path(flag(args, "--lifecycle-file")).read_text())
+                # The field `gcloud storage buckets describe` shows the rules in.
+                bucket["lifecycle_config"] = bucket["lifecycle"]
+            if "--public-access-prevention" in args:
+                bucket["public_access_prevention"] = "enforced"
             return ""
+        if has("storage buckets get-iam-policy"):
+            bucket = self.get("buckets", words[3], f"bucket {words[3]}", storage_not_found(words[3]))
+            return render(bucket.setdefault("policy", {"bindings": []}), fmt)
         if has("storage buckets add-iam-policy-binding"):
             self.bind(self.get("buckets", words[3], f"bucket {words[3]}", storage_not_found(words[3])).setdefault("policy", {"bindings": []}))
             return ""
@@ -310,6 +389,8 @@ class Cloud:
                 raise not_found(f"secret version {words[3]}")
             Path(flag(args, "--out-file")).write_text(body)
             return ""
+        if has("secrets get-iam-policy"):
+            return render(self.get("secrets", words[2], f"secret {words[2]}").setdefault("policy", {"bindings": []}), fmt)
         if has("secrets add-iam-policy-binding"):
             self.bind(self.get("secrets", words[2], f"secret {words[2]}").setdefault("policy", {"bindings": []}))
             return ""
@@ -394,12 +475,17 @@ class Cloud:
 
     def bind(self, policy: dict[str, Any]) -> None:
         member, role = flag(self.args, "--member"), flag(self.args, "--role")
+        # A grant with a condition is a binding of its own, as IAM keeps it.
+        text = flag(self.args, "--condition")
+        condition = None
+        if text and text != "None":
+            condition = dict(item.split("=", 1) for item in re.split(r",(?=\w+=)", text))
         for binding in policy.setdefault("bindings", []):
-            if binding["role"] == role and binding.get("condition") is None:
+            if binding["role"] == role and binding.get("condition") == condition:
                 if member not in binding["members"]:
                     binding["members"].append(member)
                 return
-        policy["bindings"].append({"role": role, "members": [member]})
+        policy["bindings"].append({"role": role, "members": [member], **({"condition": condition} if condition else {})})
 
     # bq -----------------------------------------------------------------
     def bq(self) -> str:
@@ -424,7 +510,8 @@ class Cloud:
                     key, value = arg.split("=", 1)[1].split(":", 1)
                     dataset["labels"][key] = value
                 if arg.startswith("--default_table_expiration="):
-                    dataset["default_table_expiration"] = arg.split("=", 1)[1]
+                    # The field `bq show --format=json` returns, in milliseconds.
+                    dataset["defaultTableExpirationMs"] = str(int(arg.split("=", 1)[1]) * 1000)
             return ""
         if command == "query":
             # The plan lint's SQL check, so a live query that BigQuery would
@@ -436,7 +523,8 @@ class Cloud:
             refused = lint.bytes_cap_findings(names[-1], lint.bytes_cap(args))
             if refused:
                 raise bq_error("query", refused[0], 1)
-            answer = self.state.get("query_rows", [])
+            answer = next((entry["rows"] for entry in self.state.get("query_answers", [])
+                           if entry["contains"] in names[-1]), self.state.get("query_rows", []))
             # bq prints at most --max_rows rows, 100 when the flag is absent
             # (bq help query), and drops the rest without an error.
             limit = flag(args, "--max_rows") or flag(args, "-n") or "100"

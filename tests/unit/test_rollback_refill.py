@@ -3,6 +3,11 @@
 A stand-in old-release checkout supplies the nine staging statements and a
 fake bq and gcloud on PATH record every call; nothing reaches a cloud project.
 --apply is driven through a pseudo-terminal, the only route it accepts.
+
+The helper refills what the v2.2.0 over v2.1.0 pair retired. That pair is kept
+as history in deploy/lib/rollback_release.py, so the helper runs from a copy of
+the deploy tree with it in force (tests/kept_release.py); the pair in force,
+v2.3.0 over v2.2.0, retires nothing and has nothing to refill.
 """
 from __future__ import annotations
 
@@ -14,6 +19,7 @@ import pty
 import select
 import stat
 import subprocess
+import sys
 import tarfile
 import time
 from datetime import date
@@ -21,8 +27,12 @@ from pathlib import Path
 
 import pytest
 
+from kept_release import kept_tree
+
 PRODUCT = Path(__file__).resolve().parents[2]
-HELPER = PRODUCT / "deploy" / "rollback-refill-entity-staging.sh"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy" / "tests"))
+from history_commits import V210_COMMIT, V220_COMMIT, archive, commit_present, show  # noqa: E402
+HELPER = kept_tree() / "deploy" / "rollback-refill-entity-staging.sh"
 V210 = "202c0eaf5f6870063c7fd6707f5655e3baff42f6"
 TABLES = ("campaign", "asset_group", "asset_group_asset", "asset", "asset_group_signal",
           "campaign_asset", "customer_asset", "conversion_action", "customer")
@@ -45,8 +55,9 @@ import yaml
 def load_manifest(path):
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     root = Path(path).parent / "sql"
-    return SimpleNamespace(steps=tuple(SimpleNamespace(name=item["name"], sql_path=root / item["sql"],
-        maximum_bytes_billed=item.get("maximum_bytes_billed")) for item in data["steps"]))
+    return SimpleNamespace(steps=tuple(SimpleNamespace(name=item["name"], kind=item["kind"],
+        sql_path=root / item["sql"], maximum_bytes_billed=item.get("maximum_bytes_billed"))
+        for item in data["steps"]))
 
 def render(step, config, ctx):
     text = step.sql_path.read_text(encoding="utf-8")
@@ -75,8 +86,8 @@ def _checkout(tmp_path: Path, *, foreign: str | None = None) -> Path:
         if foreign == table:
             text += "DELETE FROM `{{ project }}.{{ marts_dataset }}.int_entities_campaign` WHERE TRUE;\n"
         (package / "sql" / f"{name}.sql").write_text(text, encoding="utf-8")
-        steps.append({"name": f"build_{name}", "sql": f"{name}.sql"})
-    steps.append({"name": "build_int_entities_campaign", "sql": "stg_entities_campaign.sql"})
+        steps.append({"name": f"build_{name}", "kind": "table", "sql": f"{name}.sql"})
+    steps.append({"name": "build_int_entities_campaign", "kind": "table", "sql": "stg_entities_campaign.sql"})
     (package / "manifest.yaml").write_text(json.dumps({"steps": steps}), encoding="utf-8")
     return root
 
@@ -117,7 +128,8 @@ def _environment(tmp_path: Path, env: dict[str, str] | None) -> dict[str, str]:
     bin_dir = tmp_path / "bin" if (tmp_path / "bin").exists() else _fake_cli(tmp_path)
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith(("PMAX_", "CLOUDSDK_"))}
-    environment.update({"PATH": f"{bin_dir}:{os.environ['PATH']}",
+    # The copied tree holds no project, so uv runs the helper's Python in this one.
+    environment.update({"VIRTUAL_ENV": sys.prefix, "PATH": f"{bin_dir}:{os.environ['PATH']}",
                         "FAKE_BQ_LOG": str(tmp_path / "bq.log"),
                         "FAKE_GCLOUD_LOG": str(tmp_path / "gcloud.log"), **(env or {})})
     return environment
@@ -276,21 +288,17 @@ def test_the_current_release_is_refused_as_an_old_checkout(tmp_path: Path):
 
 
 def test_v210_renders_its_nine_staging_statements(tmp_path: Path):
-    archive = subprocess.run(
-        ["git", "-C", str(PRODUCT), "archive", "--format=tar", V210, "--", "src"],
-        capture_output=True, check=False)
-    if archive.returncode != 0:
+    if not commit_present(PRODUCT, V210):
         pytest.skip("the v2.1.0 commit is not in this clone")
     root = tmp_path / "v2.1.0"
-    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as handle:
+    with tarfile.open(fileobj=io.BytesIO(archive(PRODUCT, V210, ["src"]))) as handle:
         handle.extractall(root, filter="data")
-    example = subprocess.run(
-        ["git", "-C", str(PRODUCT), "show", f"{V210}:./config/example.yaml"],
-        capture_output=True, text=True, check=True).stdout
+    example = show(PRODUCT, f"{V210}:./config/example.yaml")
     config = tmp_path / "v210.yaml"
     config.write_text(example, encoding="utf-8")
     environment = {key: value for key, value in os.environ.items()
                    if not key.startswith(("PMAX_", "CLOUDSDK_"))}
+    environment["VIRTUAL_ENV"] = sys.prefix
     result = subprocess.run(
         ["bash", str(HELPER), "--project", "your-project-id", "--location", "EU",
          "--checkout", str(root), "--config", str(config), "--work-dir", str(tmp_path / "work"),

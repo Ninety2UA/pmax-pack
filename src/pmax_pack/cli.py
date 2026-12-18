@@ -155,6 +155,31 @@ def _transform_window_start(config: Any, as_of: date, override: date | None) -> 
     return max(override, wall_start(as_of))
 
 
+def history_window_start(as_of: date, start: date, reporting_window_days: int) -> date:
+    """The --window-start of an incremental deployment's history rebuild.
+
+    The configured start bounds what is fetched, not what is rebuilt: a start
+    later than the nightly floor (--as-of minus reporting_window_days) would
+    rebuild fewer days than publish replaces, which the rebuild refuses. So
+    the rebuild starts at the earlier of the two, and no earlier than the
+    wall. Phase 00 checks it and phase 70 passes it.
+    """
+    from pmax_pack.extract import wall_start
+
+    if start > as_of:
+        raise ValueError(
+            f"incremental start_date {start.isoformat()} is after the run day {as_of.isoformat()}"
+        )
+    nightly_start = as_of - timedelta(days=reporting_window_days)
+    history = max(min(start, nightly_start), wall_start(as_of))
+    if history > nightly_start:
+        raise ValueError(
+            f"the history rebuild of {as_of.isoformat()} cannot start by {nightly_start.isoformat()} "
+            f"(--as-of minus reporting_window_days): the wall starts at {wall_start(as_of).isoformat()}"
+        )
+    return history
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pmax-pack",
@@ -230,11 +255,28 @@ def _build_parser() -> argparse.ArgumentParser:
         "--phase-88-record", help="phase-88 rehearsal record file (phase 89 and the twin)",
     )
     p_retention.add_argument(
+        "--phase-88-record-sha256",
+        help="the sha256 phase 88 of the launch printed for its record (phase 89)",
+    )
+    p_retention.add_argument(
         "--review-record", help="phase-85 signed review validation record file (phase 89)",
+    )
+    p_retention.add_argument(
+        "--review-record-sha256",
+        help="the sha256 the launch kept after phase 85 wrote that record; other bytes refuse (phase 89)",
     )
     p_retention.add_argument(
         "--anchor-rehearsal-required", choices=("0", "1"),
         help="the ladder's answer: does a previous image need an anchor rehearsal",
+    )
+    p_retention.add_argument(
+        "--run-day", help="the launch's run day (phase 89 and an upgrade's twin proof)",
+    )
+    p_retention.add_argument(
+        "--population-run-id", help="the population run phase 75 of the launch checked (an upgrade)",
+    )
+    p_retention.add_argument(
+        "--population-t", help="the T phase 75 of the launch read after that run (an upgrade)",
     )
     p_retention.add_argument(
         "--clearing-migration-record",
@@ -937,6 +979,12 @@ _TABLE_FRESHNESS = (
     ("mart_cohort_campaign", "click_date"),
     ("mart_cohort_asset_group", "click_date"),
     ("mart_cohort_asset", "click_date"),
+    ("mart_placement", "date"),
+    ("mart_search_term", "date"),
+    ("mart_country", "date"),
+    ("mart_product", "date"),
+    ("mart_product_group", "date"),
+    ("mart_asset_approvals", "snapshot_date"),
 )
 
 
@@ -949,7 +997,33 @@ _REPORTING_FRESHNESS = (
     ("cohort_campaign", "click_date"),
     ("cohort_asset_group", "click_date"),
     ("cohort_asset", "click_date"),
+    ("placements", "date"),
+    ("search_terms", "date"),
+    ("countries", "date"),
+    ("products", "date"),
+    ("product_groups", "date"),
 )
+
+# Published snapshots of the run day: read on @as_of, since the window of the
+# other reporting tables ends the day before and would show them empty.
+_REPORTING_SNAPSHOTS = (
+    ("asset_approvals", "snapshot_date"),
+)
+
+# The raw breakdown table behind each breakdown mart and published table: an
+# empty one is explained from breakdown_coverage.
+_BREAKDOWN_SOURCES = {
+    "mart_placement": "breakdown_placement",
+    "placements": "breakdown_placement",
+    "mart_search_term": "breakdown_search_term",
+    "search_terms": "breakdown_search_term",
+    "mart_country": "breakdown_country",
+    "countries": "breakdown_country",
+    "mart_product": "breakdown_product",
+    "products": "breakdown_product",
+    "mart_product_group": "breakdown_product_group",
+    "product_groups": "breakdown_product_group",
+}
 
 
 def _freshness_select(
@@ -992,6 +1066,14 @@ def _table_metrics(client: Any, config: Any, ctx: Any) -> list[Any]:
                 freshness, "reporting_start", "reporting_end",
             )
         )
+    for table, freshness in _REPORTING_SNAPSHOTS:
+        reporting_selects.append(
+            _freshness_select(
+                f"{reporting_dataset}.{table}",
+                f"{config.deployment.project}.{reporting_dataset}.{table}",
+                freshness, "as_of", "as_of",
+            )
+        )
     try:
         reporting_rows = _query_rows(
             client,
@@ -999,6 +1081,7 @@ def _table_metrics(client: Any, config: Any, ctx: Any) -> list[Any]:
             {
                 "reporting_start": ctx.as_of - timedelta(days=config.reporting_window_days),
                 "reporting_end": ctx.as_of - timedelta(days=1),
+                "as_of": ctx.as_of,
             },
             run_id=ctx.run_id,
             config=config,
@@ -1007,9 +1090,10 @@ def _table_metrics(client: Any, config: Any, ctx: Any) -> list[Any]:
         reporting_rows = [
             {"table_name": f"{reporting_dataset}.{table}", "row_count": 0,
              "fresh_through": None, "expectation_note": "not yet published"}
-            for table, _ in _REPORTING_FRESHNESS
+            for table, _ in (*_REPORTING_FRESHNESS, *_REPORTING_SNAPSHOTS)
         ]
     rows.extend(reporting_rows)
+    _explain_empty_breakdowns(client, config, ctx, rows)
     asset_expected = ctx.as_of - timedelta(days=min(config.cohort_days) + 1)
     min_positive_rung = min(day for day in config.cohort_days if day > 0)
     # A Google lag rung matures the day after its horizon opens, so its
@@ -1028,6 +1112,8 @@ def _table_metrics(client: Any, config: Any, ctx: Any) -> list[Any]:
         )
         for table, _ in _REPORTING_FRESHNESS
     })
+    expected.update({f"{reporting_dataset}.{table}": ctx.as_of
+                     for table, _ in _REPORTING_SNAPSHOTS})
     return [
         TableMetric(
             table=str(row["table_name"]),
@@ -1038,6 +1124,72 @@ def _table_metrics(client: Any, config: Any, ctx: Any) -> list[Any]:
         )
         for row in rows
     ]
+
+
+def _explain_empty_breakdowns(client: Any, config: Any, ctx: Any, rows: list[Any]) -> None:
+    """Note why a breakdown table is empty: the source returned no rows, the
+    days it covers hold no coverage (never loaded), or, for product groups,
+    the loaded rows hold no Shopping leaf, the only rows it publishes. A mart
+    covers its build days, window_start through as_of; a published table its
+    reporting days, which end the day before as_of."""
+    from google.api_core.exceptions import NotFound
+
+    empty = [row for row in rows if not row.get("row_count")
+             and str(row["table_name"]).rsplit(".", 1)[-1] in _BREAKDOWN_SOURCES
+             and not row.get("expectation_note")]
+    if not empty:
+        return
+    from pmax_pack.schema import BREAKDOWN_COVERAGE
+
+    published_start = ctx.as_of - timedelta(days=config.reporting_window_days)
+    published_end = ctx.as_of - timedelta(days=1)
+    try:
+        covered = _query_rows(
+            client,
+            "SELECT table_name, "
+            "COUNTIF(date BETWEEN @window_start AND @as_of) AS built, "
+            "SUM(IF(date BETWEEN @window_start AND @as_of, row_count, 0)) AS built_rows, "
+            "COUNTIF(date BETWEEN @published_start AND @published_end) AS published, "
+            "SUM(IF(date BETWEEN @published_start AND @published_end, row_count, 0)) AS published_rows "
+            f"FROM `{config.deployment.project}.{config.datasets.raw}.{BREAKDOWN_COVERAGE}` "
+            "WHERE date BETWEEN LEAST(@window_start, @published_start) AND @as_of GROUP BY table_name",
+            {"window_start": ctx.window_start, "as_of": ctx.as_of,
+             "published_start": published_start, "published_end": published_end},
+            run_id=ctx.run_id, config=config,
+        )
+    except NotFound:
+        covered = []
+    by_table = {str(row["table_name"]): row for row in covered}
+    for row in empty:
+        name = str(row["table_name"]).rsplit(".", 1)[-1]
+        found = by_table.get(_BREAKDOWN_SOURCES[name]) or {}
+        days, loaded = ("built", "built_rows") if name.startswith("mart_") else ("published", "published_rows")
+        if not found.get(days):
+            row["expectation_note"] = "not loaded: no coverage in the window"
+        elif not found.get(loaded):
+            row["expectation_note"] = "the source returned no rows"
+        elif name == "product_groups" and _no_shopping_leaf(client, config, ctx, published_start, published_end):
+            row["expectation_note"] = "the loaded rows hold no Shopping leaf"
+
+
+def _no_shopping_leaf(client: Any, config: Any, ctx: Any, start: date, end: date) -> bool:
+    """Whether the product group mart holds rows over the published days but
+    none that product_groups publishes."""
+    from google.api_core.exceptions import NotFound
+
+    try:
+        (counts,) = _query_rows(
+            client,
+            "SELECT COUNT(*) AS loaded, "
+            "COUNTIF(node_scope = 'leaf' AND listing_source = 'SHOPPING') AS leaves "
+            f"FROM `{config.deployment.project}.{config.datasets.marts}.mart_product_group` "
+            "WHERE date BETWEEN @published_start AND @published_end",
+            {"published_start": start, "published_end": end},
+            run_id=ctx.run_id, config=config,
+        )
+    except NotFound:
+        return False
+    return bool(counts.get("loaded")) and not counts.get("leaves")
 
 
 def _assumed_current_sql(project: str, dataset: str) -> str:
@@ -1723,6 +1875,9 @@ def _budget_snapshot(
             for name in dict.fromkeys(["startup", *stage_seconds, "tail", *by_stage])
             if name in by_stage
         },
+        # Billed bytes of each step against its byte cap.
+        "step_billing": (accounting.steps()
+                         if accounting is not None and hasattr(accounting, "steps") else {}),
         **counts,
     }
 
@@ -2396,11 +2551,20 @@ def _run_environment_pipeline_with_pool(
     staging: dict[tuple[str, date], list[dict[str, Any]]] = {}
     stages: dict[str, Any] = {}
     if fetcher is not None:
+        breakdowns: dict[str, Any] = {}
         stages["extract"] = bind_extract_stage(
             fetcher=fetcher,
             staging=staging,
             loaded_at_fn=_utc_now,
             api_version=config.api_version,
+            bq_client=bq_client,
+            project=config.deployment.project,
+            dataset=config.datasets.raw,
+            location=config.deployment.bigquery_location,
+            env=config.env,
+            lease=lease,
+            now_fn=_utc_now,
+            breakdowns=breakdowns,
         )
         stages["load"] = bind_load_stage(
             bq_client=bq_client,
@@ -2416,6 +2580,7 @@ def _run_environment_pipeline_with_pool(
             location=config.deployment.bigquery_location,
             lease=lease,
             rejected_rows=state.rejected_rows,
+            breakdowns=breakdowns,
         )
 
         def observe_stage(run_ctx: Any) -> Any:
@@ -2673,6 +2838,16 @@ def _retention(args: argparse.Namespace) -> int:
         raise ValueError(
             "retention --apply requires --phase-88-record or --clearing-migration-record"
         )
+    launch = {
+        "run_day": args.run_day or None,
+        "population_run_id": args.population_run_id or None,
+        "population_t": args.population_t or None,
+    }
+    if args.apply and args.anchor_rehearsal_required == "1" and not all(launch.values()):
+        raise ValueError(
+            "retention --apply on an upgrade requires --run-day, --population-run-id and "
+            "--population-t: the launch's values its twin proof is checked against"
+        )
     run_day = _run_day(args)
     dependencies = _load_runtime_dependencies(args, run_day)
     config = dependencies.config
@@ -2710,14 +2885,17 @@ def _retention(args: argparse.Namespace) -> int:
             dependencies.bq_client, config, manifest,
             confirmed=args.confirmed, record_path=args.record, digest=args.digest,
             phase_88_record=args.phase_88_record, run_id=run_id,
+            phase_88_record_sha256=args.phase_88_record_sha256,
             target_dataset=target, show_plan=show_plan,
             review_record=args.review_record,
+            review_record_sha256=args.review_record_sha256,
             clearing_migration_record=args.clearing_migration_record,
             storage_client=dependencies.storage_client,
             anchor_required=(
                 None if args.anchor_rehearsal_required is None
                 else args.anchor_rehearsal_required == "1"
             ),
+            **launch,
         )
         for message in rollback_deadline_messages(record):
             print(message)

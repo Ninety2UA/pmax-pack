@@ -581,6 +581,43 @@ class MigrationDocumentTests(unittest.TestCase):
         for block in page_sql:
             self.assertIn(block, blocks(upgrade))
 
+    def test_v230_page_scopes_each_route_to_what_the_code_does(self):
+        # Each pin below holds only with the code it is checked against.
+        page = self.document('docs/migrations/v2.3.0.md')
+        loader = (root / 'src/pmax_pack/loader.py').read_text()
+        phase70 = (root / 'deploy/phases/70-first-run.sh').read_text()
+        phase75 = (root / 'deploy/phases/75-lease-drill.sh').read_text()
+        phase88 = (root / 'deploy/phases/88-rehearsal.sh').read_text()
+        proof = (root / 'deploy/lib/release_proof.py').read_text()
+        # A window run refuses a swap after its as_of day, so a winner that
+        # crosses midnight before its swaps fails before it publishes.
+        self.assertIn("UTC-date rule: refusing the family E swap after as_of", loader)
+        self.assertIn('FAILED) die "lease drill execution $execution_name failed"', phase75)
+        self.pin('v230.midnight.swap', page,
+                 'the loader refuses the next swap by its UTC-date rule (`src/pmax_pack/loader.py`)')
+        self.pin('v230.midnight.stop', page, '| Phase 75: a lease drill execution failed |')
+        # An incremental phase 70 repeats its run while the backfill has
+        # chunks left and records its last step, the history rebuild.
+        self.assertIn('PHASE70_STEPS=(rebuild run history)', phase70)
+        self.assertIn('repeat supervised run while backfill pending_after > 0', phase70)
+        self.pin('v230.incremental.fetch', page,
+                 'It starts `run` again while the backfill reports chunks left (`pending_after` above zero)')
+        self.pin('v230.incremental.signed', page, 'is the `history` rebuild, the last of the three')
+        # Phase 88 arms the twin restore only after the candidate's part, and
+        # for this release the restore sends no statement.
+        self.assertLess(phase88.index('release_proof_after_candidate_rebuild "$CANDIDATE_RUN_TAG"'),
+                        phase88.index('TWIN_RESTORE_ARMED=1'))
+        import sys
+        sys.path.insert(0, str(root / 'deploy/lib'))
+        import rollback_release
+        self.assertEqual(rollback_release.twin_sql('p', 'twin', 'restore'), '')
+        self.pin('v230.restore.armed', page, 'ends the launch before the anchor\'s part begins, with nothing to restore')
+        self.pin('v230.restore.shape', page, 'For this release the restore sends no statement')
+        # Phase 75 appends its evidence before the source check, the number
+        # check and the caps, so a failed launch keeps its entry.
+        self.assertLess(proof.index('earlier = append_evidence('), proof.index('lapses = source_lapses('))
+        self.pin('v230.evidence.before_checks', page, 'Both are written before the checks of steps 4, 6 and 7')
+
     def test_rollback_refill_apply_is_operator_only(self):
         agents = self.document('AGENTS.md', private=True)
         self.pin('rollback_refill.agents', agents,
@@ -772,7 +809,14 @@ class MigrationDocumentTests(unittest.TestCase):
         self.pin('private.generation_bound_alert_records', doc,
                  'The current `alert-proof-<digest>.json`, `alert-submission-<digest>.json` and `lease-drill-evidence-<digest>-pass1.json` each carry a `generation` field.')
         self.pin('private.explicit_ref_wins', doc,
-                 'An explicit `PMAX_IMAGE_REF` always wins on unsigned and signed invocations: phase 50 uses that reference without a build or an age/source-commit check')
+                 'An explicit `PMAX_IMAGE_REF` always wins over a build on unsigned and signed invocations: '
+                 'phase 50 uses that reference without a build, and on a first install without an '
+                 'age/source-commit check')
+        self.pin('private.upgrade_image_built_here', doc,
+                 'On an upgrade, phase 50 deploys an image it does not build (a named one, a signed '
+                 "continuation's or an unfinished generation's) only when `image-build-<digest>.json`, which "
+                 "phase 50 writes after each of its own builds, names that image and this checkout's product "
+                 'tree; otherwise it stops before the deploy.')
         self.pin('pass1.private_digest_source', record,
                  "from `deployment.yaml`'s `image:` field written by phase 65 or the "
                  "`PMAX_IMAGE_DIGEST=` value in phase 80's printed LOCAL line, for the signed pass.")

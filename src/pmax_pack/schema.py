@@ -449,6 +449,15 @@ RAW_TABLES: dict[str, TableSpec] = {
             _sf("primary_status", "STRING"),
             _sf("primary_status_reasons", "STRING", "REPEATED"),
             _sf("source", "STRING"),
+            # The policy summary, at the end so older rows keep their layout.
+            # A row with a summary holds Google's enum names; a row without
+            # one has both statuses NULL. policy_summary_collected is true on
+            # every row loaded since the fields are asked for: a NULL marks a
+            # row from before, whose empty entries say nothing.
+            _sf("policy_approval_status", "STRING"),
+            _sf("policy_review_status", "STRING"),
+            _record("policy_topic_entries", [_sf("topic", "STRING"), _sf("type", "STRING")]),
+            _sf("policy_summary_collected", "BOOL"),
         ],
         "snapshot_date",
         ["account_id", "campaign_id", "asset_id", "field_type"],
@@ -566,6 +575,194 @@ RAW_TABLES: dict[str, TableSpec] = {
     ),
 }
 
+# The date-windowed breakdown reports (family E). Their rows are landed in
+# parts and swapped with their coverage in one transaction; a reader takes the
+# rows of the load the coverage names (runner.raw_latest_load), so two returned
+# rows that share every key are both kept.
+BREAKDOWN_TABLES: tuple[str, ...] = (
+    "breakdown_placement", "breakdown_search_term", "breakdown_country",
+    "breakdown_product", "breakdown_product_group",
+)
+BREAKDOWN_COVERAGE = "breakdown_coverage"
+
+# One row per breakdown table, account and day of a night's fetch window, a day
+# without rows included (row_count 0): the run that loaded it and how many rows.
+RAW_TABLES[BREAKDOWN_COVERAGE] = _raw_spec(
+    BREAKDOWN_COVERAGE,
+    [
+        _sf("table_name", "STRING", "REQUIRED"),
+        _sf("account_id", "INT64", "REQUIRED"),
+        _sf("date", "DATE", "REQUIRED"),
+        _sf("row_count", "INT64", "REQUIRED"),
+    ],
+    "date",
+    ["account_id", "table_name"],
+    "Family E: which load holds each breakdown table, account and day, and its row count.",
+)
+
+
+# The sites, apps and videos a Performance Max campaign showed on, per day and
+# network. Google reports impressions only. An unset placement, display name or
+# target URL stays NULL; the placement type is stored as the name Google returned.
+RAW_TABLES["breakdown_placement"] = _raw_spec(
+    "breakdown_placement",
+    [
+        _sf("account_id", "INT64", "REQUIRED"),
+        _sf("campaign_id", "INT64", "REQUIRED"),
+        _sf("date", "DATE", "REQUIRED"),
+        _sf("ad_network_type", "STRING"),
+        _sf("placement_type", "STRING"),
+        _sf("placement", "STRING"),
+        _sf("display_name", "STRING"),
+        _sf("target_url", "STRING"),
+        _sf("placement_resource_name", "STRING"),
+        _sf("impressions", "INT64"),
+    ],
+    "date",
+    ["account_id", "campaign_id"],
+    "Family E: impressions per placement, campaign, network and day.",
+)
+
+
+# The searches that triggered a Performance Max campaign, per day and network,
+# with the seven volume measures. Terms keep the case and spacing Google
+# returned; an unset term or measure stays NULL.
+RAW_TABLES["breakdown_search_term"] = _raw_spec(
+    "breakdown_search_term",
+    [
+        _sf("account_id", "INT64", "REQUIRED"),
+        _sf("campaign_id", "INT64", "REQUIRED"),
+        _sf("date", "DATE", "REQUIRED"),
+        _sf("ad_network_type", "STRING"),
+        _sf("search_term", "STRING"),
+        *_volume_metrics(),
+    ],
+    "date",
+    ["account_id", "campaign_id"],
+    "Family E: the seven volume measures per search term, campaign, network and day.",
+)
+
+
+# Where the users were, per country, campaign, network and day, and whether the
+# campaign targets that location. An unset country id or targeting flag stays
+# NULL, never 0 or false.
+RAW_TABLES["breakdown_country"] = _raw_spec(
+    "breakdown_country",
+    [
+        _sf("account_id", "INT64", "REQUIRED"),
+        _sf("campaign_id", "INT64", "REQUIRED"),
+        _sf("date", "DATE", "REQUIRED"),
+        _sf("ad_network_type", "STRING"),
+        _sf("country_criterion_id", "INT64"),
+        _sf("location_targeted", "BOOL"),
+        *_volume_metrics(),
+    ],
+    "date",
+    ["account_id", "campaign_id"],
+    "Family E: the seven volume measures per user country, campaign, network and day.",
+)
+
+# The products of a Performance Max campaign's ads, per day and network, with
+# the seven volume measures. A product is its merchant, channel, language, feed
+# label and item id, with the title, brand and type levels Google returned for
+# the day. Every product field but the channel has presence: an unset one stays
+# NULL and an empty text stays empty. The channel is a plain enum and keeps the
+# name Google returned. The item id is text, so leading zeros stay.
+RAW_TABLES["breakdown_product"] = _raw_spec(
+    "breakdown_product",
+    [
+        _sf("account_id", "INT64", "REQUIRED"),
+        _sf("campaign_id", "INT64", "REQUIRED"),
+        _sf("date", "DATE", "REQUIRED"),
+        _sf("ad_network_type", "STRING"),
+        _sf("product_merchant_id", "INT64"),
+        _sf("product_channel", "STRING"),
+        _sf("product_language", "STRING"),
+        _sf("product_feed_label", "STRING"),
+        _sf("product_item_id", "STRING"),
+        _sf("product_title", "STRING"),
+        _sf("product_brand", "STRING"),
+        _sf("product_type_l1", "STRING"),
+        _sf("product_type_l2", "STRING"),
+        _sf("product_type_l3", "STRING"),
+        _sf("product_type_l4", "STRING"),
+        _sf("product_type_l5", "STRING"),
+        *_volume_metrics(),
+    ],
+    "date",
+    ["account_id", "campaign_id"],
+    "Family E: the seven volume measures per product, campaign, network and day.",
+)
+
+# The listing groups of a Performance Max asset group that took the spend, per
+# day and network, with the seven volume measures. The node's type and listing
+# source are plain enums and keep the names Google returned (UNSPECIFIED
+# included); an unset measure stays NULL.
+RAW_TABLES["breakdown_product_group"] = _raw_spec(
+    "breakdown_product_group",
+    [
+        _sf("account_id", "INT64", "REQUIRED"),
+        _sf("campaign_id", "INT64", "REQUIRED"),
+        _sf("asset_group_id", "INT64", "REQUIRED"),
+        _sf("date", "DATE", "REQUIRED"),
+        _sf("ad_network_type", "STRING"),
+        _sf("listing_group_filter_id", "INT64"),
+        _sf("listing_group_type", "STRING"),
+        _sf("listing_source", "STRING"),
+        *_volume_metrics(),
+    ],
+    "date",
+    ["account_id", "campaign_id"],
+    "Family E: the seven volume measures per listing group, asset group, network and day.",
+)
+
+# The listing group tree of each Performance Max asset group, one snapshot per
+# account and night. A root has no parent (NULL) and an empty path: Google's
+# path leaves out the root. Each path dimension is a record in Google's order.
+RAW_TABLES["entities_listing_group_filter"] = _raw_spec(
+    "entities_listing_group_filter",
+    [
+        _sf("account_id", "INT64", "REQUIRED"),
+        _sf("snapshot_date", "DATE", "REQUIRED"),
+        _sf("campaign_id", "INT64"),
+        _sf("asset_group_id", "INT64"),
+        _sf("listing_group_filter_id", "INT64"),
+        _sf("listing_group_type", "STRING"),
+        _sf("listing_source", "STRING"),
+        _sf("parent_listing_group_filter", "STRING"),
+        _record("path_dimensions", [
+            _sf("position", "INT64"),
+            _sf("dimension", "STRING"),
+            _sf("value", "STRING"),
+            _sf("level", "STRING"),
+            _sf("attribute_index", "STRING"),
+            _sf("is_everything_else", "BOOL"),
+        ]),
+    ],
+    "snapshot_date",
+    ["account_id", "asset_group_id", "listing_group_filter_id"],
+    "Family D: the listing group tree of each asset group, with each node's path.",
+)
+
+# Google's country list, one snapshot per account and night like every family
+# D table. The query selects no account field (the resource allows none): the
+# extractor writes the account the request was sent for.
+RAW_TABLES["entities_geo_target_country"] = _raw_spec(
+    "entities_geo_target_country",
+    [
+        _sf("account_id", "INT64", "REQUIRED"),
+        _sf("snapshot_date", "DATE", "REQUIRED"),
+        _sf("country_criterion_id", "INT64"),
+        _sf("country_name", "STRING"),
+        _sf("country_code", "STRING"),
+        _sf("target_type", "STRING"),
+        _sf("status", "STRING"),
+    ],
+    "snapshot_date",
+    ["account_id", "country_criterion_id"],
+    "Family D: the country names and ISO codes of Google's geo targets.",
+)
+
 # The natural key of each raw table. A raw table can hold an earlier and a
 # corrected row for one key; the transform reads only the latest load per key
 # (newest loaded_at, then the greatest run_id), through runner.raw_latest.
@@ -616,6 +813,10 @@ RAW_LATEST_KEYS: dict[str, tuple[str, ...]] = {
         "snapshot_date", "account_id", "campaign_id", "asset_group_id",
         "signal_resource_name",
     ),
+    "entities_listing_group_filter": (
+        "snapshot_date", "account_id", "campaign_id", "asset_group_id",
+        "listing_group_filter_id",
+    ),
     "entities_campaign_asset": (
         "snapshot_date", "account_id", "campaign_id", "asset_resource_name",
         "field_type",
@@ -627,6 +828,7 @@ RAW_LATEST_KEYS: dict[str, tuple[str, ...]] = {
         "snapshot_date", "account_id", "conversion_action_id",
     ),
     "entities_customer": ("snapshot_date", "account_id"),
+    "entities_geo_target_country": ("snapshot_date", "account_id", "country_criterion_id"),
 }
 
 # Append-only observation log. Partitioned by observed_date; never

@@ -18,6 +18,13 @@ import yaml
 root = Path(os.environ.get("REHEARSAL_SOURCE_ROOT", sys.argv[1]))
 sys.path.insert(0, str(root / "deploy/lib"))
 import rollback_release  # noqa: E402
+sys.path.insert(0, str(root / "deploy/tests/fakes"))
+import anchor_checkout  # noqa: E402
+from anchor_checkout import ANCHOR_RUNNER_TEMPLATE  # noqa: E402
+from pmax_pack.schema import BREAKDOWN_TABLES  # noqa: E402
+sys.path.insert(0, str(Path(sys.argv[1]) / "deploy/tests"))
+from history_commits import V210_COMMIT, V220_COMMIT, archive, commit_present, show  # noqa: E402
+from parallel_cases import check_skip_report  # noqa: E402
 
 
 def inherited_environment(environ=None):
@@ -29,10 +36,31 @@ def inherited_environment(environ=None):
                     or key.startswith("CLOUDSDK_"))}
 COHORT_TABLES = ["int_lag_prefix_campaign", "int_lag_prefix_asset_group", "int_observation_cells",
                  "mart_cohort_campaign", "mart_cohort_asset_group", "mart_cohort_asset"]
-RETIRED = list(rollback_release.RETIRED_TABLES)
-REFILL = rollback_release.refill_tables()
-ADDED = rollback_release.twin_columns()
+# The cases run with the v2.2.0 over v2.1.0 pair in force, which
+# rollback_release.py keeps as history: its nine refill tables, its rewrite
+# tables and its two marts columns exercise every rollback step against the
+# v2.1.0-shaped anchor below. The pair in force in this tree, v2.3.0 over
+# v2.2.0, retires nothing and adds no marts column; its own cases call
+# use_active_release().
+KEPT = rollback_release.V2_2_0_OVER_V2_1_0
+RETIRED = list(KEPT.retired_tables)
+REFILL = [table for table, role in KEPT.retired_tables.items() if role == "refill"]
+ADDED = [(table, column, kind) for role, table, column, kind in KEPT.added_columns if role == "marts"]
 ANCHOR_DIGEST = "test-image@sha256:anchor"
+# What phase 88 says after a restore that passed: the kept pair has a restore
+# statement, the pair in force has none, so only its shape check runs.
+RESTORED = "twin restore statement and shape check ran and passed, no rows restored"
+SHAPE_CHECKED = "twin shape check ran and passed, no rows restored"
+# V220_COMMIT (history_commits.py) is the commit the live release v2.2.0 was
+# built from: the anchor of the pair in force.
+
+
+def kept_release(source):
+    """rollback_release.py's source with the kept v2.2.0 pair in force."""
+    changed, count = re.subn(r"^DECLARATION = \w+$", "DECLARATION = V2_2_0_OVER_V2_1_0", source, flags=re.M)
+    if count != 1:
+        raise AssertionError("rollback_release.py has no single DECLARATION line")
+    return changed
 
 
 def candidate_cohort_columns():
@@ -64,29 +92,27 @@ CANDIDATE_COLUMNS = {
 PRE_V220_TWIN = {"int_entities_conversion_action": ["snapshot_date", "account_id", "conversion_action_id"],
                  "int_lookback_windows": ["account_id", "click_date"]}
 
-ANCHOR_RUNNER = '''from pathlib import Path
-from types import SimpleNamespace
-
-TABLES = %r
-
-def load_manifest(path):
-    steps = []
-    for table in TABLES:
-        steps.append(SimpleNamespace(name=table, kind="ddl", maximum_bytes_billed=None))
-        steps.append(SimpleNamespace(name="build_" + table, kind="table", maximum_bytes_billed=None))
-    return SimpleNamespace(steps=steps)
-
-def render(step, config, ctx):
-    target = f"`{config.deployment.project}.{config.datasets.marts}.{step.name.removeprefix('build_')}`"
-    if step.kind == "ddl":
-        return f"CREATE TABLE IF NOT EXISTS {target}\\nPARTITION BY snapshot_date\\nAS\\nSELECT CAST(NULL AS DATE) AS snapshot_date LIMIT 0"
-    return ("-- Rebuild " + step.name + "\\nBEGIN TRANSACTION;\\n"
-            f"DELETE FROM {target} WHERE snapshot_date = @as_of;\\n"
-            f"INSERT INTO {target} SELECT * FROM raw WHERE snapshot_date = @as_of;\\nCOMMIT TRANSACTION;")
-''' % (REFILL,)
+# The twin proof of the pair in force reads the tree's own lists, whichever
+# pair a case runs its rollback steps with: the fourteen published tables and
+# the eight the anchor writes.
+PUBLISHED = list(rollback_release.reporting_ddl_steps())
+ANCHOR_WRITES = list(rollback_release.ANCHOR_REPORTING_DDL)
+# What phase 75 of this launch exported into the shell and appended to the
+# population evidence.
+POPULATION_RUN_ID = "run-2026-09-18-20260918-000000000000-l75-owner"
+POPULATION_T = "2026-09-18T06:00:00.000000Z"
+POPULATION_ROWS = json.dumps({table: 10 for table in PUBLISHED}, sort_keys=True, separators=(",", ":"))
 
 
 class RehearsalTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # The bq shim keeps the lint's cap findings here; it lives as long as
+        # this process, so no finding outlives a change of the lint.
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.cap_findings = folder.name
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -98,6 +124,9 @@ class RehearsalTests(unittest.TestCase):
         self.schema.write_text(json.dumps({}))
         self.refill = self.work / "refill.json"
         self.refill.write_text(json.dumps({}))
+        # The run ledger's exit rows, one per run the job's executions made.
+        self.ledger = self.work / "ledger.json"
+        self.ledger.write_text(json.dumps([]))
         self.candidate_schema = self.work / "candidate-schema.json"
         self.candidate_schema.write_text(json.dumps(CANDIDATE_COLUMNS))
         self.phase = self.work / "88-rehearsal.sh"
@@ -112,14 +141,23 @@ class RehearsalTests(unittest.TestCase):
         }
 ''')
         (self.work / "looker.json").write_text('{"status":"PASSED"}')
-        self.anchor = self.work / "anchor"
-        package = self.anchor / "src/pmax_pack"
-        package.mkdir(parents=True)
-        for name in ("__init__.py", "manifest.yaml", "cli.py"):
-            (package / name).touch()
-        (self.anchor / "pyproject.toml").touch()
-        shutil.copyfile(root / "src/pmax_pack/config.py", package / "config.py")
-        (package / "runner.py").write_text(ANCHOR_RUNNER)
+        # Phase 88 sources release-proof.sh beside it; the tree's own file
+        # finds the tree's deploy/lib.
+        (self.work / "release-proof.sh").write_text(
+            "source " + json.dumps(str(root / "deploy/phases/release-proof.sh")) + "\n")
+        # The anchor's step names tell the candidate's new steps.
+        self.anchor = anchor_checkout.make(self.work / "anchor", root, REFILL)
+        # The library the phase and the shim read: deploy/lib with the kept
+        # pair in force, beside a phases folder (see use_release_library).
+        kept = self.work / "kept"
+        shutil.copytree(root / "deploy/lib", kept / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+        module = kept / "lib/rollback_release.py"
+        module.write_text(kept_release(module.read_text()))
+        (kept / "phases").mkdir()
+        shutil.copyfile(root / "deploy/phases/execution-poll.sh", kept / "phases/execution-poll.sh")
+        # The renderer reads the candidate's manifest from ../../src beside its library.
+        (self.work / "src").symlink_to(root / "src", target_is_directory=True)
+        self.base_lib = kept / "lib"
         self.config = self.work / "config.yaml"
         self.config.write_text(yaml.safe_dump({
             "accounts": ["1234567890"], "storage": "window", "cohort_days": [1, 7, 30],
@@ -135,21 +173,40 @@ class RehearsalTests(unittest.TestCase):
         self.pointer = records / "previous-image.txt"
         self.pointer.write_text(ANCHOR_DIGEST + "\n")
         (self.work / "reports").mkdir()
+        self.evidence = records / "population-evidence-sha256-test.json"
+        self.evidence.write_text(json.dumps({"image_digest": "test-image@sha256:test", "entries": [{
+            "run_day": "2026-09-18", "run_id": POPULATION_RUN_ID, "t": POPULATION_T,
+            "table_rows": json.loads(POPULATION_ROWS),
+            "rows": {table: {"1234567890": {"2026-09-17": 4}} for table in BREAKDOWN_TABLES}}]}))
+        # The cloud the twin proof reads (deploy/tests/fakes/population_fake.py):
+        # the job history of the population run and of the twin rebuild, and
+        # the layout of a twin table. Every DDL step runs a job by default.
+        self.scenario = self.work / "population-scenario.json"
+        self.scenario.write_text(json.dumps({"ddl_jobs": True}))
         adc = self.work / "adc.json"
         adc.write_text(json.dumps({"type": "authorized_user"}))
         self.env = {
             **inherited_environment(), "PATH": f"{self.bin}:{os.environ['PATH']}",
             "REHEARSAL_REAL_UV": shutil.which("uv"), "REHEARSAL_LOG": str(self.log),
             "REHEARSAL_SCHEMA": str(self.schema), "GOOGLE_APPLICATION_CREDENTIALS": str(adc),
-            "REHEARSAL_REFILL": str(self.refill), "REHEARSAL_LIB": str(root / "deploy/lib"),
+            "REHEARSAL_REFILL": str(self.refill), "REHEARSAL_LIB": str(kept / "lib"),
+            "REHEARSAL_LEDGER": str(self.ledger),
             "REHEARSAL_SCRIPTS": str(root / "scripts"),
+            "REHEARSAL_CAP_FINDINGS": self.cap_findings,
             "REHEARSAL_CANDIDATE_SCHEMA": str(self.candidate_schema),
             "REHEARSAL_ANCHOR": str(self.anchor),
             "REHEARSAL_COMPLETE_DAYS": "2026-09-16,2026-09-18",
+            "REHEARSAL_FAKES": str(root / "deploy/tests/fakes"),
+            "REHEARSAL_PUBLISHED": ",".join(PUBLISHED), "REHEARSAL_ANCHOR_WRITES": ",".join(ANCHOR_WRITES),
+            "U11_POPULATION": str(self.scenario), "U11_CONFIG": str(self.config),
+            "U11_LOG": str(self.work / "population-fake.jsonl"),
+            "POPULATION_RUN_ID": POPULATION_RUN_ID, "POPULATION_T": POPULATION_T,
+            "POPULATION_TABLE_ROWS": POPULATION_ROWS,
             "ROOT": str(self.work), "WORK_DIR": str(self.work), "PLAN": "0", "UPGRADE": "1",
             "PROJECT": "test-pmax-project", "REGION": "europe-west1", "PMAX_ENV": "verify",
             "CONFIG_LOCAL": str(self.config), "CONFIG_URI": str(self.config),
             "RUN_DAY": "2026-09-18", "DATASET_MARTS": "pmax_marts", "DATASET_RAW": "pmax_raw",
+            "DATASET_OPS": "pmax_ops",
             "DATASET_VERIFY": "pmax_marts_verify", "DATASET_REPORTING_VERIFY": "pmax_reporting_verify",
             "DATASET_REPORTING": "pmax_reporting",
             "STORAGE": "window",
@@ -157,364 +214,39 @@ class RehearsalTests(unittest.TestCase):
             "IMAGE_REF": "test-image@sha256:test", "REVIEW_RECORDED": "1",
             "RUNTIME_SA": "runtime@example.test", "OPERATOR_IDENTITY": "operator@example.test",
             "PMAX_ANCHOR_CHECKOUT": str(self.anchor), "PMAX_ANCHOR_CONFIG": str(self.config),
-            "REPORT_BUCKET": "test-report", "PHASE_ROOT": str(root / "deploy/phases"),
+            "REPORT_BUCKET": "test-report", "PHASE_ROOT": str(kept / "phases"),
             # A non-EU value proves every rehearsal bq call follows the config.
             "BIGQUERY_LOCATION": "us-east4",
         }
-        shim = r'''
-import json, os, re, sys
-from pathlib import Path
-args = sys.argv[1:]
-command = Path(sys.argv[0]).name
-fault = os.environ.get("REHEARSAL_FAULT", "")
-sys.path.insert(0, os.environ["REHEARSAL_LIB"])
-import rollback_release
-sys.path.insert(0, os.environ["REHEARSAL_SCRIPTS"])
-import lint_plan_commands
-RETIRED = list(rollback_release.RETIRED_TABLES)
-REFILL = rollback_release.refill_tables()
-ADDED = rollback_release.twin_columns()
-TWIN = "test-pmax-project.pmax_marts_verify"
-UV_KEYS = ("UV_PROJECT_ENVIRONMENT", "UV_NO_SYNC", "UV_NO_PROJECT", "UV_ENV_FILE", "UV_PYTHON",
-           "UV_WORKING_DIR", "VIRTUAL_ENV")
-def load(name):
-    return json.loads(Path(os.environ[name]).read_text())
-def save(name, value):
-    Path(os.environ[name]).write_text(json.dumps(value))
-def complete_days():
-    return [day for day in os.environ["REHEARSAL_COMPLETE_DAYS"].split(",") if day]
-def listed(name):
-    return [item for item in os.environ.get(name, "").split(",") if item]
-def raw_rows(kind, day):
-    """Raw rows of one entity kind on one day: none for an empty kind or a gone day."""
-    return 0 if kind in listed("REHEARSAL_RAW_EMPTY_KINDS") or day in listed("REHEARSAL_RAW_GONE_DAYS") else 3
-# bq global flags come before the subcommand, as the bq reference states;
-# the shim then files them after it so cases read one shape.
-if command == "bq":
-    global_flags = ("--headless=", "--project_id=", "--location=", "--format=")
-    leading = []
-    while args and args[0].startswith("--"):
-        if not args[0].startswith(global_flags): raise SystemExit("unexpected bq global flag " + args[0])
-        leading.append(args.pop(0))
-    if any(arg.startswith(global_flags) for arg in args):
-        raise SystemExit("bq global flag after the subcommand")
-    args = args[:1] + leading + args[1:]
-# A bq query with no positional statement reads it from stdin; record that
-# text so tests can inspect statements that travel the stdin route.
-stdin_text = None
-positional = [a for a in args[1:] if not a.startswith("--")]
-if command == "bq" and args[:1] == ["query"] and not positional and not sys.stdin.isatty():
-    stdin_text = sys.stdin.read()
-with open(os.environ["REHEARSAL_LOG"], "a") as stream:
-    stream.write(json.dumps({"command": command, "args": args, "stdin": stdin_text,
-        "config": os.environ.get("PMAX_CONFIG"),
-        "impersonation": os.environ.get("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT"),
-        "ads_path": os.environ.get("GOOGLE_ADS_CONFIGURATION_FILE_PATH"),
-        "run_id": os.environ.get("PMAX_RUN_ID"),
-        "uv_env": {key: os.environ.get(key) for key in UV_KEYS},
-        "pycache_prefix": os.environ.get("PYTHONPYCACHEPREFIX")}) + "\n")
-text = " ".join(args)
-if command == "git":
-    if len(args) == 4 and args[0] == "-C" and args[2:] == ["rev-parse", "HEAD"]:
-        print(("c" if fault == "commit" else "a") * 40); sys.exit(0)
-    if len(args) == 4 and args[0] == "-C" and args[2:] == ["rev-parse", "HEAD:./"]:
-        print("d" * 40); sys.exit(0)
-    if args[0] == "-C" and args[2:] == ["status", "--porcelain", "--untracked-files=all"]:
-        if fault == "dirty_anchor": print(" M src/pmax_pack/runner.py")
-        if fault == "untracked_src": print("?? src/pmax_pack/injected.py")
-        if fault == "untracked_deploy": print("?? deploy/injected.sh")
-        if fault == "untracked_root": print("?? config-extra.yaml")
-        sys.exit(0)
-    raise SystemExit("unsupported git leaf")
-if command == "uv":
-    if os.environ.get("PMAX_RETENTION_CLI_ACCOUNT") and args[:3] == ["run", "python", "-"]:
-        from unittest.mock import patch
-        from types import SimpleNamespace
-        source = sys.stdin.read()
-        if "# RETENTION_ADC_PRINCIPAL" not in source:
-            raise SystemExit("unexpected ADC resolver source")
-        from google.oauth2.credentials import Credentials
-        credentials = Credentials("test-token")
-        credentials.refresh = lambda request: None
-        response = SimpleNamespace(status_code=200, raise_for_status=lambda: None,
-            json=lambda: {"email": "operator@example.test", "email_verified": "true"})
-        with patch("google.auth.default", return_value=(credentials, "test-pmax-project")), \
-                patch("requests.post", return_value=response):
-            sys.argv = ["-", *args[3:]]
-            exec(compile(source, "<retention-adc>", "exec"))
-        sys.exit(0)
-    if "pmax-pack" in args and "rebuild" in args:
-        # The anchor release's own rebuild, as v2.1.0 behaves against the twin.
-        if args[:2] != ["run", "--project"] or "--frozen" not in args:
-            raise SystemExit("the anchor rebuild must run in the anchor checkout's locked environment")
-        if Path(args[2]).resolve() != Path(os.environ["REHEARSAL_ANCHOR"]).resolve():
-            raise SystemExit("the anchor rebuild runs outside the verified checkout")
-        # Its own environment under WORK_DIR: a caller's uv or virtualenv
-        # setting would sync into, or run from, the candidate's environment.
-        own = str(Path(os.environ["WORK_DIR"], "rehearsal-anchor-venv"))
-        if os.environ.get("UV_PROJECT_ENVIRONMENT") != own or any(
-                os.environ.get(key) is not None for key in UV_KEYS if key != "UV_PROJECT_ENVIRONMENT") \
-                or not {"--exact", "--no-env-file"} <= set(args[:args.index("pmax-pack")]):
-            raise SystemExit("the anchor rebuild runs in the caller's uv environment")
-        ads_path = os.environ.get("GOOGLE_ADS_CONFIGURATION_FILE_PATH", "/secrets/google-ads.yaml")
-        if os.path.exists(ads_path): raise SystemExit("the anchor rebuild could read a credential")
-        as_of = args[args.index("--as-of") + 1]
-        if args[args.index("--target-dataset") + 1] != "pmax_marts_verify":
-            raise SystemExit("the anchor rebuild leaves the twin")
-        if "--allow-older-as-of" in args: raise SystemExit("the anchor rebuild overrides the older-as-of guard")
-        if fault in ("interrupt_int", "interrupt_term"):
-            import signal
-            os.kill(int(os.environ["REHEARSAL_PHASE_PID"]),
-                    signal.SIGINT if fault == "interrupt_int" else signal.SIGTERM)
-        schema, refill = load("REHEARSAL_SCHEMA"), load("REHEARSAL_REFILL")
-        for table, column, _ in ADDED:
-            if column in schema.get(table, []):
-                print(f"400 Inserted row has wrong column count; column {column} added by the upgrade "
-                      f"is still on {table}", file=sys.stderr)
-                sys.exit(1)
-        # v2.1.0 has no assertion on the nine history tables: a skipped refill
-        # passes its rebuild, so only phase 88's own check can catch it.
-        hard = ["injected HARD assertion"] if fault == "anchor_hard" else []
-        # The anchor writes its retired tables and its own as_of day.
-        for table in RETIRED:
-            if table in REFILL:
-                if table not in schema: raise SystemExit("Not found: Table " + table)
-                refill.setdefault(table, []).append(as_of)
-            else:
-                schema.setdefault(table, ["date"])
-        save("REHEARSAL_SCHEMA", schema); save("REHEARSAL_REFILL", refill)
-        Path(os.environ["WORK_DIR"], "anchor-ran").touch()
-        # v2.1.0's run id (cli.py _run_id): the supplied PMAX_RUN_ID, as a
-        # label value, keeps what fits in 63 characters after the stamp.
-        from datetime import datetime, timezone
-        base = "rebuild-" + as_of + "-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S%f")
-        supplied = re.sub(r"[^a-z0-9_-]", "-", os.environ.get("PMAX_RUN_ID", "").lower())[:63]
-        run_id = f"{base}-{supplied[:63 - len(base) - 1]}" if supplied else base
-        reported, printed = run_id, run_id
-        if fault == "report_stale":
-            # An earlier attempt's passing report of the same day.
-            printed = reported = base + "-a88-0123456789abcdef"
-        if fault == "report_other_run":
-            reported = base + "-ladder-88-2026-09-18-x"
-        status = "FAIL" if hard else "PASS"
-        twin = "pmax_reporting" if fault == "report_live" else "pmax_reporting_verify"
-        Path(os.environ["WORK_DIR"], "reports", printed + ".md").write_text(
-            f"# {status}: Validation report\n\nSummary: {len(hard)} hard failure(s), 0 warning(s); "
-            f"exit code {int(bool(hard))}.\n\n## Run\n\n- Run ID: `{reported}`\n"
-            f"- Mode: `{'run' if fault == 'report_mode' else 'rebuild'}`\n"
-            f"- Dry run: {'yes' if fault == 'report_dry_run' else 'no'}\n- As of: `{as_of}`\n"
-            f"- Credential fingerprint: `not-used`\n\n## Row counts and freshness\n\n"
-            f"| Table | Rows | Fresh through | Expected through | Result |\n|---|---:|---|---|---|\n"
-            f"| int_performance_campaign | 10 | {as_of} | {as_of} | PASS |\n"
-            f"| {twin}.campaign_truth | 10 | {as_of} | {as_of} | PASS |\n")
-        if fault == "reporting_after":
-            Path(os.environ["WORK_DIR"], "reporting-after").write_text("2026-09-17")
-        print("rebuild log line")
-        print(f"gs://test-report/reports/test-pmax-project/{printed}.md")
-        if fault == "anchor_exit": sys.exit(2)
-        sys.exit(1 if hard and fault != "anchor_hard" else 0)
-    if "pmax-pack" in args:
-        if "retention" not in args: raise SystemExit("forbidden whole anchor runtime")
-        if fault == "retention": sys.exit(21)
-        # The twin tables retention sees, so a case can prove what was
-        # dropped before it ran.
-        Path(os.environ["WORK_DIR"], "retention-saw-tables.json").write_text(
-            json.dumps(sorted(load("REHEARSAL_SCHEMA"))))
-        print("retention confirmation: " + os.environ["PMAX_RETENTION_CONFIRMED"])
-        print("never-expire guard: PASS\ndataset default guard: PASS")
-        if "--apply" in args:
-            target = TWIN
-            source = os.environ.get("REHEARSAL_TIME_TRAVEL_SOURCE", "metadata")
-            hours = 72 if source == "metadata" else 168
-            metadata = {"time_travel_hours": {target: hours},
-                        "time_travel_hours_source": {target: source}}
-            record = {"attempts": [{"status": "succeeded", **metadata}], **metadata}
-            if os.environ.get("REHEARSAL_RECORD_SHAPE") == "legacy":
-                record.pop("time_travel_hours")
-                record.pop("time_travel_hours_source")
-            elif os.environ.get("REHEARSAL_RECORD_SHAPE") == "prior_metadata":
-                record["time_travel_hours"] = {target: 48}
-                record["time_travel_hours_source"] = {target: "metadata"}
-            Path(args[args.index("--record") + 1]).write_text(json.dumps(record))
-        sys.exit(0)
-    os.execv(os.environ["REHEARSAL_REAL_UV"], ["uv", *args])
-if command == "gcloud":
-    if args[:2] == ["auth", "print-access-token"]:
-        print("test-token"); sys.exit(0)
-    if args[:3] == ["config", "get", "account"]:
-        print("runtime@example.test" if fault == "runtime_identity" else "operator@example.test"); sys.exit(0)
-    # Phase 50 already deployed the candidate on the Job.
-    if args[:3] == ["run", "jobs", "describe"] and "--format=value(spec.template.spec.template.spec.containers[0].image)" in args:
-        print(os.environ["IMAGE_REF"]); sys.exit(0)
-    # assert_ladder_idle: paused Scheduler, no lease, settled executions.
-    if args[:3] == ["scheduler", "jobs", "describe"]:
-        print("PAUSED"); sys.exit(0)
-    if args[:3] == ["storage", "objects", "describe"] and args[3].endswith("/lease.json"):
-        print("ERROR: 404 NotFoundException", file=sys.stderr); sys.exit(1)
-    if args[:2] == ["storage", "cat"] and args[2].startswith("gs://test-report/reports/test-pmax-project/"):
-        if "--project=test-pmax-project" not in args: raise SystemExit("report read without the project")
-        report = Path(os.environ["WORK_DIR"], "reports", args[2].rsplit("/", 1)[1])
-        if not report.exists(): print("ERROR: 404", file=sys.stderr); sys.exit(1)
-        sys.stdout.write(report.read_text()); sys.exit(0)
-    if args[:4] == ["run", "jobs", "executions", "list"]:
-        if fault == "busy":
-            print('[{"metadata":{"name":"running"},"status":{"succeededCount":0}}]')
-        else:
-            print('[{"metadata":{"name":"done"},"status":{"completionTime":"2026-09-18T00:00:00Z","succeededCount":1}}]')
-        sys.exit(0)
-    if args[:3] == ["run", "jobs", "execute"]:
-        if not any(a.startswith("--args=rebuild,") for a in args): raise SystemExit("unsupported execute")
-        if any(a == "--args=rebuild,--as-of,2026-09-18,--target-dataset,pmax_marts_verify" for a in args):
-            schema = load("REHEARSAL_SCHEMA")
-            for table, columns in load("REHEARSAL_CANDIDATE_SCHEMA").items():
-                if schema.setdefault(table, columns) != columns:
-                    raise SystemExit("candidate INSERT sees foreign-generation schema: " + table)
-            save("REHEARSAL_SCHEMA", schema)
-        sys.exit(0)
-    raise SystemExit("unsupported gcloud leaf")
-if command == "bq":
-    if not args or args[0] != "query": raise SystemExit("unsupported bq leaf")
-    # Real bq (absl flags) treats any argument that starts with "--" as a flag
-    # and crashes on an unknown one, so a SQL text that opens with a comment
-    # line can never travel as a positional argument (live crash 2026-09-28).
-    if any(a.startswith("-- ") or a.startswith("--\n") for a in args[1:]):
-        raise SystemExit("FATAL Flags parsing error: Unknown command line flag")
-    sql = positional[-1] if positional else (stdin_text or "")
-    # Raw is shared with the live job: phase 88 may read it, never write it.
-    if "`test-pmax-project.pmax_marts." in sql or re.search(
-            r"(?:DELETE FROM|INSERT INTO|MERGE(?: INTO)?|UPDATE|TRUNCATE TABLE|CREATE (?:OR REPLACE )?TABLE"
-            r"(?: IF NOT EXISTS)?|DROP TABLE(?: IF EXISTS)?|ALTER TABLE)\s+`test-pmax-project\.pmax_raw\.", sql):
-        raise SystemExit("a phase-88 statement writes a live dataset")
-    # BigQuery refuses, before the job runs, a cap below 10 MiB per table read.
-    refused = lint_plan_commands.bytes_cap_findings(sql, lint_plan_commands.bytes_cap(args))
-    if refused:
-        print("BigQuery error in query operation: " + refused[0]); sys.exit(1)
-    if fault == "drop" and "DROP COLUMN IF EXISTS" in sql:
-        print("BigQuery error in query operation: injected column drop refusal"); sys.exit(1)
-    max_rows = next((int(a.split("=", 1)[1]) for a in args if a.startswith("--max_rows=")), 100)
-    def emit(rows):
-        # bq query prints at most --max_rows rows, 100 when the flag is absent
-        # (bq help query), and drops the rest without an error.
-        print(json.dumps(rows[:max_rows])); sys.exit(0)
-    schema, refill = load("REHEARSAL_SCHEMA"), load("REHEARSAL_REFILL")
-    if "INFORMATION_SCHEMA.TABLE_OPTIONS" in sql:
-        import duckdb
-        con = duckdb.connect()
-        con.execute("CREATE TABLE table_options(table_name VARCHAR,option_name VARCHAR,option_value VARCHAR)")
-        for name, days in re.findall(r"SELECT '([^']+)' AS table_name, (CAST\(NULL AS FLOAT64\)|\d+) AS expected_days", sql):
-            if days.isdigit(): con.execute("INSERT INTO table_options VALUES (?, 'partition_expiration_days', ?)", [name, days])
-        if fault == "options":
-            con.execute("DELETE FROM table_options WHERE table_name='mart_cohort_asset'")
-            con.execute("INSERT INTO table_options VALUES ('mart_cohort_asset','partition_expiration_days','12')")
-        if fault == "protected":
-            con.execute("INSERT INTO table_options VALUES ('mart_entities_campaign','partition_expiration_days','12')")
-        # A retired table an earlier rehearsal left keeps its click-day option.
-        for name in schema:
-            if name in RETIRED:
-                con.execute("INSERT INTO table_options VALUES (?, 'partition_expiration_days', '91')", [name])
-        sql = re.sub(r"`[^`]+\.INFORMATION_SCHEMA.TABLE_OPTIONS`", "table_options", sql).replace("FLOAT64", "DOUBLE")
-        result = con.execute(sql)
-        names = [field[0] for field in result.description]
-        rows = [dict(zip(names, row)) for row in result.fetchall()]
-        # bq --format=json emits BOOL cells as strings; native bools remain a
-        # supported alternate transport and mixed case exercises normalization.
-        bool_shape = os.environ.get("REHEARSAL_BOOL_SHAPE", "bq")
-        if bool_shape != "native":
-            rows = [{key: (("TrUe" if value else "FaLsE") if bool_shape == "mixed" else str(value).lower())
-                     if type(value) is bool else value for key, value in row.items()} for row in rows]
-        if "REHEARSAL_BAD_BOOL" in os.environ:
-            rows[0][os.environ["REHEARSAL_BAD_FIELD"]] = json.loads(os.environ["REHEARSAL_BAD_BOOL"])
-        Path(os.environ["WORK_DIR"], "bq-options-result.json").write_text(json.dumps(rows))
-        emit(rows)
-    if "AS restored_columns" in sql:
-        columns = re.search(r"IN \(([^)]*)\)\) AS restored_columns", sql).group(1)
-        wanted = re.findall(r"'([a-z_]+)\.([a-z_]+)'", columns)
-        tables = re.findall(r"'([a-z_]+)'", re.search(r"table_name IN \(([^)]*)\)\) AS retired_tables", sql).group(1))
-        emit([{"restored_columns": str(sum(c in schema.get(t, []) for t, c in wanted)),
-               "retired_tables": str(sum(t in schema for t in tables))}])
-    if "AS reporting_date" in sql:
-        if "`test-pmax-project.pmax_reporting_verify.campaign_truth`" not in sql: raise SystemExit("not the twin reporting")
-        after = Path(os.environ["WORK_DIR"], "reporting-after")
-        day = after.read_text() if after.exists() else "2026-09-01" if fault == "reporting_date" else "2026-09-18"
-        emit([{"reporting_date": day}])
-    if "AS snapshot_day" in sql:
-        if fault == "days_malformed":
-            print("not json"); sys.exit(0)
-        bound = re.search(r"snapshot_date <= DATE '([0-9-]+)'", sql).group(1)
-        days = [day for day in sorted(complete_days()) if day <= bound]
-        if "AS snapshot_days" in sql:
-            # One row: the days joined in date order, NULL when there are none.
-            if "STRING_AGG(DISTINCT CAST(snapshot_date AS STRING), ',' ORDER BY CAST(snapshot_date AS STRING))" not in sql:
-                raise SystemExit("unexpected snapshot-day aggregate")
-            emit([{"snapshot_days": ",".join(days) or None}])
-        emit([{"snapshot_day": day} for day in days])
-    if "AS refillable_missing" in sql:
-        # The rollback's step 2 rule over the tables the statement names (one account).
-        first, last = re.search(r"snapshot_date BETWEEN DATE '([0-9-]+)' AND DATE '([0-9-]+)'", sql).groups()
-        kinds = [kind for kind in rollback_release.ENTITY_KINDS
-                 if f"`test-pmax-project.pmax_marts_verify.stg_entities_{kind}`" in sql]
-        for kind in kinds:
-            if "stg_entities_" + kind not in schema:
-                print("BigQuery error in query operation: Not found: Table stg_entities_" + kind); sys.exit(2)
-        def raw(kind, day):
-            named = f"`test-pmax-project.pmax_raw.entities_{kind}`" in sql
-            return raw_rows(kind, day) if named else 0
-        refillable = gaps = 0
-        for day in complete_days():
-            if not first <= day <= last: continue
-            for kind in kinds:
-                if day in refill.get("stg_entities_" + kind, []): continue
-                if raw(kind, day): refillable += 1
-                elif not raw("customer", day): gaps += 1
-        emit([{"refillable_missing": str(refillable), "raw_gaps": str(gaps)}])
-    # GoogleSQL has no IF EXISTS before the table name on ADD or DROP COLUMN.
-    if re.search(r"ALTER TABLE IF EXISTS `[^`]+` (?:ADD|DROP) COLUMN", sql):
-        raise SystemExit("Syntax error: Expected keyword SET but got keyword ADD or DROP")
-    if fault == "restore" and "ADD COLUMN IF NOT EXISTS" in sql and Path(os.environ["WORK_DIR"], "anchor-ran").exists():
-        sys.exit(24)
-    guard = (r"IF EXISTS \(SELECT 1 FROM `test-pmax-project\.pmax_marts_verify\.INFORMATION_SCHEMA\.TABLES` "
-             r"WHERE table_name = '([a-z_]+)'\) THEN\s+ALTER TABLE `test-pmax-project\.pmax_marts_verify\.([a-z_]+)` "
-             r"(ADD COLUMN IF NOT EXISTS ([a-z_]+) [A-Z0-9]+|DROP COLUMN IF EXISTS ([a-z_]+));\s+END IF;")
-    for guarded, table, _, added, dropped in re.findall(guard, sql):
-        if guarded != table: raise SystemExit("twin column guard checks another table: " + guarded)
-        if table in schema:
-            if added and added not in schema[table]: schema[table].append(added)
-            if dropped: schema[table] = [column for column in schema[table] if column != dropped]
-    sql = re.sub(guard, "", sql)
-    for table in re.findall(r"DROP TABLE IF EXISTS `test-pmax-project\.pmax_marts_verify\.([a-z_]+)`", sql):
-        schema.pop(table, None)
-        refill.pop(table, None)
-    for table in re.findall(r"CREATE TABLE IF NOT EXISTS `test-pmax-project\.pmax_marts_verify\.([a-z_]+)`", sql):
-        schema.setdefault(table, ["snapshot_date"])
-    day = next((a.split(":", 2)[2] for a in args if a.startswith("--parameter=as_of:DATE:")), None)
-    for table in re.findall(r"DELETE FROM `test-pmax-project\.pmax_marts_verify\.([a-z_]+)` WHERE snapshot_date = @as_of", sql):
-        if table not in schema: print("Not found: Table " + table, file=sys.stderr); sys.exit(2)
-        if fault == "refill" and day == "2026-09-18":
-            print("BigQuery error in query operation: injected refill refusal"); sys.exit(2)
-        # One day of one table, as many rows as raw holds: none for an empty kind.
-        if raw_rows(table.removeprefix("stg_entities_"), day):
-            refill.setdefault(table, []).append(day)
-        else:
-            refill.setdefault(table, [])
-    if "ALTER TABLE" in sql or "DROP COLUMN" in sql:
-        raise SystemExit("unguarded twin column change: " + sql)
-    save("REHEARSAL_SCHEMA", schema); save("REHEARSAL_REFILL", refill)
-    print("[]"); sys.exit(0)
-raise SystemExit("unexpected command")
-'''
+        # The tools are one fake (deploy/tests/fakes/rehearsal_fake.py), run in
+        # the wrapper's own process under the name it was started as.
+        fake = root / "deploy/tests/fakes/rehearsal_fake.py"
         for command in ("gcloud", "bq", "uv", "git"):
             path = self.bin / command
-            path.write_text(f"#!{sys.executable}\n" + shim)
+            path.write_text(f"#!{sys.executable}\nimport runpy, sys\n"
+                            f"sys.argv = [{str(fake)!r}, {command!r}, *sys.argv[1:]]\n"
+                            f"runpy.run_path({str(fake)!r}, run_name='__main__')\n")
             path.chmod(0o755)
 
-    def run_phase(self, **env):
-        return subprocess.run(["bash", "-c", '''set -euo pipefail
+    def run_phase(self, shell="bash", **env):
+        diagnostics = self.env.get("REHEARSAL_DIAGNOSTICS")
+        if diagnostics:
+            with open(diagnostics, "a") as stream:
+                stream.write(json.dumps({"event": "phase-start", "worker_pid": os.getpid(),
+                                         "worker_ppid": os.getppid(), "test": self.id(),
+                                         "fault": env.get("REHEARSAL_FAULT", "")}) + "\n")
+        return subprocess.run([shell, "-c", self.PHASE_SCRIPT, "bash", str(self.functions), str(self.phase)],
+                              env={**self.env, **env}, text=True, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    PHASE_SCRIPT = '''set -euo pipefail
           export REHEARSAL_PHASE_PID=$$
+          [[ -z "${REHEARSAL_DIAGNOSTICS:-}" ]] || printf '{"event": "phase-pid", "phase_pid": %s, "phase_ppid": %s}\\n' \
+            "$$" "$PPID" >>"$REHEARSAL_DIAGNOSTICS"
           source "$1"
           source "$2"
           printf 'record=%s\\n' "${REHEARSAL_RECORD:-unset}"
-        ''', "bash", str(self.functions), str(self.phase)], env={**self.env, **env},
-            text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        '''
 
     def mutate(self, old, new, count=1):
         """Remove one part of phase 88 from the copy under test."""
@@ -529,25 +261,16 @@ raise SystemExit("unexpected command")
         if not records:
             self.skipTest("recorded rollback anchor is unavailable")
         self.assertEqual(len(records), 1, "rehearsal fixture needs one recorded rollback anchor")
-        match = re.search(r"^anchor_source_commit=([0-9a-fA-F]{7,40})$",
-                          records[0].read_text(), re.M)
-        self.assertIsNotNone(match, "recorded rollback anchor must name a source commit")
-        repository = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"], cwd=product,
-            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if repository.returncode:
-            self.skipTest("recorded rollback anchor repository metadata is unavailable")
-        available = subprocess.run(
-            ["git", "rev-parse", "--verify", "--quiet", match[1] + "^{commit}"],
-            cwd=product, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if available.returncode == 1:
+        # The ladder writes and reads the commit as 40 lowercase hex characters.
+        match = re.search(r"^anchor_source_commit=([0-9a-f]{40})$", records[0].read_text(), re.M)
+        self.assertIsNotNone(match, "recorded rollback anchor must name a full source commit")
+        # A repository without the source repository's history may lack it;
+        # in the source repository an absent commit or a git error fails.
+        if not commit_present(product, match[1]):
             self.skipTest("recorded rollback anchor commit is unavailable in this repository")
-        available.check_returncode()
-        source = subprocess.run(
-            ["git", "show", match[1] + ":products/pmax-performance-pack/src/pmax_pack/config.py"],
-            cwd=product, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        (self.anchor / "src/pmax_pack/config.py").write_text(source.stdout)
-        if "reporting_verify" not in source.stdout:
+        source = show(product, match[1] + ":products/pmax-performance-pack/src/pmax_pack/config.py")
+        (self.anchor / "src/pmax_pack/config.py").write_text(source)
+        if "reporting_verify" not in source:
             # A recorded anchor older than v2.1.0 has no reporting twin, so its
             # rebuild would publish into live reporting: refused before mutation.
             result = self.run_phase()
@@ -555,6 +278,47 @@ raise SystemExit("unexpected command")
             self.assertIn("anchor config has no datasets.reporting_verify", result.stdout)
             self.assert_no_mutation()
             self.skipTest("the recorded anchor predates the reporting twin; refusal checked")
+
+    def use_release_library(self, change):
+        """Run the phase and the shim with a copy of the case's library (the
+        kept pair in force, or the tree's own after use_active_release) whose
+        rollback_release.py `change` rewrote. The phase takes its library from
+        PHASE_ROOT/../lib and sources execution-poll.sh from PHASE_ROOT, so
+        both live in the case's own folder."""
+        release = self.work / "release"
+        shutil.copytree(self.base_lib, release / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+        (release / "phases").mkdir()
+        shutil.copyfile(root / "deploy/phases/execution-poll.sh", release / "phases/execution-poll.sh")
+        module = release / "lib/rollback_release.py"
+        source = module.read_text()
+        changed = change(source)
+        self.assertNotEqual(changed, source)
+        module.write_text(changed)
+        self.env["PHASE_ROOT"] = str(release / "phases")
+        self.env["REHEARSAL_LIB"] = str(release / "lib")
+
+    def declare_refill_tables(self, *tables):
+        """A release that declares these refill tables. It keeps one rewrite
+        table and the kept pair's added columns."""
+        declared = ("RETIRED_TABLES = {\n" + "".join(f"    {table!r}: 'refill',\n" for table in tables)
+                    + "    'mart_campaign_truth': 'rewrite',\n}\n")
+        self.use_release_library(lambda source: re.sub(
+            r"^RETIRED_TABLES = DECLARATION\.retired_tables\n", lambda _: declared, source, count=1, flags=re.M))
+        # The anchor builds exactly the history this release declares.
+        self.anchor_builds(*tables)
+
+    def use_active_release(self):
+        """Run with the tree's own library, the pair in force (v2.3.0 over
+        v2.2.0), and an anchor shaped like v2.2.0: it builds no stg_entities_*
+        history, which that release retired."""
+        self.base_lib = root / "deploy/lib"
+        self.env["PHASE_ROOT"] = str(root / "deploy/phases")
+        self.env["REHEARSAL_LIB"] = str(root / "deploy/lib")
+        self.anchor_builds()
+
+    def anchor_builds(self, *tables):
+        """An anchor whose manifest builds these stg_entities_* history tables."""
+        (self.anchor / "src/pmax_pack/runner.py").write_text(ANCHOR_RUNNER_TEMPLATE % (list(tables),))
 
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -629,10 +393,16 @@ raise SystemExit("unexpected command")
                 self.assertIn("--label=" + label, call["args"])
             self.assertTrue(any(a.startswith("--label=run_id:") for a in call["args"]))
             # The refill statements and the refill check read raw: the scan cap.
-            # Every other statement reads at most two tables: 100 MiB.
+            # The twin proof's reads of the job history take the job history's
+            # cap, 10 GiB, and its read of the clock phase 75's cap for the
+            # same read, 1 GiB. Every other statement reads at most two
+            # tables: 100 MiB.
             scan = any(needle in self.statement(call) for needle in
                        ("@as_of", "CREATE TABLE IF NOT EXISTS", "AS refillable_missing"))
-            self.assertIn("--maximum_bytes_billed=" + ("10737418240" if scan else "104857600"), call["args"])
+            history = "INFORMATION_SCHEMA.JOBS" in self.statement(call)
+            clock = "CURRENT_TIMESTAMP()" in self.statement(call)
+            self.assertIn("--maximum_bytes_billed=" + ("10737418240" if history else "1073741824" if clock
+                                                       else "10737418240" if scan else "104857600"), call["args"])
         cloud = [c for c in calls if c["args"][:3] == ["run", "jobs", "execute"]]
         self.assertEqual(len(cloud), 2)
         self.assertIn("--args=rebuild,--as-of,2026-09-18,--target-dataset,pmax_marts_verify", cloud[1]["args"])
@@ -688,6 +458,482 @@ raise SystemExit("unexpected command")
         self.assert_twin_restored()
         self.assertIn("looker retries=0", result.stdout)
 
+    def executes(self):
+        """The job executions phase 88 started, each with the PMAX_RUN_ID it set."""
+        found = []
+        for call in self.calls():
+            if call["args"][:3] != ["run", "jobs", "execute"]:
+                continue
+            tags = [a.removeprefix("--update-env-vars=PMAX_RUN_ID=") for a in call["args"]
+                    if a.startswith("--update-env-vars=PMAX_RUN_ID=")]
+            found.append((call, tags))
+        return found
+
+    def ledger_reads(self):
+        return [c for c in self.calls() if c["command"] == "bq" and "@run_tag" in self.statement(c)]
+
+    def test_the_dry_run_and_the_candidate_rebuild_carry_tags_of_this_attempt(self):
+        for upgrade in ("1", "0"):
+            with self.subTest(upgrade=upgrade):
+                self.setUp()
+                env = {} if upgrade == "1" else dict(UPGRADE="0", PMAX_ANCHOR_CHECKOUT="", PMAX_ANCHOR_CONFIG="")
+                if upgrade == "0":
+                    self.anchor_file.unlink(); self.pointer.unlink()
+                # A run started by hand that ends after the candidate's rebuild
+                # carries no tag of this attempt.
+                self.ledger.write_text(json.dumps([{"run_id": "rebuild-2026-09-18-20260918-235959000000-hand",
+                                                    "status": "SUCCESS", "mode": "rebuild",
+                                                    "image_digest": self.env["IMAGE_REF"],
+                                                    "publish_status": "SUCCESS"}]))
+                result = self.run_phase(**env)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                [(dry, dry_tags), (twin, twin_tags)] = self.executes()
+                self.assertIn("--dry-run", " ".join(dry["args"]))
+                self.assertIn("--args=rebuild,--as-of,2026-09-18,--target-dataset,pmax_marts_verify", twin["args"])
+                self.assertRegex(dry_tags[0] if len(dry_tags) == 1 else "", r"^d88-[0-9a-f]{16}$")
+                self.assertRegex(twin_tags[0] if len(twin_tags) == 1 else "", r"^c88-[0-9a-f]{16}$")
+                # Each run the launch started ends with its own tag, whole.
+                ledger = json.loads(self.ledger.read_text())
+                for tag in (dry_tags[0], twin_tags[0]):
+                    self.assertEqual(len([row for row in ledger if row["run_id"].endswith("-" + tag)]), 1)
+                # The ledger reads name the dry run's and the candidate rebuild's
+                # tags, each after its execution; the candidate's before the
+                # twin's retention.
+                [dry_read, read] = self.ledger_reads()
+                self.assertIn("--parameter=run_tag::" + dry_tags[0], dry_read["args"])
+                self.assertIn("--parameter=run_tag::" + twin_tags[0], read["args"])
+                for each in (dry_read, read):
+                    self.assertIn("--max_rows=2", each["args"])
+                calls = self.calls()
+                retention = next(i for i, c in enumerate(calls) if c["command"] == "uv" and "retention" in c["args"])
+                self.assertLess(calls.index(dry), calls.index(dry_read))
+                self.assertLess(calls.index(dry_read), calls.index(twin))
+                self.assertLess(calls.index(twin), calls.index(read))
+                self.assertLess(calls.index(read), retention)
+                [dry_run] = [row["run_id"] for row in ledger if row["run_id"].endswith("-" + dry_tags[0])]
+                self.assertIn(f"PROOF  DRY RUN  {dry_run}: SUCCESS of test-image@sha256:test, a rebuild of 2026-09-18",
+                              result.stdout)
+                [checked] = [row["run_id"] for row in ledger if row["run_id"].endswith("-" + twin_tags[0])]
+                self.assertIn(f"PROOF  CANDIDATE REBUILD  {checked}: SUCCESS of test-image@sha256:test", result.stdout)
+
+    def test_a_dry_run_that_found_the_lease_held_stops_before_the_twin_rebuild(self):
+        # Its execution exits 0, as a held lease leaves it: only its ledger
+        # row tells, on every launch.
+        for upgrade in ("1", "0"):
+            with self.subTest(upgrade=upgrade):
+                self.setUp()
+                env = {} if upgrade == "1" else dict(UPGRADE="0", PMAX_ANCHOR_CHECKOUT="", PMAX_ANCHOR_CONFIG="")
+                if upgrade == "0":
+                    self.anchor_file.unlink(); self.pointer.unlink()
+                result = self.run_phase(REHEARSAL_FAULT="dry_run_skipped", **env)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("ended 'SKIPPED', not SUCCESS (a SKIPPED dry run found the lease held", result.stdout)
+                self.assertIn("phase 88 stopped: the dry run on the live marts is not a SUCCESS of this attempt",
+                              result.stdout)
+                [(dry, _)] = self.executes()
+                self.assertIn("--dry-run", " ".join(dry["args"]))
+
+    def test_an_execution_other_than_the_dry_run_and_the_twin_rebuild_never_runs(self):
+        # The fake takes each of phase 88's two executions only as its whole
+        # command: without --dry-run the first would publish on the live marts,
+        # and a twin rebuild aimed at the live marts would too.
+        for old, new in (('--target-dataset,$DATASET_MARTS,--dry-run"', '--target-dataset,$DATASET_MARTS"'),
+                         ('--target-dataset,$DATASET_VERIFY" \\\n', '--target-dataset,$DATASET_MARTS" \\\n')):
+            with self.subTest(changed=new.strip()):
+                self.setUp()
+                self.mutate(old, new)
+                result = self.run_phase()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("unexpected execution: gcloud run jobs execute pmax-pack-daily", result.stdout)
+                [refused] = [tags[0] for call, tags in self.executes()
+                             if "--target-dataset,pmax_marts" in " ".join(call["args"])
+                             and "--dry-run" not in " ".join(call["args"])]
+                self.assertFalse([row for row in json.loads(self.ledger.read_text())
+                                  if row["run_id"].endswith("-" + refused)])
+                self.assertEqual(self.anchor_rebuilds(), [])
+
+    def test_a_candidate_rebuild_that_is_not_a_published_success_of_the_candidate_fails(self):
+        cases = (("candidate_skipped", "ended 'SKIPPED', not SUCCESS"),
+                 ("candidate_other_image", "ran the image 'other-image@sha256:other'"),
+                 ("candidate_publish_failed", "has the publish result 'FAILED', not SUCCESS"),
+                 ("candidate_untagged", "the ledger holds 0 runs tagged c88-"))
+        for fault, needle in cases:
+            with self.subTest(fault=fault):
+                self.setUp()
+                result = self.run_phase(REHEARSAL_FAULT=fault)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(needle, result.stdout)
+                self.assertIn("phase 88 stopped: the candidate's twin rebuild is not a published SUCCESS", result.stdout)
+                # The phase ends before the twin's retention and the anchor's rebuild.
+                self.assertFalse([c for c in self.calls() if c["command"] == "uv" and "retention" in c["args"]])
+                self.assertEqual(self.anchor_rebuilds(), [])
+                self.assertIs(json.loads(self.record().read_text())["rehearsal_passed"], False)
+
+    # The release's twin proof (deploy/phases/release-proof.sh): after the
+    # candidate's twin rebuild, and inside the anchor block before the restore.
+
+    def twin_diff_calls(self, verb):
+        """The twin_diff.py calls of one verb, as phase 88 made them."""
+        return [c for c in self.calls() if c["command"] == "uv" and len(c["args"]) > 3
+                and c["args"][2].endswith("scripts/twin_diff.py") and c["args"][3] == verb]
+
+    def checker_calls(self):
+        return [c for c in self.calls() if c["command"] == "uv" and len(c["args"]) > 2
+                and c["args"][2].endswith("scripts/number_check.py")]
+
+    def job_history_reads(self):
+        return [c for c in self.calls() if c["command"] == "bq" and "INFORMATION_SCHEMA.JOBS" in self.statement(c)]
+
+    def proof(self):
+        return json.loads(self.record().read_text()).get("proof")
+
+    def test_the_twin_proof_runs_after_the_candidate_rebuild_and_before_the_twin_restore(self):
+        self.use_active_release()
+        result = self.run_phase()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        data = json.loads(self.record().read_text())
+        proof = data["proof"]
+        [(_, _), (twin, [tag])] = self.executes()
+        [candidate_run] = [row["run_id"] for row in json.loads(self.ledger.read_text())
+                           if row["run_id"].endswith("-" + tag)]
+        [anchor] = self.anchor_rebuilds()
+        anchor_run = re.search(r"/(rebuild-[^/]+)\.md$", data["anchor_report_uri"]).group(1)
+        self.assertTrue(anchor_run.endswith("-" + anchor["run_id"]))
+        self.assertEqual((proof["status"], data["release_proof_passed"], data["twin_diff_passed"]),
+                         ("PASSED", True, True))
+        self.assertEqual((proof["image_digest"], proof["run_day"], proof["population_run_id"], proof["population_t"]),
+                         ("test-image@sha256:test", "2026-09-18", POPULATION_RUN_ID, POPULATION_T))
+        self.assertEqual((proof["candidate_rebuild_run_id"], proof["anchor_rebuild_run_id"]), (candidate_run, anchor_run))
+        import hashlib
+        for name, tables in (("candidate_snapshot", PUBLISHED), ("anchor_snapshot", ANCHOR_WRITES)):
+            self.assertEqual(proof[name]["tables"], tables)
+            self.assertEqual(proof[name]["sha256"], hashlib.sha256(Path(proof[name]["path"]).read_bytes()).hexdigest())
+        self.assertEqual(len(PUBLISHED), 14)
+        self.assertEqual(len(ANCHOR_WRITES), 8)
+        self.assertEqual((proof["checker"]["passed"], proof["checker"]["tables"]), (True, PUBLISHED))
+        self.assertEqual((proof["diff"]["passed"], proof["diff"]["tables"]), (True, ANCHOR_WRITES))
+        self.assertIs(proof["caps"]["passed"], True)
+        self.assertTrue(proof["caps"]["steps"])
+        from pmax_pack.retention import check_rehearsal_record, new_step_names
+        self.assertEqual(sorted(proof["caps"]["steps"]),
+                         sorted(new_step_names(self.anchor / "src/pmax_pack/manifest.yaml")))
+        self.assertEqual(proof["caps"]["run_id"], candidate_run)
+        self.assertEqual((proof["checker"]["exit"], proof["diff"]["exit"]), (0, 0))
+        self.assertEqual(data["anchor_as_of"], "2026-09-18")
+        # Phase 88 printed the sha256 of the record it finalized, and the
+        # record passes the retention gate with it and this launch's values.
+        [printed] = re.findall(r"^phase 88 record: .* \(sha256 ([0-9a-f]{64})\)$", result.stdout, re.M)
+        self.assertEqual(printed, hashlib.sha256(self.record().read_bytes()).hexdigest())
+        check_rehearsal_record(self.record(), digest="test-image@sha256:test", verify_dataset="pmax_marts_verify",
+                               confirmed="91", anchor_required=True, run_day="2026-09-18",
+                               population_run_id=POPULATION_RUN_ID, population_t=POPULATION_T,
+                               record_sha256=printed)
+        # Each snapshot names its tables; the diff names the eight and no
+        # expectation file; the checker reads the twin as of the population T.
+        [candidate_snapshot, anchor_snapshot] = self.twin_diff_calls("snapshot")
+        for call, tables in ((candidate_snapshot, PUBLISHED), (anchor_snapshot, ANCHOR_WRITES)):
+            args = call["args"]
+            self.assertIn("--twin", args)
+            self.assertEqual(args[args.index("--tables") + 1:], tables)
+        [diff] = self.twin_diff_calls("diff")
+        self.assertEqual(diff["args"][diff["args"].index("--tables") + 1:], ANCHOR_WRITES)
+        self.assertNotIn("--expect", diff["args"])
+        [checker] = self.checker_calls()
+        args = checker["args"]
+        for flag, value in (("--as-of", "2026-09-18"), ("--raw-as-of", POPULATION_T),
+                            ("--expect-run-id", candidate_run), ("--location", "us-east4")):
+            self.assertEqual(args[args.index(flag) + 1], value)
+        self.assertIn("--twin", args)
+        # The caps are read for the population run and the twin rebuild, each by its own run id.
+        prefixes = [next(a for a in c["args"] if a.startswith("--parameter=job_prefix::"))
+                    for c in self.job_history_reads()]
+        from pmax_pack.labels import label_value
+        self.assertEqual(prefixes, [f"--parameter=job_prefix::pmax_{label_value(run)}_"
+                                    for run in (POPULATION_RUN_ID, candidate_run)])
+        # Order: the candidate's steps after its ledger read and before the
+        # twin's retention and the anchor block; the anchor's after the
+        # anchor's rebuild and its reporting date, before the restore check.
+        calls = self.calls()
+        at = calls.index
+        # The dry run's ledger read, then the candidate's.
+        [_, ledger] = self.ledger_reads()
+        retention = next(i for i, c in enumerate(calls) if c["command"] == "uv" and "retention" in c["args"])
+        dates = [i for i, c in enumerate(calls) if c["command"] == "bq" and "AS reporting_date" in self.statement(c)]
+        restore = next(i for i, c in enumerate(calls) if c["command"] == "bq" and "AS restored_columns" in self.statement(c))
+        order = [at(twin), at(ledger), at(candidate_snapshot), at(checker), at(self.job_history_reads()[-1]),
+                 retention, dates[0], at(anchor), dates[1], at(anchor_snapshot), at(diff), restore]
+        self.assertEqual(order, sorted(order))
+        self.assertLess(result.stdout.index("PROOF  TWIN  CAPS"), result.stdout.index("PROOF  TWIN  DIFF"))
+        # The snapshots and the checker start no execution and write no ledger row.
+        self.assertEqual(len(self.executes()), 2)
+        self.assertEqual(len(json.loads(self.ledger.read_text())), 2)
+        self.assertFalse([c for c in calls[at(ledger) + 1:] if c["command"] == "bq" and "pmax_ops" in self.statement(c)])
+        self.assert_twin_restored()
+
+    def test_the_diff_with_the_eight_names_passes_and_without_them_fails(self):
+        self.use_active_release()
+        result = self.run_phase()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        proof = self.proof()
+        candidate, anchor = (Path(proof[name]["path"]).parent for name in ("candidate_snapshot", "anchor_snapshot"))
+        script = str(root / "scripts/twin_diff.py")
+        named = subprocess.run([sys.executable, script, "diff", str(candidate), str(anchor), "--tables", *ANCHOR_WRITES],
+                               capture_output=True, text=True)
+        self.assertEqual(named.returncode, 0, named.stdout + named.stderr)
+        self.assertIn("IDENTICAL", named.stdout)
+        unnamed = subprocess.run([sys.executable, script, "diff", str(candidate), str(anchor)],
+                                 capture_output=True, text=True)
+        self.assertEqual(unnamed.returncode, 1, unnamed.stdout + unnamed.stderr)
+        for table in set(PUBLISHED) - set(ANCHOR_WRITES):
+            self.assertRegex(unnamed.stdout, rf"{table}\s+missing in b")
+
+    def test_a_failing_twin_proof_step_fails_the_phase_names_it_and_leaves_the_twin_restored(self):
+        from pmax_pack.ledger import DEFAULT_MAXIMUM_BYTES_BILLED
+        from pmax_pack.runner import load_manifest
+        [step] = [s for s in load_manifest(root / "src/pmax_pack/manifest.yaml").steps if s.name == "build_mart_placement"]
+        cap = step.maximum_bytes_billed or DEFAULT_MAXIMUM_BYTES_BILLED
+        cases = (
+            # Before the anchor block: the twin is in the candidate's shape.
+            ("checker", {}, "the number check of the twin's 14 tables failed (exit 1)", False),
+            # A bill above half the cap: the cap is below twice it, the strict lower bound.
+            ("caps", {"steps": {"build_mart_placement": [{"children": [{"billed": cap // 2 + 1}]}]}},
+             "the caps of the candidate's twin rebuild do not pass: build_mart_placement: cap", False),
+            # Inside the anchor block: the restore runs before the phase ends.
+            ("anchor_changed_cell", {}, "the twin diff of the 8 tables the anchor writes against the candidate's: "
+             "the diff found differences", True),
+            ("anchor_other_run", {}, "the snapshot of the tables the anchor wrote holds tables of another run than "
+             "rebuild-2026-09-18-", True),
+        )
+        for fault, scenario, needle, in_anchor in cases:
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.use_active_release()
+                self.scenario.write_text(json.dumps({"ddl_jobs": True, **scenario}))
+                result = self.run_phase(REHEARSAL_FAULT=fault)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(needle, result.stdout)
+                data = json.loads(self.record().read_text())
+                self.assertIs(data["rehearsal_passed"], False)
+                self.assertIs(data["release_proof_passed"], False)
+                verdict = {"checker": "checker", "caps": "caps"}.get(fault, "diff")
+                self.assertIs(data["proof"][verdict]["passed"], False)
+                if in_anchor:
+                    self.assertIn("anchor rehearsal failed: the twin proof after the anchor's rebuild did not pass: "
+                                  + needle, result.stdout)
+                    self.assertIn(SHAPE_CHECKED, result.stdout)
+                    calls = self.calls()
+                    diffs = [i for i, c in enumerate(calls) if c in self.twin_diff_calls("snapshot")]
+                    restore = [i for i, c in enumerate(calls)
+                               if c["command"] == "bq" and "AS restored_columns" in self.statement(c)]
+                    self.assertEqual(len(restore), 1)
+                    self.assertLess(diffs[-1], restore[0])
+                    if fault == "anchor_other_run":
+                        self.assertIn(ANCHOR_WRITES[-1], result.stdout)
+                else:
+                    self.assertIn("phase 88 stopped: the twin proof after the candidate's rebuild did not pass",
+                                  result.stdout)
+                    self.assertEqual(self.anchor_rebuilds(), [])
+                    self.assertEqual(self.twin_diff_calls("diff"), [])
+                self.assert_twin_restored()
+
+    def test_phase88_finalizes_no_record_whose_snapshot_file_is_not_the_one_it_hashed(self):
+        self.use_active_release()
+        result = self.run_phase(REHEARSAL_FAULT="anchor_snapshot_changed")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("phase 88 release proof is incomplete: the release proof's anchor snapshot file", result.stdout)
+        self.assertIn("is not the one it hashed", result.stdout)
+        self.assertNotIn("phase 88 record: ", result.stdout)
+        data = json.loads(self.record().read_text())
+        self.assertIs(data["rehearsal_passed"], False)
+        self.assertIs(data["release_proof_passed"], False)
+        self.assertFalse(self.record().with_suffix(".tmp").exists())
+
+    def test_phase88_takes_the_population_run_from_this_launchs_exports_only(self):
+        entries = json.loads(self.evidence.read_text())
+        earlier = dict(entries["entries"][0], run_id="run-2026-09-17-20260917-000000000000-l75-owner")
+        cases = (
+            ({"POPULATION_RUN_ID": ""}, None,
+             "POPULATION_RUN_ID, POPULATION_T and POPULATION_TABLE_ROWS are not set; phase 75 of this launch exports them"),
+            ({"POPULATION_T": "2026-09-18T07:00:00.000000Z"}, None, "names the t '2026-09-18T06:00:00.000000Z', not this launch's"),
+            ({}, earlier, "names the run_id 'run-2026-09-17-"),
+            ({"POPULATION_TABLE_ROWS": POPULATION_ROWS.replace(":10", ":11", 1)}, None, "names the table_rows"),
+        )
+        for env, last, needle in cases:
+            with self.subTest(env=env, last=bool(last)):
+                self.setUp()
+                self.use_active_release()
+                if last:
+                    self.evidence.write_text(json.dumps({**entries, "entries": [*entries["entries"], last]}))
+                result = self.run_phase(**env)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(needle, result.stdout)
+                self.assertEqual(self.twin_diff_calls("snapshot"), [])
+                self.assertEqual(self.checker_calls(), [])
+                self.assertEqual(self.anchor_rebuilds(), [])
+                self.assertIs(json.loads(self.record().read_text())["release_proof_passed"], False)
+
+    def test_a_ddl_step_that_ran_no_job_in_the_twin_rebuild_is_read_in_the_twin(self):
+        for differs in ((), ("mart_placement",)):
+            with self.subTest(layout_differs=differs):
+                self.setUp()
+                self.use_active_release()
+                self.scenario.write_text(json.dumps({"layout_differs": list(differs)}))
+                result = self.run_phase()
+                shows = [c for c in self.calls() if c["command"] == "bq" and c["args"][:1] == ["show"]]
+                self.assertTrue(shows)
+                for call in shows:
+                    self.assertRegex(call["args"][-1], r"^test-pmax-project:pmax_(marts|reporting)_verify\.")
+                    self.assertIn("--location=us-east4", call["args"])
+                    self.assertEqual(call["impersonation"], "")
+                if differs:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("mart_placement: test-pmax-project.pmax_marts_verify.mart_placement exists with "
+                                  "another layout than the manifest's", result.stdout)
+                    self.assertEqual(self.anchor_rebuilds(), [])
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    steps = self.proof()["caps"]["steps"]
+                    self.assertEqual(steps["mart_placement"], {"class": "ran no job", "measured": None, "passed": True})
+
+    def test_a_first_install_records_the_release_proof_as_not_applicable(self):
+        self.anchor_file.unlink(); self.pointer.unlink()
+        result = self.run_phase(UPGRADE="0", PMAX_ANCHOR_CHECKOUT="", PMAX_ANCHOR_CONFIG="", POPULATION_RUN_ID="",
+                                POPULATION_T="", POPULATION_TABLE_ROWS="")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        data = json.loads(self.record().read_text())
+        self.assertEqual(data["proof"], {"status": "not applicable: no previous image"})
+        self.assertIsNone(data["release_proof_passed"])
+        self.assertIsNone(data["twin_diff_passed"])
+        self.assertEqual((self.twin_diff_calls("snapshot"), self.checker_calls(), self.job_history_reads()), ([], [], []))
+        from pmax_pack.retention import check_rehearsal_record
+        gate = dict(digest="test-image@sha256:test", verify_dataset="pmax_marts_verify", confirmed="91",
+                    run_day="2026-09-18")
+        check_rehearsal_record(self.record(), anchor_required=False, **gate)
+        [printed] = re.findall(r"^phase 88 record: .* \(sha256 ([0-9a-f]{64})\)$", result.stdout, re.M)
+        check_rehearsal_record(self.record(), anchor_required=False, record_sha256=printed, **gate)
+        with self.assertRaisesRegex(ValueError, "applicability mismatch"):
+            check_rehearsal_record(self.record(), anchor_required=True, **gate)
+
+    def test_plan_prints_the_twin_proof_in_its_places(self):
+        self.use_active_release()
+        result = self.run_phase(PLAN="1", PMAX_ANCHOR_CHECKOUT="", PMAX_ANCHOR_CONFIG="")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        text = result.stdout.replace("\\", "")
+        marks = ["--parameter=run_tag::c88-plan-attempt", "twin_diff.py snapshot", "number_check.py",
+                 "INFORMATION_SCHEMA.JOBS", "PLAN  TWIN  write the proof", "pmax-pack rebuild",
+                 "twin_diff.py snapshot", "twin_diff.py diff", "AS restored_columns"]
+        found, start = [], 0
+        for mark in marks:
+            start = text.index(mark, start) + 1
+            found.append(start)
+        self.assertEqual(found, sorted(found))
+        self.assertIn("--twin --location us-east4 --as-of 2026-09-18 --raw-as-of '<POPULATION_T>'", text)
+        self.assertFalse(self.record().exists())
+        self.assertFalse(self.twin_diff_calls("snapshot") or self.checker_calls())
+
+    def test_v220_anchor_rollback_of_the_pair_in_force_refills_nothing(self):
+        # v2.3.0 over v2.2.0 retires no table and adds no marts column: zero
+        # refill tables, zero build_stg_entities_* steps, an empty refill list
+        # and a twin check without a list, and the anchor still rebuilds.
+        self.use_active_release()
+        result = self.run_phase()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count(self.NO_REFILL_LINE), 1)
+        data = json.loads(self.record().read_text())
+        for field in ("rehearsal_passed", "anchor_rebuild_passed", "twin_restored"):
+            self.assertIs(data[field], True)
+        self.assertEqual((data["anchor_release"], data["candidate_release"]), ("v2.2.0", "v2.3.0"))
+        self.assertEqual((data["refill_tables"], data["anchor_refill_days"]), ([], []))
+        calls = self.calls()
+        self.assertEqual(self.refill_calls(), [])
+        self.assertFalse([a for c in calls for a in c["args"] if "stg_entities" in a])
+        statements = [self.statement(c) for c in calls if c["command"] == "bq"]
+        self.assertFalse([sql for sql in statements if "stg_entities" in sql or "COLUMN" in sql])
+        [check] = [sql for sql in statements if "AS restored_columns" in sql]
+        self.assertEqual(check.strip(), "SELECT 0 AS restored_columns, 0 AS retired_tables")
+        # The history check reads the empty list the declaration prints.
+        [history] = [c["args"] for c in calls if c["command"] == "uv" and "--check-history" in c["args"]]
+        self.assertEqual(history[history.index("--declared") + 1], "[]")
+        self.assertEqual(len(self.anchor_rebuilds()), 1)
+        self.assert_twin_restored()
+
+    def test_v220_anchor_rollback_of_the_pair_in_force_plans_a_twin_check_without_a_list(self):
+        self.use_active_release()
+        result = self.run_phase(PLAN="1", PMAX_ANCHOR_CHECKOUT="", PMAX_ANCHOR_CONFIG="")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count(self.NO_REFILL_LINE), 1)
+        printed = result.stdout.replace("\\", "")
+        self.assertEqual(printed.count("SELECT 0 AS restored_columns, 0 AS retired_tables"), 1)
+        for step in ("COLUMN", "stg_entities", "AS refillable_missing", "--target twin"):
+            self.assertNotIn(step, printed)
+        self.assertIn("pmax-pack rebuild", printed)
+        self.assertFalse(self.record().exists())
+
+    def v220_checkout(self):
+        """The source of v2.2.0, the live release this one rolls back to, as
+        an anchor product root: its code, project file and lock from the
+        commit it was built from, out of this clone with git archive (no
+        network). Its records are not taken."""
+        # Only a repository without the source repository's history (the
+        # public export) may lack the commit; anywhere else the case runs, and
+        # an absent commit, a git error or a failed archive fails it.
+        if not commit_present(root, V220_COMMIT):
+            self.skipTest("the v2.2.0 commit is not in this clone")
+        source = archive(root, V220_COMMIT, ["src", "pyproject.toml", "uv.lock"])
+        import io
+        import tarfile
+        checkout = self.work / "v2.2.0"
+        with tarfile.open(fileobj=io.BytesIO(source)) as handle:
+            handle.extractall(checkout, filter="data")
+        return checkout
+
+    def test_the_v220_source_as_anchor_checkout_rehearses_the_pair_in_force(self):
+        # The anchor checkout is the real v2.2.0 source, not a stand-in. Its
+        # own code runs where phase 88 runs it locally: its config parser
+        # (deploy/lib/anchor_config.py) and its manifest and runner (the
+        # history check). Its rebuild needs BigQuery, so that one command is
+        # the uv shim's, as in every case here; the shim records the twin
+        # tables it ran against.
+        self.use_active_release()
+        anchor = self.v220_checkout()
+        self.env.update(PMAX_ANCHOR_CHECKOUT=str(anchor), REHEARSAL_ANCHOR=str(anchor))
+        steps = yaml.safe_load((anchor / "src/pmax_pack/manifest.yaml").read_text())["steps"]
+        self.assertGreater(len(steps), 10)
+        self.assertEqual([step["name"] for step in steps if step["name"].startswith("build_stg_entities_")], [])
+        # The candidate's twin rebuild leaves the marts tables this release adds in the twin.
+        added = {table: ["snapshot_date"] for role, table in rollback_release.ADDED_TABLES if role == "marts"}
+        self.assertTrue(added)
+        candidate = {**CANDIDATE_COLUMNS, **added}
+        self.candidate_schema.write_text(json.dumps(candidate))
+        result = self.run_phase()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count(self.NO_REFILL_LINE), 1)
+        calls = self.calls()
+        # The history check imported the anchor's own runner from the checkout.
+        [history] = [c["args"] for c in calls if c["command"] == "uv" and "--check-history" in c["args"]]
+        self.assertEqual(Path(history[history.index("--checkout") + 1]), anchor.resolve())
+        self.assertEqual(history[history.index("--declared") + 1], "[]")
+        self.assertEqual(self.refill_calls(), [])
+        [check] = [self.statement(c) for c in calls if c["command"] == "bq" and "AS restored_columns" in self.statement(c)]
+        self.assertEqual(check.strip(), "SELECT 0 AS restored_columns, 0 AS retired_tables")
+        # The anchor's rebuild ran from the checkout, after the candidate's
+        # rebuild, against a twin that held the added tables.
+        [rebuild] = self.anchor_rebuilds()
+        self.assertEqual(Path(rebuild["args"][2]), anchor.resolve())
+        executes = [i for i, c in enumerate(calls) if c["args"][:3] == ["run", "jobs", "execute"]
+                    and "--dry-run" not in " ".join(c["args"])]
+        self.assertLess(executes[-1], calls.index(rebuild))
+        saw = json.loads((self.work / "anchor-saw-tables.json").read_text())
+        self.assertLessEqual(set(added), set(saw))
+        self.assertEqual(self.twin(), candidate)
+        data = json.loads(self.record().read_text())
+        for field in ("rehearsal_passed", "anchor_rebuild_passed", "twin_restored"):
+            self.assertIs(data[field], True)
+        self.assertEqual((data["anchor_release"], data["candidate_release"]), ("v2.2.0", "v2.3.0"))
+        self.assertEqual((data["refill_tables"], data["anchor_refill_days"]), ([], []))
+        self.assertEqual(data["anchor_digest"], ANCHOR_DIGEST)
+        self.assertEqual(data["anchor_hard_failures"], 0)
+
     def test_a_anchor_file_missing_or_naming_another_digest_refuses_before_mutation(self):
         for case in ("missing", "other_pointer", "other_anchor", "no_pointer"):
             with self.subTest(case=case):
@@ -715,7 +961,7 @@ raise SystemExit("unexpected command")
                 result = self.run_phase(REHEARSAL_FAULT=fault)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(needle, result.stdout)
-                self.assertIn("twin restored", result.stdout)
+                self.assertIn(RESTORED, result.stdout)
                 self.assertIs(json.loads(self.record().read_text())["rehearsal_passed"], False)
                 self.assert_twin_restored()
 
@@ -786,7 +1032,7 @@ raise SystemExit("unexpected command")
                 result = self.run_phase(REHEARSAL_FAULT=fault)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("BigQuery error in query operation: " + needle, result.stdout)
-                self.assertIn("twin restored", result.stdout)
+                self.assertIn(RESTORED, result.stdout)
                 self.assertEqual(self.anchor_rebuilds(), [])
                 self.assert_twin_restored()
 
@@ -794,7 +1040,7 @@ raise SystemExit("unexpected command")
         result = self.run_phase(REHEARSAL_FAULT="days_malformed")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("the twin snapshot-day read failed", result.stdout)
-        self.assertIn("twin restored", result.stdout)
+        self.assertIn(RESTORED, result.stdout)
         self.assert_twin_restored()
 
     def test_e_an_interrupt_during_the_anchor_block_restores_the_twin(self):
@@ -803,9 +1049,195 @@ raise SystemExit("unexpected command")
                 self.setUp()
                 result = self.run_phase(REHEARSAL_FAULT=fault)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn(f"anchor rehearsal interrupted by SIG{signal_name}; twin restored", result.stdout)
+                self.assertIn(f"anchor rehearsal interrupted by SIG{signal_name}; {RESTORED}", result.stdout)
                 self.assertIs(json.loads(self.record().read_text())["rehearsal_passed"], False)
                 self.assert_twin_restored()
+
+    def restores_after_the_anchor(self):
+        """The twin restores sent after the anchor's rebuild (or after its
+        place in the order when it did not run), each a re-add of the columns."""
+        calls = self.calls()
+        start = next((i for i, c in enumerate(calls) if c["command"] == "bq"
+                      and "DROP COLUMN IF EXISTS" in self.statement(c)), len(calls))
+        return [c for c in calls[start:] if c["command"] == "bq" and "ADD COLUMN IF NOT EXISTS" in self.statement(c)]
+
+    def test_e_a_die_inside_the_anchor_block_restores_the_twin_once(self):
+        self.mutate("  # Step 6: the anchor republished the reporting date the twin held.\n",
+                    '  die "injected helper failure"\n  # Step 6: the anchor republished the reporting date the twin held.\n')
+        result = self.run_phase()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("injected helper failure", result.stdout)
+        self.assertNotIn("no rows restored", result.stdout)
+        self.assertEqual(len(self.restores_after_the_anchor()), 1)
+        self.assertIs(json.loads(self.record().read_text())["rehearsal_passed"], False)
+        self.assert_twin_restored()
+
+    def test_e_a_die_before_the_restore_is_armed_restores_nothing(self):
+        self.mutate('  ANCHOR_SQL_DIR="$WORK_DIR/rehearsal-anchor-refill-sql"\n',
+                    '  die "injected early failure"\n')
+        result = self.run_phase()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("injected early failure", result.stdout)
+        self.assertEqual(self.restores_after_the_anchor(), [])
+        self.assertFalse(any("AS restored_columns" in self.statement(c) for c in self.calls() if c["command"] == "bq"))
+
+    def test_e_a_signal_during_the_normal_restore_neither_repeats_nor_cuts_it(self):
+        self.mutate("restore_twin() {\n", 'restore_twin() {\n  kill -INT "$REHEARSAL_PHASE_PID"\n')
+        self.mutate("  # Back into the candidate's shape, always.",
+                    '  anchor_step_failed "injected anchor failure"\n  # Back into the candidate\'s shape, always.')
+        result = self.run_phase()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("anchor rehearsal failed: injected anchor failure; " + RESTORED, result.stdout)
+        self.assertNotIn("interrupted", result.stdout)
+        self.assertEqual(len(self.restores_after_the_anchor()), 1)
+        self.assert_twin_restored()
+
+    def test_e_a_second_signal_during_an_interrupts_restore_is_ignored(self):
+        self.mutate("restore_twin() {\n", 'restore_twin() {\n  kill -TERM "$REHEARSAL_PHASE_PID"\n')
+        result = self.run_phase(REHEARSAL_FAULT="interrupt_int")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("anchor rehearsal interrupted by SIGINT; " + RESTORED, result.stdout)
+        self.assertEqual(len(self.restores_after_the_anchor()), 1)
+        self.assert_twin_restored()
+
+    def test_e_an_anchor_failure_and_a_failed_restore_report_both(self):
+        scratch = self.work / "scratch"
+        scratch.mkdir()
+        # A cleanup registered before the phase, as deploy.sh registers the
+        # removal of its work directory.
+        self.mutate("REHEARSAL_KEY=", "register_exit_cleanup 'rm -rf \"$WORK_DIR/scratch\"'\nREHEARSAL_KEY=")
+        self.mutate("  # Back into the candidate's shape, always.",
+                    '  anchor_step_failed "injected anchor failure"\n  # Back into the candidate\'s shape, always.')
+        result = self.run_phase(REHEARSAL_FAULT="restore")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("anchor rehearsal failed: injected anchor failure; twin restore failed", result.stdout)
+        self.assertNotIn("no rows restored", result.stdout)
+        self.assertEqual(len(self.restores_after_the_anchor()), 1)
+        self.assertIs(json.loads(self.record().read_text())["rehearsal_passed"], False)
+        self.assertFalse(scratch.exists())
+
+    SHELLS = [shell for shell in ("bash", "/bin/bash") if shell == "bash" or Path(shell).exists()]
+
+    def run_phase_until_the_reader_leaves(self, shell):
+        """Phase 88 with both streams on one pipe whose reader closes it when
+        the phase reaches its GATE line; the phase goes on only once the pipe
+        is closed, so its next write meets a closed output."""
+        gate = self.work / "gate"
+        os.mkfifo(gate)
+        process = subprocess.Popen([shell, "-c", self.PHASE_SCRIPT, "bash", str(self.functions), str(self.phase)],
+                                   env={**self.env, "REHEARSAL_GATE": str(gate)}, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        seen = []
+        for line in process.stdout:
+            seen.append(line)
+            if line == b"GATE\n":
+                break
+        process.stdout.close()
+        with open(gate, "w") as opened:
+            opened.write("go\n")
+        return process.wait(timeout=600), b"".join(seen).decode()
+
+    def test_e_a_closed_output_still_restores_the_twin_and_runs_the_cleanups(self):
+        for shell in self.SHELLS:
+            for armed in (True, False):
+                with self.subTest(shell=shell, armed=armed):
+                    self.setUp()
+                    scratch = self.work / "scratch"
+                    scratch.mkdir()
+                    self.mutate("REHEARSAL_KEY=", "register_exit_cleanup 'rm -rf \"$WORK_DIR/scratch\"'\nREHEARSAL_KEY=")
+                    gate = 'echo GATE; read -r _ <"$REHEARSAL_GATE"; echo "pass output after the reader left"\n'
+                    if armed:
+                        # After the twin's columns were dropped, so only the restore puts them back.
+                        self.mutate("  # Step 1: the reporting date the twin holds",
+                                    "  " + gate + "  # Step 1: the reporting date the twin holds")
+                    else:
+                        self.mutate('  ANCHOR_SQL_DIR="$WORK_DIR/rehearsal-anchor-refill-sql"\n',
+                                    "  " + gate + '  ANCHOR_SQL_DIR="$WORK_DIR/rehearsal-anchor-refill-sql"\n')
+                    status, seen = self.run_phase_until_the_reader_leaves(shell)
+                    self.assertEqual(status, 141, seen)
+                    self.assertFalse(scratch.exists(), seen)
+                    self.assertEqual(len(self.restores_after_the_anchor()), 1 if armed else 0)
+                    self.assert_twin_restored()
+
+    def test_e_a_restore_log_that_cannot_be_opened_still_restores(self):
+        for shell in self.SHELLS:
+            with self.subTest(shell=shell):
+                self.setUp()
+                self.mutate("  # Back into the candidate's shape, always.",
+                            '  mkdir -p "$WORK_DIR/twin-restore.log"\n  # Back into the candidate\'s shape, always.')
+                result = self.run_phase(shell)
+                self.assertEqual(result.returncode, 0, result.stdout[-3000:])
+                self.assertEqual(len(self.restores_after_the_anchor()), 1)
+                self.assert_twin_restored()
+                self.assertTrue((self.work / "twin-restore.log").is_dir())
+
+    def test_e_after_the_normal_restore_hangup_and_a_closed_output_end_the_pass_again(self):
+        for shell in self.SHELLS:
+            with self.subTest(shell=shell):
+                self.setUp()
+                self.mutate('  [[ "$PLAN" -eq 1 ]] || trap - INT TERM\n',
+                            '  [[ "$PLAN" -eq 1 ]] || trap - INT TERM\n'
+                            '  trap -p PIPE >"$WORK_DIR/pipe-handler"\n'
+                            '  kill -HUP "$REHEARSAL_PHASE_PID"\n'
+                            '  echo ran >"$WORK_DIR/after-hangup"\n')
+                result = self.run_phase(shell)
+                self.assertNotEqual(result.returncode, 0, result.stdout[-3000:])
+                self.assertFalse((self.work / "after-hangup").exists())
+                self.assertEqual((self.work / "pipe-handler").read_text(), "trap -- 'exit 141' SIGPIPE\n")
+                self.assertEqual(len(self.restores_after_the_anchor()), 1)
+                self.assert_twin_restored()
+
+    def test_e_an_interrupt_whose_restore_fails_names_the_signal(self):
+        attempts = self.work / "restore-attempts"
+        self.mutate("restore_twin() {\n", 'restore_twin() {\n  echo attempt >>"$WORK_DIR/restore-attempts"\n  return 1\n')
+        result = self.run_phase(REHEARSAL_FAULT="interrupt_term")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("anchor rehearsal interrupted by SIGTERM; twin restore failed", result.stdout)
+        self.assertNotIn("no rows restored", result.stdout)
+        self.assertEqual(attempts.read_text().splitlines(), ["attempt"])
+
+    @staticmethod
+    def timing(output):
+        """The TIMING lines as (name, result), checking each line's form."""
+        lines = []
+        for line in output.splitlines():
+            if not line.startswith("TIMING "):
+                continue
+            match = re.fullmatch(r"TIMING (\S+) start=(\S+Z) end=(\S+Z) seconds=(\d+) result=(ok|failed)", line)
+            assert match, line
+            assert match[2] <= match[3], line
+            lines.append((match[1], match[5]))
+        return lines
+
+    def test_timing_lines_name_every_step_of_phase_88_in_order(self):
+        result = self.run_phase()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.timing(result.stdout), [
+            ("88-rehearsal/live-marts-dry-run", "ok"), ("88-rehearsal/twin-rebuild", "ok"),
+            ("88-rehearsal/twin-retention", "ok"), ("88-rehearsal/anchor-rebuild", "ok"),
+            ("88-rehearsal/twin-restore", "ok"), ("88-rehearsal/anchor-block", "ok"),
+            ("88-rehearsal/looker-probes", "ok")])
+
+    def test_timing_lines_of_a_failed_anchor_rebuild_and_a_restore_that_passed(self):
+        result = self.run_phase(REHEARSAL_FAULT="anchor_exit")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.timing(result.stdout)[-3:], [
+            ("88-rehearsal/anchor-rebuild", "failed"), ("88-rehearsal/twin-restore", "ok"),
+            ("88-rehearsal/anchor-block", "failed")])
+
+    def test_timing_lines_of_a_die_after_the_anchor_rebuild(self):
+        self.mutate("  # Step 6: the anchor republished the reporting date the twin held.\n",
+                    '  die "injected helper failure"\n  # Step 6: the anchor republished the reporting date the twin held.\n')
+        result = self.run_phase()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.timing(result.stdout)[-3:], [
+            ("88-rehearsal/anchor-rebuild", "ok"), ("88-rehearsal/anchor-block", "failed"),
+            ("88-rehearsal/twin-restore", "ok")])
+
+    def test_plan_mode_prints_no_timing_line(self):
+        result = self.run_phase(PLAN="1", PMAX_ANCHOR_CHECKOUT="", PMAX_ANCHOR_CONFIG="")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("TIMING", result.stdout)
 
     def test_e_a_rerun_from_a_twin_left_half_way_passes(self):
         # An interrupted earlier attempt: added columns dropped, all nineteen
@@ -907,7 +1339,8 @@ raise SystemExit("unexpected command")
         result = self.run_phase()
         calls = self.calls()
         renders = [c["args"] for c in calls if c["command"] == "uv"
-                   and any(a.endswith("/entity_staging_refill.py") for a in c["args"])]
+                   and any(a.endswith("/entity_staging_refill.py") for a in c["args"])
+                   and "--check-history" not in c["args"]]
         self.assertEqual(len(renders), 1, result.stdout)
         self.assertEqual(renders[0][renders[0].index("--target") + 1], "twin")
         for call in calls:
@@ -1013,12 +1446,10 @@ def load_config(path, run_date=None):
     def test_v210_config_parser_fits_the_twin_contract(self):
         """The live release's own parser (v2.1.0, commit 202c0eaf5) reads the
         candidate's config and names the same twins, so its rebuild stays on them."""
-        source = subprocess.run(
-            ["git", "show", "202c0eaf5f6870063c7fd6707f5655e3baff42f6:products/pmax-performance-pack/src/pmax_pack/config.py"],
-            cwd=Path(sys.argv[1]), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if source.returncode:
+        if not commit_present(Path(sys.argv[1]), V210_COMMIT):
             self.skipTest("the v2.1.0 commit is not in this clone")
-        (self.anchor / "src/pmax_pack/config.py").write_text(source.stdout)
+        source = show(Path(sys.argv[1]), V210_COMMIT + ":products/pmax-performance-pack/src/pmax_pack/config.py")
+        (self.anchor / "src/pmax_pack/config.py").write_text(source)
         result = self.run_phase()
         self.assertEqual(result.returncode, 0, result.stdout)
         record = json.loads(self.record().read_text())
@@ -1299,7 +1730,9 @@ def load_config(path, run_date=None):
         for word in ("retention", "--apply", "DROP", "ADD", "TABLE_OPTIONS", "--target-dataset", "rev-parse",
                      "containers[0].image", "--target twin", "pmax-pack rebuild", "storage cat",
                      "AS reporting_date", "AS snapshot_days", "AS refillable_missing", "AS restored_columns",
-                     "--exact", "--no-env-file", "PMAX_RUN_ID=a88-plan-attempt"):
+                     "--exact", "--no-env-file", "PMAX_RUN_ID=a88-plan-attempt",
+                     "--update-env-vars=PMAX_RUN_ID=d88-plan-attempt", "--update-env-vars=PMAX_RUN_ID=c88-plan-attempt",
+                     "--parameter=run_tag::c88-plan-attempt", "pmax_ops.runs"):
             self.assertIn(word, result.stdout)
         self.assertNotIn("--target live", result.stdout)
         self.assertNotIn("rollback-refill-entity-staging", result.stdout)
@@ -1317,6 +1750,148 @@ def load_config(path, run_date=None):
             self.assertEqual(call["command"], "uv")
             self.assertNotIn("pmax-pack", call["args"])
 
+    NO_REFILL_LINE = ("anchor rehearsal: this release declares no refill table; "
+                      "rollback steps 2 to 4 (refill days, refill, refill check) left out")
+
+    def refill_calls(self):
+        """The calls of rollback steps 2 to 4: the day list, the renderer,
+        the anchor's DDL and refill statements, and the refill check."""
+        calls = []
+        for call in self.calls():
+            if call["command"] == "bq":
+                sql = self.statement(call)
+                if any(word in sql for word in ("AS snapshot_days", "AS refillable_missing", "DELETE FROM",
+                                                "CREATE TABLE IF NOT EXISTS")):
+                    calls.append(call)
+            elif (call["command"] == "uv" and any(a.endswith("/entity_staging_refill.py") for a in call["args"])
+                    and "--check-history" not in call["args"]):
+                calls.append(call)
+        return calls
+
+    def test_a_release_without_refill_tables_leaves_the_refill_steps_out(self):
+        self.declare_refill_tables()
+        result = self.run_phase()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count(self.NO_REFILL_LINE), 1)
+        self.assertEqual(self.refill_calls(), [])
+        self.assertEqual(len(self.anchor_rebuilds()), 1)
+        self.assertIn("looker retries=0", result.stdout)
+        data = json.loads(self.record().read_text())
+        self.assertIs(data["rehearsal_passed"], True)
+        self.assertIs(data["anchor_rebuild_passed"], True)
+        self.assertEqual((data["refill_tables"], data["anchor_refill_days"]), ([], []))
+        self.assert_twin_restored()
+
+    def test_a_release_without_refill_tables_plans_no_refill_step(self):
+        self.declare_refill_tables()
+        result = self.run_phase(PLAN="1", PMAX_ANCHOR_CHECKOUT="", PMAX_ANCHOR_CONFIG="")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.count(self.NO_REFILL_LINE), 1)
+        printed = result.stdout.replace("\\", "")
+        for step in ("AS snapshot_days", "AS refillable_missing", "--target twin", "stg_entities refill"):
+            self.assertNotIn(step, printed)
+        self.assertIn("pmax-pack rebuild", printed)
+        self.assertFalse(self.record().exists())
+
+    def test_an_unreadable_refill_list_ends_the_phase_before_any_twin_write(self):
+        printed = "        print(json.dumps(refill_tables()))"
+        failures = {"exit": (printed, "        raise SystemExit(3)"),
+                    "foreign word": (printed, '        print(\'["stg_entities_campaign", "entities_asset"]\')'),
+                    "multi-line": (printed, "        print(json.dumps(refill_tables(), indent=1))"),
+                    "one per line": (printed, '        print("\\n".join(json.dumps([t]) for t in refill_tables()))'),
+                    "blank first line": (printed, "        print()\n" + printed),
+                    "missing output": (printed, "        pass"),
+                    "a name twice": (printed, "        print(json.dumps(refill_tables() + refill_tables()[:1]))"),
+                    "misspelled role": ('"mart_campaign_truth": "rewrite",', '"mart_campaign_truth": "rewite",')}
+        for name, (old, new) in failures.items():
+            with self.subTest(name):
+                self.log.unlink(missing_ok=True)
+                shutil.rmtree(self.work / "release", ignore_errors=True)
+                self.record().unlink(missing_ok=True)
+                self.use_release_library(lambda source: source.replace(old, new))
+                result = self.run_phase()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                # The misspelled role stops the first read of the declaration.
+                self.assertIn("the role 'rewite', not refill or rewrite" if name == "misspelled role"
+                              else "refill tables", result.stdout)
+                self.assertNotIn(self.NO_REFILL_LINE, result.stdout)
+                self.assertIs(json.loads(self.record().read_text())["rehearsal_passed"], False)
+                self.assertEqual([c for c in self.calls() if c["command"] == "bq"], [])
+                self.assertFalse(any(c["args"][:3] == ["run", "jobs", "execute"] for c in self.calls()))
+
+    def test_a_printed_refill_list_other_than_the_declaration_ends_the_phase_before_any_twin_write(self):
+        # Only the printed answer changes; the declaration still holds the nine tables.
+        printed = "        print(json.dumps(refill_tables()))"
+        for name, answer in (("empty", "[]"), ("one table", '["stg_entities_campaign"]')):
+            with self.subTest(name):
+                self.log.unlink(missing_ok=True)
+                shutil.rmtree(self.work / "release", ignore_errors=True)
+                self.record().unlink(missing_ok=True)
+                self.use_release_library(lambda source: source.replace(printed, f"        print({answer!r})"))
+                result = self.run_phase()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("the refill list handed over is not the one this release declares", result.stdout)
+                self.assertNotIn(self.NO_REFILL_LINE, result.stdout)
+                self.assertIs(json.loads(self.record().read_text())["rehearsal_passed"], False)
+                self.assertEqual([c for c in self.calls() if c["command"] == "bq"], [])
+
+    def test_the_evidence_refuses_refill_tables_other_than_the_declared_ones(self):
+        # A list lost between the check and the evidence: the evidence reads the declaration again.
+        self.mutate('ANCHOR_RELEASES="$(', 'ANCHOR_REFILL_TABLES=()\nANCHOR_RELEASES="$(')
+        result = self.run_phase()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("phase 88 refill tables are not the ones this release declares", result.stdout)
+        self.assertIs(json.loads(self.record().read_text())["rehearsal_passed"], False)
+
+    def test_an_anchor_history_table_the_release_does_not_declare_ends_the_phase(self):
+        # Ten history builds in the anchor, nine declared; then none declared.
+        for name, change in (("tenth build", lambda: self.anchor_builds(*REFILL, "stg_entities_extra")),
+                             ("none declared", lambda: (self.declare_refill_tables(), self.anchor_builds(*REFILL)))):
+            with self.subTest(name):
+                self.log.unlink(missing_ok=True)
+                shutil.rmtree(self.work / "release", ignore_errors=True)
+                self.record().unlink(missing_ok=True)
+                change()
+                result = self.run_phase()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("the anchor builds history this release does not declare for refill", result.stdout)
+                self.assertNotIn(self.NO_REFILL_LINE, result.stdout)
+                self.assertIs(json.loads(self.record().read_text())["rehearsal_passed"], False)
+                self.assertEqual([c for c in self.calls() if c["command"] == "bq"], [])
+                self.assertFalse(any(c["args"][:3] == ["run", "jobs", "execute"] for c in self.calls()))
+
+    def test_the_declared_refill_tables_are_recorded(self):
+        result = self.run_phase()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn(self.NO_REFILL_LINE, result.stdout)
+        data = json.loads(self.record().read_text())
+        self.assertEqual(data["refill_tables"], REFILL)
+        self.assertEqual(data["anchor_refill_days"], ["2026-09-16", "2026-09-18"])
+
+    def test_a_release_with_two_refill_tables_refills_and_checks_only_those(self):
+        tables = ["stg_entities_campaign", "stg_entities_asset"]
+        self.declare_refill_tables(*tables)
+        result = self.run_phase()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        data = json.loads(self.record().read_text())
+        self.assertEqual(data["refill_tables"], tables)
+        statements = [self.statement(c) for c in self.calls() if c["command"] == "bq"]
+        refilled = {table for sql in statements
+                    for table in re.findall(r"DELETE FROM `test-pmax-project\.pmax_marts_verify\.(\w+)`", sql)}
+        self.assertEqual(refilled, set(tables))
+        [check] = [sql for sql in statements if "AS refillable_missing" in sql]
+        self.assertEqual(set(re.findall(r"`test-pmax-project\.pmax_raw\.(\w+)`", check)),
+                         {"entities_campaign", "entities_asset", "entities_customer"})
+        self.assert_twin_restored()
+
+    def test_a_first_install_records_no_refill_fields(self):
+        self.anchor_file.unlink(); self.pointer.unlink()
+        result = self.run_phase(UPGRADE="0", PMAX_ANCHOR_CHECKOUT="", PMAX_ANCHOR_CONFIG="")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        data = json.loads(self.record().read_text())
+        self.assertNotIn("refill_tables", data)
+        self.assertNotIn("anchor_refill_days", data)
+
     def test_unknown_gcloud_leaf_is_rejected(self):
         result = subprocess.run([str(self.bin / "gcloud"), "madeup", "leaf"], env=self.env, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0); self.assertIn("unsupported gcloud leaf", result.stderr)
@@ -1328,43 +1903,143 @@ def load_config(path, run_date=None):
                          {"PATH": "/bin", "PMAX_TEST_KEEP": "kept", "HOME": "/home"})
         self.assertNotIn("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT", inherited_environment())
 
+# The skips a run may have, by case: what a clone without the rollback anchor's
+# record, or without this repository's history (the public export and its CI),
+# cannot check. Any other skipped case or subtest fails.
+RECORDED_ANCHOR_SKIPS = (
+    "recorded rollback anchor is unavailable",
+    "recorded rollback anchor commit is unavailable in this repository",
+    "the recorded anchor predates the reporting twin; refusal checked",
+)
+KNOWN_SKIPS = {
+    "test_anchor_keeps_legacy_default_cohort_days": RECORDED_ANCHOR_SKIPS,
+    "test_recorded_anchor_fields_define_the_uncovered_days": RECORDED_ANCHOR_SKIPS,
+    "test_v210_config_parser_fits_the_twin_contract": ("the v2.1.0 commit is not in this clone",),
+    "test_the_v220_source_as_anchor_checkout_rehearses_the_pair_in_force": ("the v2.2.0 commit is not in this clone",),
+}
+
+
+def check_known_skips():
+    """Exit before any case runs when KNOWN_SKIPS names no case of the harness
+    or gives a case anything but a tuple of reasons."""
+    cases = set(unittest.TestLoader().getTestCaseNames(RehearsalTests))
+    for name, reasons in KNOWN_SKIPS.items():
+        if name not in cases:
+            sys.exit(f"KNOWN_SKIPS names no case: {name}")
+        if not isinstance(reasons, tuple) or not reasons or not all(isinstance(r, str) and r for r in reasons):
+            sys.exit(f"KNOWN_SKIPS[{name!r}] must be a tuple of reasons")
+
+
+def unexpected_skips(skips):
+    """The skips, as (case, reason) pairs, that KNOWN_SKIPS does not list."""
+    return [f"{name}: {reason}" for name, reason in skips if reason not in KNOWN_SKIPS.get(name, ())]
+
+
+def run_here(names):
+    """Run the named cases, or all, in this process. Exits 1 on a skip that
+    KNOWN_SKIPS does not list, which unittest itself counts as a success.
+    With REHEARSAL_SKIPS set it writes the number and names of the cases it
+    ran and every skip, by case and reason, to that file for the parent to
+    check."""
+    class StartedResult(unittest.TextTestResult):
+        """Keeps the name of every case it starts, for the skip report."""
+        def startTest(self, test):
+            super().startTest(test)
+            self.__dict__.setdefault("names", []).append(test._testMethodName)
+
+    runner = unittest.TextTestRunner(verbosity=2, resultclass=StartedResult)
+    result = unittest.main(argv=[sys.argv[0], *names], testRunner=runner, exit=False).result
+    # A skipped subtest reports itself; its case holds the name.
+    skips = [(getattr(getattr(test, "test_case", test), "_testMethodName", str(test)), reason)
+             for test, reason in result.skipped]
+    report = os.environ.get("REHEARSAL_SKIPS")
+    if report:
+        Path(report).write_text(json.dumps({"ran": result.testsRun, "cases": getattr(result, "names", []), "skips": [
+            {"case": name, "reason": reason} for name, reason in skips]}), encoding="utf-8")
+    unexpected = unexpected_skips(skips)
+    if unexpected:
+        print("FAILED (unexpected skips: " + "; ".join(unexpected) + ")", file=sys.stderr)
+    sys.exit(0 if result.wasSuccessful() and result.testsRun and not unexpected else 1)
+
+
+# The longest cases, started first so that none of them starts last and sets
+# the time of the whole run. The order changes nothing else.
+LONG_CASES = (
+    "test_every_complete_day_is_refilled_past_bqs_default_100_rows",
+    "test_d_skipping_one_history_table_fails_before_the_anchor_runs",
+    "test_malformed_bool_cells_refuse_without_success_or_anchor_writes",
+    "test_anchor_uncovered_days_follow_the_anchors_reporting_window",
+    "test_failures_invalidate_old_success_evidence",
+    "test_f_the_report_must_be_this_attempts_rebuild_of_reporting_verify",
+)
+
+
 def run_in_parallel(workers):
     """Run every case once in its own copy of this harness, `workers` at a time.
 
     Each case works in its own temporary folder with its own shims, logs and
     fake datasets, and reads the product tree only, so the cases share no
     state and can run side by side. A worker takes the next case when its
-    last one ends, so the long cases spread over the workers. The case lines
-    are printed in name order, then one summary in unittest's own words.
+    last one ends and the long cases start first, so they spread over the
+    workers. A child counts only when it ran its one case. The case lines are
+    printed in name order, then one summary in unittest's own words.
     """
     import time
     from concurrent.futures import ThreadPoolExecutor
     names = unittest.TestLoader().getTestCaseNames(RehearsalTests)
+    unknown = [name for name in LONG_CASES if name not in names]
+    if unknown:
+        sys.exit("LONG_CASES names no case: " + ", ".join(unknown))
     harness = Path(sys.argv[1]) / "deploy/tests/test_deploy_rehearsal.sh"
+
+    # Each child appends the pids of its phase runs and of any signal its shim
+    # sends to a file of its own, outside its captured output, so a child that
+    # ends abruptly still leaves them.
+    diagnostics = Path(tempfile.mkdtemp(prefix="rehearsal-diagnostics-"))
 
     def run_case(name):
         return subprocess.run(["bash", str(harness), "RehearsalTests." + name], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              env={**os.environ, "REHEARSAL_DIAGNOSTICS": str(diagnostics / f"{name}.jsonl"),
+                                   "REHEARSAL_SKIPS": str(diagnostics / f"{name}.skips.json")})
+
+    def skip_problems(name, output):
+        """Why the child's own skip report does not prove its case, checked
+        here against KNOWN_SKIPS and against what the child printed."""
+        return check_skip_report(output, diagnostics / f"{name}.skips.json", [name], KNOWN_SKIPS)
 
     started = time.perf_counter()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(run_case, names))
-    ran, skipped, failed = 0, 0, []
-    for name, result in zip(names, results):
+        order = list(dict.fromkeys((*LONG_CASES, *names)))
+        results = dict(zip(order, pool.map(run_case, order)))
+    ran, skipped, failed = [], 0, []
+    for name in names:
+        result = results[name]
         output = result.stdout
-        counted = re.search(r"^Ran (\d+) tests? in ", output, re.M)
-        ran += int(counted.group(1)) if counted else 0
+        counted = re.findall(r"^Ran (\d+) tests? in ", output, re.M)
+        headers = re.findall(r"^\w+ \(__main__\.RehearsalTests\.(\w+)\)", output, re.M)
+        proved = counted == ["1"] and set(headers) == {name}
+        problems = skip_problems(name, output)
+        if proved and not problems:
+            ran.append(name)
         skipped += len(re.findall(r"^OK \(skipped=\d+\)$", output, re.M))
-        if result.returncode != 0 or not counted:
+        if result.returncode != 0 or not proved or problems:
             failed.append(name)
             print(output, end="", file=sys.stderr)
+            print(f"\n{name}: the child exited {result.returncode}"
+                  + ("" if proved else " without proof that it ran this one case")
+                  + "".join(f"; {problem}" for problem in problems) + "; its diagnostics:",
+                  file=sys.stderr)
+            record = diagnostics / f"{name}.jsonl"
+            print(record.read_text() if record.exists() else "(none)", end="", file=sys.stderr)
         else:
             print(output[:output.index("-" * 70)].rstrip("\n"), file=sys.stderr)
+    shutil.rmtree(diagnostics, ignore_errors=True)
     print("-" * 70, file=sys.stderr)
-    print(f"Ran {ran} tests in {time.perf_counter() - started:.3f}s", file=sys.stderr)
+    print(f"Ran {len(ran)} tests in {time.perf_counter() - started:.3f}s", file=sys.stderr)
     print(file=sys.stderr)
-    if failed or ran != len(names):
-        print(f"FAILED (failures={len(failed)}; {ran} of {len(names)} cases ran: " + ", ".join(failed) + ")",
+    if failed or sorted(ran) != sorted(names):
+        print(f"FAILED (failures={len(failed)}; {len(ran)} of {len(names)} cases ran: " + ", ".join(failed) + ")",
               file=sys.stderr)
         sys.exit(1)
     print("OK" + (f" (skipped={skipped})" if skipped else ""), file=sys.stderr)
@@ -1375,7 +2050,8 @@ if __name__ == "__main__":
     # Named cases run here; the whole harness runs its cases in parallel
     # (PMAX_TEST_REHEARSAL_WORKERS, default 8; 1 runs every case in this process).
     worker_count = int(os.environ.get("PMAX_TEST_REHEARSAL_WORKERS", "8"))
+    check_known_skips()
     if sys.argv[2:] or worker_count <= 1:
-        unittest.main(argv=[sys.argv[0], *sys.argv[2:]], verbosity=2)
+        run_here(sys.argv[2:])
     run_in_parallel(worker_count)
 PY

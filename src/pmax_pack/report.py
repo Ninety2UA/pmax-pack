@@ -349,6 +349,7 @@ def _budget_lines(budget: Mapping[str, Any] | None) -> list[str]:
         ),
         *([] if seconds or jobs else ["| unavailable | unavailable | unavailable |"]),
         *_billing_lines(values.get("stage_billing")),
+        *_step_billing_lines(values.get("step_billing")),
     ]
 
 
@@ -365,6 +366,34 @@ def _billing_lines(billing: Mapping[str, Any] | None) -> list[str]:
             for stage, item in rows.items()
         ),
         *([] if rows else ["| unavailable | unavailable | unavailable | unavailable |"]),
+    ]
+
+
+def _step_billing_lines(billing: Mapping[str, Any] | None) -> list[str]:
+    """Billed bytes of each step against its byte cap, largest share first;
+    nothing when no step was measured."""
+    rows = billing or {}
+    if not rows:
+        return []
+
+    def share(item: Mapping[str, Any]) -> float | None:
+        """The share of the cap, or None when the bytes or the cap are unknown."""
+        cap, billed = item.get("cap") or 0, item.get("bytes_billed")
+        return billed / cap if cap and billed is not None else None
+
+    # Unknown shares first: one of them may be the largest.
+    ordered = sorted(rows.items(), key=lambda pair: (
+        share(pair[1]) is not None, -(share(pair[1]) or 0.0), pair[0]))
+    return [
+        "",
+        "| Step | Bytes billed | Byte cap | Share of cap |",
+        "|---|---:|---:|---:|",
+        *(
+            f"| {_inline(step)} | {_count(item.get('bytes_billed'))} | "
+            f"{_count(item.get('cap') or None)} | "
+            f"{f'{value:.1%}' if (value := share(item)) is not None else 'unavailable'} |"
+            for step, item in ordered
+        ),
     ]
 
 

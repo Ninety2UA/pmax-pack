@@ -23,15 +23,33 @@ largest cohort day plus the restatement margin ("anchor_cohort_window"), a
 config-derived reference that live click-through lookbacks can make smaller
 or larger.
 
+`route` checks the history rebuild a rollback to the anchor runs. The
+rollback launches the anchor's ladder on the deployment's config object. On an
+incremental deployment the anchor's phase 70 starts its history rebuild at the
+later of the config's start_date and the anchor's wall (anchor
+deploy/phases/70-first-run.sh:33-43), and the anchor's rebuild refuses a start
+later than the run day less reporting_window_days (anchor
+src/pmax_pack/cli.py:138-155). This release moves such a start back to that
+floor; the anchor does not. Both figures come from the anchor's own code in
+the checkout: its config parser and its wall_start. Prints one line for an
+incremental config and exits 1 when the anchor would refuse. Phase 00 runs it
+on every launch of an upgrade, and the rollback inventory's launch-day runs it
+again in the rollback's step 2.
+
 usage: anchor_config.py CURRENT_CONFIG ANCHOR_CONFIG ANCHOR_PRODUCT_ROOT RUN_DAY WINDOW_DAYS
+       anchor_config.py route CONFIG ANCHOR_PRODUCT_ROOT RUN_DAY
 """
 from __future__ import annotations
 
-from datetime import date
+import ast
+from datetime import date, timedelta
 import json
 from pathlib import Path
 import sys
 from types import ModuleType
+from typing import Callable
+
+from dateutil.relativedelta import relativedelta
 
 from pmax_pack.config import load_config
 
@@ -50,7 +68,64 @@ def anchor_parser(checkout: str) -> ModuleType:
     return module
 
 
+def anchor_wall_start(checkout: str) -> Callable[[date], date]:
+    """The anchor's own wall_start, compiled from the checkout's extract.py
+    with only the GRANULAR_MONTHS constant it reads; nothing else of that
+    module runs."""
+    source_root = Path(checkout).resolve() / "src"
+    source = (source_root / "pmax_pack/extract.py").resolve()
+    if not source.is_relative_to(source_root) or not source.is_file():
+        raise SystemExit("cannot read the anchor's wall: no src/pmax_pack/extract.py in the anchor checkout")
+    tree = ast.parse(source.read_bytes(), str(source))
+    constant = [node for node in tree.body if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "GRANULAR_MONTHS" for target in node.targets)]
+    function = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "wall_start"]
+    if len(constant) != 1 or len(function) != 1:
+        raise SystemExit("cannot read the anchor's wall: extract.py must define GRANULAR_MONTHS and wall_start once")
+    namespace: dict = {"relativedelta": relativedelta, "date": date}
+    try:
+        exec(compile(ast.Module(body=[*constant, *function], type_ignores=[]), str(source), "exec"), namespace)
+    except Exception as exc:  # the anchor's code, outside this tree
+        raise SystemExit(f"cannot read the anchor's wall: {exc}") from None
+    return namespace["wall_start"]
+
+
+def history_route(checkout: str, config_path: str, run_day: date) -> tuple[bool, str]:
+    """(the anchor's history rebuild of RUN_DAY would run, the line that says
+    so). A window config has no history rebuild: (True, "")."""
+    anchor = anchor_parser(checkout).load_config(config_path, run_date=run_day)
+    if getattr(anchor, "storage", "window") != "incremental":
+        return True, ""
+    start = anchor.start_date
+    window = int(anchor.reporting_window_days)
+    floor = run_day - timedelta(days=window)
+    if start > run_day:
+        return False, (f"the anchor's history rebuild of {run_day.isoformat()} cannot run: its phase 70 refuses "
+                       f"start_date {start.isoformat()}, after the run day")
+    wall = anchor_wall_start(checkout)(run_day)
+    history = max(start, wall)
+    figures = (f"the anchor's history rebuild of {run_day.isoformat()} starts at {history.isoformat()} "
+               f"(start_date {start.isoformat()}, wall {wall.isoformat()}); the nightly floor is "
+               f"{floor.isoformat()} ({run_day.isoformat()} less reporting_window_days {window})")
+    if history <= floor:
+        return True, figures + ": the anchor's rebuild accepts it"
+    first = start + timedelta(days=window)
+    accepted = max(start, anchor_wall_start(checkout)(first)) <= first
+    return False, (figures + ": the anchor's rebuild refuses a start later than the floor"
+                   + (f"; the first run day it accepts is {first.isoformat()}" if accepted else ""))
+
+
+def route_main(argv: list[str]) -> int:
+    config_path, checkout, run_day = argv
+    passed, line = history_route(checkout, config_path, date.fromisoformat(run_day))
+    if line:
+        print(f"rollback route: {line}", flush=True)
+    return 0 if passed else 1
+
+
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["route"]:
+        return route_main(argv[1:])
     current_path, anchor_path, checkout, run_day, window_days = argv
     current = load_config(current_path)
     anchor = anchor_parser(checkout).load_config(anchor_path, run_date=date.fromisoformat(run_day))

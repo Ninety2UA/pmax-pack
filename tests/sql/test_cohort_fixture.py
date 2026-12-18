@@ -23,6 +23,7 @@ from harness import (
     create_table_from_fields,
     duckdb_sql,
     insert_query as _insert_query,
+    parse_bigquery,
     render_inputs,
     rows,
     step as _step,
@@ -107,7 +108,7 @@ def _temporary_query(
     target_name: str,
 ) -> str:
     rendered = render(_step(manifest, step_name), config, ctx)
-    for statement in parse(rendered, read="bigquery"):
+    for statement in parse_bigquery(rendered):
         if isinstance(statement, exp.Create) and statement.this.name == target_name:
             assert statement.expression is not None
             return statement.expression.sql(dialect="bigquery")

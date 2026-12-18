@@ -286,3 +286,36 @@ def test_integrity_fails_on_a_measured_cell_without_a_number(grain: str) -> None
             f"UPDATE mart_cohort_{grain} SET cohorted_conversions = ?, cohorted_value = ? "
             "WHERE cell_id = ?", [conversions, value, cell_id])
         assert _assertion(connection, "assert_cohort_integrity")["passed"] is True
+
+
+@pytest.mark.parametrize("grain", ["campaign", "asset_group", "asset"])
+def test_integrity_fails_on_every_cohort_day_with_a_measured_cell_without_a_number(
+    grain: str,
+) -> None:
+    """The same rule as the test above, with no row picked by its position:
+    on every cohort day that has a measured cell, empty one column of all its
+    measured cells and require the assertion to count each of them."""
+    connection = duckdb.connect()
+    _seed_world(connection)
+    _build(connection)
+    table = f"mart_cohort_{grain}"
+    assert _assertion(connection, "assert_cohort_integrity")["passed"] is True
+    connection.execute(f"CREATE TEMP TABLE kept AS SELECT * FROM {table}")
+    measured = "provenance = 'measured' AND cohorted_value IS NOT NULL AND cohort_day = ?"
+    days = [day for (day,) in connection.execute(
+        f"SELECT DISTINCT cohort_day FROM {table} "
+        "WHERE provenance = 'measured' AND cohorted_value IS NOT NULL ORDER BY cohort_day"
+    ).fetchall()]
+    assert days
+    for day in days:
+        (cells,) = connection.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE {measured}", [day]).fetchone()
+        for column in ("cohorted_value", "cohorted_conversions"):
+            connection.execute(f"UPDATE {table} SET {column} = NULL WHERE {measured}", [day])
+            result = _assertion(connection, "assert_cohort_integrity")
+            assert result["passed"] is False, (day, column, result)
+            assert result["detail"].endswith(
+                f"without a count or a value: {cells}"), (day, column, result)
+            connection.execute(f"DELETE FROM {table}")
+            connection.execute(f"INSERT INTO {table} SELECT * FROM kept")
+            assert _assertion(connection, "assert_cohort_integrity")["passed"] is True

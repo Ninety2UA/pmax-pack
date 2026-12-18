@@ -15,18 +15,19 @@ from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 
 from pmax_pack.labels import job_labels, label_value
+from pmax_pack.ledger import LeaseLost
 from pmax_pack.runner import (
     DEFAULT_MAXIMUM_BYTES_BILLED,
     InstrumentedClient,
     run_query,
 )
-from pmax_pack.schema import RAW_TABLES, TableSpec
+from pmax_pack.schema import BREAKDOWN_COVERAGE, RAW_TABLES, TableSpec
 from pmax_pack.termination import RunTerminated, cancel_quietly, check_stop
 
 log = logging.getLogger(__name__)
 
-# One worker per raw table (17), so every table loads at once.
-POOL_SIZE = 17
+# One worker per raw table, so every table loads at once.
+POOL_SIZE = len(RAW_TABLES)
 DEFAULT_LOAD_TIMEOUT_SECONDS = 300
 LANDING_PREFIX = "_pmax_landing_"
 LANDING_MARKER = "pmax_landing"
@@ -277,6 +278,84 @@ def _landing_name(table: str, run_id: str, chunk: str) -> str:
     return f"{LANDING_PREFIX}{table}_{run_name}_{digest}_{chunk_name}"
 
 
+def _landing_table(
+    landing_ref: str, spec: TableSpec, clustering: Any, run_id: str, now: datetime,
+) -> Any:
+    """A run's landing table: the raw schema, a 24 hour expiry and the sweep labels."""
+    landing = bigquery.Table(landing_ref, schema=spec.fields)
+    landing.time_partitioning = bigquery.TimePartitioning(
+        type_=bigquery.TimePartitioningType.DAY, field=spec.partition_field,
+    )
+    landing.clustering_fields = clustering
+    landing.expires = now.astimezone(timezone.utc) + timedelta(hours=24)
+    landing.labels = {
+        "app": "pmax", "run_id": label_value(run_id), LANDING_MARKER: "true",
+    }
+    return landing
+
+
+def create_landing_table(
+    client: Any, spec: TableSpec, *, project: str, dataset: str, run_id: str,
+    chunk: str, now: datetime,
+) -> str:
+    """Create one run's landing table for a raw table and return its reference."""
+    ref = f"{project}.{dataset}.{_landing_name(spec.name, run_id, chunk)}"
+    check_stop()
+    client.create_table(
+        _landing_table(ref, spec, list(spec.clustering_fields) or None, run_id, now),
+        exists_ok=True,
+    )
+    return ref
+
+
+class PartCountMismatch(RuntimeError):
+    """A landing part's load job reported another row count than was spooled."""
+
+
+def append_landing_part(
+    client: Any,
+    landing_ref: str,
+    spool: Any,
+    spec: TableSpec,
+    *,
+    labels: Mapping[str, str],
+    timeout_seconds: float = DEFAULT_LOAD_TIMEOUT_SECONDS,
+) -> int:
+    """Append one spooled part to a landing table and check its row count.
+
+    No job id is passed: the client's own id makes a submission unique, so a
+    retried submission can never meet a 409. The job's output row count must
+    equal the rows spooled for the part.
+    """
+    job_config = bigquery.LoadJobConfig(
+        schema=spec.fields,
+        write_disposition="WRITE_APPEND",
+        source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
+        ignore_unknown_values=False,
+        labels=dict(labels),
+        job_timeout_ms=max(1, int(timeout_seconds * 1000)),
+    )
+    spool.file.seek(0)
+    check_stop()
+    job = client.load_table_from_file(
+        spool.file, landing_ref, job_config=job_config, rewind=True,
+    )
+    try:
+        job.result(timeout=timeout_seconds)
+    except TimeoutError:
+        cancel_quietly(client, job)
+        raise
+    reported = getattr(job, "output_rows", None)
+    if reported is None or int(reported) != len(spool):
+        raise PartCountMismatch(
+            f"landing part of {spec.name}: the load job reported {reported} rows, "
+            f"{len(spool)} were spooled"
+        )
+    if isinstance(client, InstrumentedClient):
+        client.accounting.loaded(client.accounting.labels()["stage"], len(spool))
+    return 1
+
+
 def sweep_landing_tables(
     client: Any, *, project: str, dataset: str, run_id: str,
 ) -> int:
@@ -326,6 +405,23 @@ def _swap_sql(
         "COMMIT TRANSACTION;\n"
         f"DROP TABLE IF EXISTS `{landing}`;\n"
     )
+
+
+def _raise_strongest(failures: list[Exception]) -> None:
+    """Raise a lost lease before the first ordinary error, as family E does.
+
+    A stop never reaches this list: it leaves the pool at once. A run that
+    lost its lease in one load while another failed must leave as a lost
+    lease, or the failure hook would read and publish for a run that no
+    longer owns it.
+    """
+    if not failures:
+        return
+    first = failures[0]
+    lost = next((exc for exc in failures if isinstance(exc, LeaseLost)), None)
+    if lost is not None and lost is not first:
+        raise lost from first
+    raise first
 
 
 def flush_staged(
@@ -409,16 +505,10 @@ def flush_staged(
             if rejected is not None:
                 # One worker per fact table: no two workers share a key.
                 rejected[table] = rejected.get(table, 0) + rejected_count
-            landing = bigquery.Table(landing_ref, schema=spec.fields)
-            landing.time_partitioning = bigquery.TimePartitioning(
-                type_=bigquery.TimePartitioningType.DAY, field=spec.partition_field,
+            client.create_table(
+                _landing_table(landing_ref, spec, target.clustering_fields, run_id, clock()),
+                exists_ok=True,
             )
-            landing.clustering_fields = target.clustering_fields
-            landing.expires = clock().astimezone(timezone.utc) + timedelta(hours=24)
-            landing.labels = {
-                "app": "pmax", "run_id": label_value(run_id), LANDING_MARKER: "true",
-            }
-            client.create_table(landing, exists_ok=True)
             _load_file(
                 client, landing_ref, spool, spec.fields,
                 write_disposition="WRITE_TRUNCATE", partition_field=spec.partition_field,
@@ -452,39 +542,37 @@ def flush_staged(
         for table in grouped
     }
     targets = {}
-    lookup_failure = None
+    lookup_failures = []
     try:
         for table, lookup in lookups.items():
             try:
                 targets[table] = lookup.result()
             except Exception as exc:
-                lookup_failure = lookup_failure or exc
+                lookup_failures.append(exc)
     except RunTerminated:
         # SIGTERM: queued lookups never start and running ones stop before
         # their next call; nothing waits for them here.
         for lookup in lookups.values():
             lookup.cancel()
         raise
-    if lookup_failure is not None:
-        raise lookup_failure
+    _raise_strongest(lookup_failures)
 
     def drain(futures: list) -> int:
         total = 0
-        failure = None
+        failures = []
         try:
             for future in futures:
                 try:
                     total += future.result()
                 except Exception as exc:
-                    failure = failure or exc
+                    failures.append(exc)
         except RunTerminated:
             # SIGTERM: queued loads never start, running ones stop before
             # their next submission, and nothing waits for them here.
             for future in futures:
                 future.cancel()
             raise
-        if failure is not None:
-            raise failure
+        _raise_strongest(failures)
         return total
 
     futures = []
@@ -504,3 +592,249 @@ def flush_staged(
     return total + drain([
         _LOAD_POOL.submit(load_entity, *marker) for marker in markers
     ])
+
+
+# --- family E: one swap for the five breakdown tables and their coverage -----
+
+SWAP_FAMILY_E = "swap_family_e"
+# The swap script's byte cap, shared by its submission, the phase 68 dry run
+# and the release proof's judge. A cap bounds the whole script, so it is
+# derived on the script's total: its 17 statements read 33 tables between
+# them, each table bills at least 10 MiB and a statement that reads none
+# bills 10 MiB, so while every table it reads holds less than 10 MiB the
+# script bills 330 MiB. The cap is four times it.
+FAMILY_E_SWAP_MAXIMUM_BYTES_BILLED = 1384120320
+
+
+def _literal_list(values: Iterable[str]) -> str:
+    return ", ".join(f"'{value}'" for value in values)
+
+
+def family_e_swap_sql(
+    *,
+    project: str,
+    dataset: str,
+    tables: Iterable[str],
+    landing: Mapping[str, str],
+    coverage_landing: str,
+    accounts: Iterable[str],
+    window_mode: bool,
+) -> str:
+    """The swap script: five checks, then one transaction over six tables.
+
+    It asserts the UTC-date rule (window storage), that every landing row,
+    the coverage included, comes from the run in ``@run_id``, that no
+    coverage count is negative or missing, that each landing table holds
+    exactly the counted rows per account and day, and that the coverage
+    landing table holds exactly one row per table, resolved account and day of
+    the window. Then one transaction deletes the window from the breakdown
+    tables and their coverage and inserts the landing rows into all of them.
+    A failed statement rolls the transaction back. The landing tables are
+    dropped afterwards, outside it (no DROP of a permanent table inside a
+    transaction).
+    """
+    names = list(tables)
+    for name in names:
+        if not re.fullmatch(r"[a-z_]+", name):
+            raise ValueError(f"not a breakdown table name: {name!r}")
+    account_ids = ", ".join(str(int(account)) for account in accounts)
+    raw = f"{project}.{dataset}"
+    counted = "\n    UNION ALL\n    ".join(
+        f"SELECT '{name}' AS table_name, account_id, date, COUNT(*) AS landed "
+        f"FROM `{landing[name]}` GROUP BY account_id, date"
+        for name in names
+    )
+    lines = []
+    if window_mode:
+        lines.append(
+            "ASSERT CURRENT_DATE('UTC') <= @as_of "
+            "AS 'UTC-date rule: refusing the family E swap after as_of';"
+        )
+    runs = "\n    UNION ALL\n    ".join(
+        f"SELECT run_id FROM `{source}`" for source in [*(landing[n] for n in names),
+                                                       coverage_landing]
+    )
+    lines.append(
+        "ASSERT (\n"
+        "  SELECT COUNT(*) FROM (\n"
+        f"    {runs}\n"
+        "  ) AS r\n"
+        "  WHERE r.run_id IS DISTINCT FROM @run_id\n"
+        ") = 0 AS 'family E: a landing table holds rows of another run';"
+    )
+    lines.append(
+        "ASSERT (\n"
+        f"  SELECT COUNT(*) FROM `{coverage_landing}`\n"
+        "  WHERE row_count IS NULL OR row_count < 0\n"
+        ") = 0 AS 'family E: a coverage count is negative or missing';"
+    )
+    lines.append(
+        "ASSERT (\n"
+        "  SELECT COUNT(*) FROM (\n"
+        f"    {counted}\n"
+        "  ) AS l\n"
+        "  FULL OUTER JOIN (\n"
+        f"    SELECT table_name, account_id, date, row_count FROM `{coverage_landing}`\n"
+        "    WHERE row_count > 0\n"
+        "  ) AS c\n"
+        "    ON c.table_name = l.table_name AND c.account_id = l.account_id AND c.date = l.date\n"
+        "  WHERE l.landed IS NULL OR c.row_count IS NULL OR l.landed != c.row_count\n"
+        ") = 0 AS 'family E: a landing table does not hold exactly the counted rows';"
+    )
+    lines.append(
+        "ASSERT (\n"
+        "  SELECT COUNT(*) FROM (\n"
+        f"    SELECT t AS table_name, a AS account_id, d AS date\n"
+        f"    FROM UNNEST([{_literal_list(names)}]) AS t\n"
+        f"    CROSS JOIN UNNEST([{account_ids}]) AS a\n"
+        "    CROSS JOIN UNNEST(GENERATE_DATE_ARRAY(@window_start, @window_end)) AS d\n"
+        "  ) AS e\n"
+        "  FULL OUTER JOIN (\n"
+        "    SELECT table_name, account_id, date, COUNT(*) AS copies\n"
+        f"    FROM `{coverage_landing}` GROUP BY table_name, account_id, date\n"
+        "  ) AS c\n"
+        "    ON c.table_name = e.table_name AND c.account_id = e.account_id AND c.date = e.date\n"
+        "  WHERE e.table_name IS NULL OR c.table_name IS NULL OR c.copies != 1\n"
+        ") = 0 AS 'family E: the coverage is not one row per table, account and day';"
+    )
+    lines.append("BEGIN TRANSACTION;")
+    for name in [*names, BREAKDOWN_COVERAGE]:
+        source = coverage_landing if name == BREAKDOWN_COVERAGE else landing[name]
+        columns = ",\n  ".join(f"`{f.name}`" for f in RAW_TABLES[name].fields)
+        scope = (f"\n  AND table_name IN ({_literal_list(names)})"
+                 if name == BREAKDOWN_COVERAGE else "")
+        lines.append(
+            f"DELETE FROM `{raw}.{name}`\n"
+            f"WHERE date BETWEEN @window_start AND @window_end{scope};"
+        )
+        lines.append(
+            f"INSERT INTO `{raw}.{name}` (\n  {columns}\n)\n"
+            f"SELECT\n  {columns}\nFROM `{source}`\n"
+            "WHERE date BETWEEN @window_start AND @window_end;"
+        )
+    lines.append("COMMIT TRANSACTION;")
+    return "\n".join(lines) + "\n"
+
+
+def swap_family_e(
+    client: Any,
+    landed: Any,
+    *,
+    project: str,
+    dataset: str,
+    run_id: str,
+    as_of: date | None,
+    storage: str,
+    env: str = "prod",
+    before_swap: Callable[[], None] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    maximum_bytes_billed: int = FAMILY_E_SWAP_MAXIMUM_BYTES_BILLED,
+    timeout_seconds: float = DEFAULT_LOAD_TIMEOUT_SECONDS,
+) -> int:
+    """Swap the night's family E landing into raw in one transaction, then clean up.
+
+    ``landed`` is extract.land_breakdowns's result; the script refuses a
+    landing row of any run but ``run_id``. The lease check and the
+    UTC-date rule run right before the script, whose job id starts with the
+    run id and ``swap_family_e``. Dropping the landing tables after the commit
+    is best effort: a failed drop is logged and the table is left to its
+    expiry and the next run's sweep.
+    """
+    if landed is None:
+        return 0
+    if storage == "window" and as_of is None:
+        raise ValueError("window storage requires as_of for the UTC-date rule")
+    clock = now_fn or (lambda: datetime.now(timezone.utc))
+    labels = _job_labels(run_id, env, "load")
+    if before_swap is not None:
+        before_swap()
+    if storage == "window" and clock().astimezone(timezone.utc).date() > as_of:
+        raise RuntimeError(f"UTC-date rule: refusing the family E swap after as_of {as_of}")
+    sql = family_e_swap_sql(
+        project=project, dataset=dataset, tables=landed.tables, landing=landed.landing,
+        coverage_landing=landed.coverage_landing, accounts=landed.accounts,
+        window_mode=storage == "window",
+    )
+    params: dict[str, Any] = {
+        "window_start": landed.window_start, "window_end": landed.window_end,
+        "run_id": run_id,
+    }
+    if storage == "window":
+        params["as_of"] = as_of
+    run_query(
+        client, sql, params, maximum_bytes_billed, False, timeout_seconds, labels,
+        job_id_prefix=f"pmax_{label_value(run_id)}_{SWAP_FAMILY_E}_", load_path=True,
+    )
+    for ref in [*landed.landing.values(), landed.coverage_landing]:
+        try:
+            client.delete_table(ref, not_found_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("family E: dropping %s failed; the sweep takes it: %s", ref, exc)
+    return 1
+
+
+class NightCoverageIncomplete(RuntimeError):
+    """A run's own breakdown coverage is missing or comes from another run."""
+
+
+def check_night_coverage(
+    client: Any,
+    *,
+    project: str,
+    dataset: str,
+    run_id: str,
+    tables: Iterable[str],
+    accounts: Iterable[str],
+    window_start: date,
+    window_end: date,
+    env: str = "prod",
+    maximum_bytes_billed: int = DEFAULT_MAXIMUM_BYTES_BILLED,
+) -> dict[str, int]:
+    """Read breakdown_coverage once: one row of this run per table, account and day.
+
+    A night on which family E was skipped, or loaded in part, cannot then
+    publish on the coverage of an earlier night.
+    """
+    names = list(tables)
+    if not names:
+        return {}
+    sql = (
+        "SELECT table_name, account_id, date, COUNT(*) AS copies, "
+        "LOGICAL_AND(run_id = @run_id) AS this_run\n"
+        f"FROM `{project}.{dataset}.{BREAKDOWN_COVERAGE}`\n"
+        "WHERE date BETWEEN @window_start AND @window_end\n"
+        f"  AND table_name IN ({_literal_list(names)})\n"
+        "GROUP BY table_name, account_id, date"
+    )
+    result = run_query(
+        client, sql,
+        {"run_id": run_id, "window_start": window_start, "window_end": window_end},
+        maximum_bytes_billed, False, None, _job_labels(run_id, env, "load"),
+    )
+    seen: dict[tuple[str, int, str], tuple[int, bool]] = {}
+    for row in result.rows:
+        values = dict(row.items()) if hasattr(row, "items") else dict(row)
+        day = values["date"]
+        day = day.isoformat() if hasattr(day, "isoformat") else str(day)[:10]
+        seen[(values["table_name"], int(values["account_id"]), day)] = (
+            int(values["copies"]), bool(values["this_run"]),
+        )
+    problems = []
+    days = (window_end - window_start).days + 1
+    expected = 0
+    for name in names:
+        for account in accounts:
+            for offset in range(days):
+                expected += 1
+                day = (window_start + timedelta(days=offset)).isoformat()
+                found = seen.get((name, int(account), day))
+                if found is None:
+                    problems.append(f"{name} {account} {day}: no coverage")
+                elif found != (1, True):
+                    problems.append(f"{name} {account} {day}: not this run's single row")
+    if problems:
+        raise NightCoverageIncomplete(
+            "the night's breakdown coverage is incomplete: "
+            + "; ".join(problems[:5]) + (f" (and {len(problems) - 5} more)" if len(problems) > 5 else "")
+        )
+    return {"coverage_rows": expected}

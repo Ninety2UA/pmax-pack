@@ -1,0 +1,26 @@
+[
+  {
+    "ad_network_type": "SEARCH",
+    "all_conversions": 1.5,
+    "all_conversions_value": 12.0,
+    "campaign_id": 144516577924754,
+    "clicks": 3,
+    "conversions": 1.0,
+    "conversions_value": 10.0,
+    "cost_micros": 2450000,
+    "date": "2026-08-20",
+    "impressions": 40,
+    "product_brand": "Example Brand",
+    "product_channel": "ONLINE",
+    "product_feed_label": "DE",
+    "product_item_id": "SKU-42A",
+    "product_language": "languageConstants/1001",
+    "product_merchant_id": 1234567,
+    "product_title": "Example shoe",
+    "product_type_l1": "Shoes",
+    "product_type_l2": null,
+    "product_type_l3": null,
+    "product_type_l4": null,
+    "product_type_l5": null
+  }
+]

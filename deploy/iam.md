@@ -348,8 +348,9 @@ creates, both buckets, and the job, with observation time. The ladder creates
 every configured dataset except `ci_scratch` and `ci_scratch_bq`, which no
 ladder phase creates, labels or checks. It checks `app=pmax` and
 `env` against config and retains only `app`, `env`, and `other_label_count`.
-The evidence excludes foreign label names and values. Dataset and bucket updates
-merge these two labels on every ladder run; the job deploy carries both too.
+The evidence excludes foreign label names and values. On every ladder run phase
+20 merges these two labels into each dataset and bucket whose read lacks them,
+and phase 50 deploys the job when its labels differ.
 
 ### Operator-owned denial probes
 

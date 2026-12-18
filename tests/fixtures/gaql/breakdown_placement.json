@@ -1,0 +1,14 @@
+[
+  {
+    "account_id": 339309795942466,
+    "ad_network_type": "CONTENT",
+    "campaign_id": 144516577924754,
+    "date": "2026-08-20",
+    "display_name": "Example site 1",
+    "impressions": 42,
+    "placement": "site-1.example",
+    "placement_resource_name": "customers/339309795942466/performanceMaxPlacementView~c2l0ZS0x",
+    "placement_type": "WEBSITE",
+    "target_url": "https://site-1.example/"
+  }
+]

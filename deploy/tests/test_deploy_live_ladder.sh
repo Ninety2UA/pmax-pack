@@ -6,6 +6,13 @@
 # (10, 20, 45, 55 and 60 among them) against one cloud state. Phase 95 then
 # runs on the cloud each route left: before the missed-night policy, with the
 # policy switched off, and with the policy on.
+#
+# Every route has a cloud of its own: state, object store, gcloud config folder
+# and call logs. PMAX_TEST_WORKERS routes run side by side (default 1, one after
+# the other). PMAX_TEST_LIVE_DUMP names a folder that receives the output,
+# status, call logs and cloud state of every route and resume step;
+# PMAX_TEST_LIVE_IMAGE_TAG replaces the image tag, which otherwise comes from
+# the clock, so that two dumps can be compared.
 set -euo pipefail
 
 # shellcheck source=lib.sh
@@ -13,7 +20,9 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 LIVE="$TMP/live"
-mkdir -p "$LIVE/bin" "$LIVE/store"
+# The bq flag lists the fake reads from the installed CLI, kept for this run.
+BQ_HELP_CACHE="$LIVE/bq-help"
+mkdir -p "$LIVE/bin" "$BQ_HELP_CACHE"
 FAKE_PYTHON="$(cd "$ROOT" && "$REAL_UV" run python -c 'import sys; print(sys.executable)')"
 REAL_GIT="$(command -v git)"
 export FAKE_PYTHON REAL_GIT
@@ -48,10 +57,28 @@ cat >"$LIVE/bin/git" <<'SH'
 #!/usr/bin/env bash
 if [[ "$*" == *" rev-parse HEAD" ]]; then printf '%040d\n' 7; exit 0; fi
 if [[ "$*" == *" rev-parse HEAD:./" ]]; then printf '%040d\n' 9; exit 0; fi
+# The driver's read of its own build inputs in a product copy, which is no
+# work tree: committed. The anchor checkout is read by the real git.
+if [[ "$1" == -C && -f "$2/deploy/deploy.sh" && "$3" == status ]]; then exit 0; fi
 exec "$REAL_GIT" "$@"
 SH
 chmod +x "$LIVE/bin/git"
 cp "$TMP/bin/docker" "$LIVE/bin/docker"
+
+# Every launch of an upgrade names the anchor checkout. This one is a clean
+# git work tree with the files phase 00 looks for and the config parser
+# deploy/lib/anchor_config.py loads from it; the git fake above answers its
+# HEAD, which rollback-anchor.txt then names.
+ANCHOR_CHECKOUT="$LIVE/anchor-checkout"
+mkdir -p "$ANCHOR_CHECKOUT/src/pmax_pack"
+cp "$ROOT/src/pmax_pack/config.py" "$ANCHOR_CHECKOUT/src/pmax_pack/config.py"
+printf 'steps: []\n' >"$ANCHOR_CHECKOUT/src/pmax_pack/manifest.yaml"
+printf '# anchor fixture\n' >"$ANCHOR_CHECKOUT/src/pmax_pack/cli.py"
+printf '[project]\nname = "anchor"\n' >"$ANCHOR_CHECKOUT/pyproject.toml"
+"$REAL_GIT" -C "$ANCHOR_CHECKOUT" init -q
+"$REAL_GIT" -C "$ANCHOR_CHECKOUT" add -A
+"$REAL_GIT" -C "$ANCHOR_CHECKOUT" -c user.name=anchor -c user.email=anchor@example.test \
+  -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m anchor
 
 # A private product copy: the ladder writes deployments/ under its root.
 make_root() {
@@ -59,7 +86,11 @@ make_root() {
   mkdir -p "$root"
   for entry in "$ROOT"/* "$ROOT"/.[!.]*; do
     case "${entry##*/}" in
-      deploy) cp -R "$entry" "$root/deploy" ;;
+      # Without the bytecode folders: another harness may be writing there.
+      # Not with tar: GNU tar exits 1 when a folder changes while it reads it.
+      deploy) "$FAKE_PYTHON" -c 'import shutil, sys
+shutil.copytree(sys.argv[1], sys.argv[2], symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))' \
+        "$entry" "$root/deploy" ;;
       deployments|.venv|.git) ;;
       *) ln -s "$entry" "$root/${entry##*/}" ;;
     esac
@@ -67,8 +98,8 @@ make_root() {
 }
 
 seed_state() {
-  local route="$1" state="$2"
-  "$FAKE_PYTHON" - "$route" "$state" "$LIVE/store" "$TMP/config-window.yaml" <<'PY'
+  local seed="$1" state="$2" store="$3"
+  "$FAKE_PYTHON" - "$seed" "$state" "$store" "$TMP/config-window.yaml" <<'PY'
 import json
 import shutil
 import sys
@@ -115,32 +146,76 @@ Path(state_path).write_text(json.dumps(state))
 PY
 }
 
+# run_route ROUTE SEED [NAME=VALUE ...]: one ladder run on a cloud seeded as
+# SEED, with the extra variables in the ladder's environment.
 run_route() {
-  local route="$1" seed="${2:-$1}"
-  local root="$LIVE/$route-root" state="$LIVE/$route-state.json"
+  local route="$1" seed="$2"
+  shift 2
+  local root="$LIVE/$route-root" state="$LIVE/$route-state.json" store="$LIVE/$route-store"
   local -a route_args=(--config-file "$TMP/config-live.yaml")
   make_root "$root"
-  seed_state "$seed" "$state"
+  mkdir -p "$store"
+  seed_state "$seed" "$state" "$store"
   if [[ "$seed" == upgrade ]]; then
     route_args=(--upgrade)
     mkdir -p "$root/deployments/test-pmax-project"
     printf 'sm_resource: pmax-google-ads\nsm_version: 6\n' >"$root/deployments/test-pmax-project/deployment.yaml"
+    # The anchor is the image the seeded Job runs, built from the checkout's HEAD.
+    printf 'anchor_source_commit=%040d\nanchor_digest=%s\n' 7 \
+      "europe-west1-docker.pkg.dev/test-pmax-project/pmax-pack/pmax-pack@sha256:$(printf 'a%.0s' {1..64})" \
+      >"$root/deployments/test-pmax-project/rollback-anchor.txt"
+    # The operator's characterization list, which phase 00 of an upgrade reads.
+    printf '{}\n' >"$root/deployments/test-pmax-project/source-characterization-rows.json"
+    set -- PMAX_ANCHOR_CHECKOUT="$ANCHOR_CHECKOUT" "$@"
   fi
   : >"$LIVE/$route-calls.jsonl"
+  : >"$LIVE/$route-uv.log"
+  : >"$LIVE/$route-docker.log"
   local status=0
   env PATH="$LIVE/bin:$PATH" FAKE_CLOUD_STATE="$state" FAKE_CLOUD_LOG="$LIVE/$route-calls.jsonl" \
-    FAKE_UV_LOG="$LIVE/$route-uv.log" GOOGLE_APPLICATION_CREDENTIALS="$LIVE/no-adc.json" \
-    CLOUDSDK_CONFIG="$LIVE/gcloud-config" \
+    FAKE_UV_LOG="$LIVE/$route-uv.log" FAKE_DOCKER_LOG="$LIVE/$route-docker.log" \
+    FAKE_BQ_HELP_CACHE="$BQ_HELP_CACHE" GOOGLE_APPLICATION_CREDENTIALS="$LIVE/no-adc.json" \
+    CLOUDSDK_CONFIG="$LIVE/$route-gcloud-config" \
     PMAX_CONFIRMED_PHASES=10-apis,40-iam,45-wif,55-invoker PMAX_OAUTH_PUBLISHING_STATUS=production \
     PMAX_OPERATOR_MEMBER=user:operator@example.test PMAX_DEPLOYER_MEMBER=user:operator@example.test \
     PMAX_LOOKER_PROBE_EXPIRES_AT=2099-01-01T00:00:00Z PMAX_MIGRATION_REVIEWED=1 \
     PMAX_RUN_DAY=2026-12-06 PMAX_NOTIFICATION_CHANNEL=projects/test-pmax-project/notificationChannels/1 \
     PMAX_CI_DAILY_QUERY_QUOTA_MIB=1024 \
-    "${LIVE_EXTRA_ENV[@]}" \
+    ${PMAX_TEST_LIVE_IMAGE_TAG:+"PMAX_IMAGE_TAG=$PMAX_TEST_LIVE_IMAGE_TAG"} "$@" \
     bash "$root/deploy/deploy.sh" --project test-pmax-project --region europe-west1 \
       --config-uri gs://test-config-bucket/test.yaml --credential-file "$TMP/credential.yaml" \
       "${route_args[@]}" </dev/null >"$LIVE/$route.out" 2>&1 || status=$?
   printf '%s\n' "$status" >"$LIVE/$route.status"
+}
+
+# start_route takes run_route's arguments and runs the routes in groups of
+# PMAX_TEST_WORKERS. Each pid gets a `wait` of its own: a bare `wait` reports
+# success whatever the children did, and one `wait` for several pids reports
+# only the last.
+# A wrapper that exits non-zero fails the harness here; the ladder's own exit
+# status is in the route's status file and is judged by the checks below.
+route_workers="${PMAX_TEST_WORKERS:-1}"
+[[ "$route_workers" =~ ^[1-9][0-9]*$ ]] || fail "PMAX_TEST_WORKERS must be a positive integer, not '$route_workers'"
+running_routes=""
+running_count=0
+start_route() {
+  if (( route_workers <= 1 )); then
+    run_route "$@"
+    return
+  fi
+  run_route "$@" &
+  running_routes="$running_routes $1:$!"
+  running_count=$((running_count + 1))
+  if (( running_count == route_workers )); then finish_routes; fi
+}
+finish_routes() {
+  local entry failed_routes=""
+  for entry in $running_routes; do
+    wait "${entry##*:}" || failed_routes="$failed_routes ${entry%%:*}"
+  done
+  running_routes=""
+  running_count=0
+  [[ -z "$failed_routes" ]] || fail "the live ladder did not run to its end on:$failed_routes"
 }
 
 cat "$TMP/config.yaml" - >"$TMP/config-live.yaml" <<'YAML'
@@ -148,34 +223,39 @@ editors: ["user:editor@example.test"]
 looker_service_agents: ["serviceAccount:agent-a@example.test"]
 YAML
 printf 'storage: window\n' | cat "$TMP/config-live.yaml" - >"$TMP/config-window.yaml"
-LIVE_EXTRA_ENV=(LIVE_ROUTE=first)
-run_route first
-LIVE_EXTRA_ENV=(LIVE_ROUTE=upgrade)
-run_route upgrade
+# The three longest routes start first.
+start_route first first
+start_route upgrade upgrade
 # A read that fails without a 404 stops the phase; it never counts as absent
 # and never leads to a create over a resource the ladder could not read.
-LIVE_EXTRA_ENV=("FAKE_CLOUD_FAIL=scheduler jobs describe")
-run_route scheduler-read-fails upgrade
-LIVE_EXTRA_ENV=("FAKE_CLOUD_FAIL=show")
-run_route dataset-read-fails first
+start_route scheduler-read-fails upgrade "FAKE_CLOUD_FAIL=scheduler jobs describe"
+start_route dataset-read-fails first "FAKE_CLOUD_FAIL=show"
 # A 403 that quotes a resource name holding "404" is still a refusal: gcloud
 # words a 403 as "does not have permission to access ... (or it may not
 # exist)" (googlecloudsdk/api_lib/util/exceptions.py).
-LIVE_EXTRA_ENV=("FAKE_CLOUD_FAIL=secrets describe"
-  "FAKE_CLOUD_FAIL_DETAIL=[operator@example.test] does not have permission to access projects instance [test-pmax-404]")
-run_route secret-denied-names-404 first
+start_route secret-denied-names-404 first "FAKE_CLOUD_FAIL=secrets describe" \
+  "FAKE_CLOUD_FAIL_DETAIL=[operator@example.test] does not have permission to access projects instance [test-pmax-404]"
 # Service accounts are read through a filtered list: a failed list stops
 # phase 40 before any create.
-LIVE_EXTRA_ENV=("FAKE_CLOUD_FAIL=iam service-accounts list")
-run_route service-account-list-fails first
+start_route service-account-list-fails first "FAKE_CLOUD_FAIL=iam service-accounts list"
+finish_routes
 
 # Phase 95 on the cloud each route left behind (Scheduler paused by phase 60,
 # no missed-night policy yet): the real phase script and the real ladder
 # functions, with the alert-proof record check replaced, because this part is
 # about the Scheduler only. It must refuse before the missed-night policy
 # exists and again while the policy is switched off; once phase 90's writer has
-# written the policy enabled, it sets the retries and then resumes. UPGRADE=0
-# leaves out the observation gate, which has its own cases in the plan harness.
+# written the policy enabled, it runs the ladder's idle check, then sets every
+# retry value and then resumes. The job starts phase 95 with doublings other
+# than the ruled ones, as an earlier hand edit would leave them. The first
+# deploy route runs it with UPGRADE=0, as a first install's continuation does.
+# The upgrade route runs it with UPGRADE=1, so its observation gate and the
+# release's real check before the resume run too, on the records phases 75,
+# 85 and 88 of the launch would have left, on what they would have set in the
+# ladder's shell, and on the cloud's answers to the re-check.
+# Phase 95 runs in the route's own records, with the generation and image of
+# the continuation the route's phase 25 and 50 left: the resume is marked for
+# them, and refused without them.
 "$FAKE_PYTHON" - "$ROOT/deploy/deploy.sh" "$LIVE/functions.sh" <<'PY'
 import re
 import sys
@@ -191,13 +271,22 @@ cat >"$LIVE/missed-run-policy.json" <<'JSON'
 {"displayName": "pMax pack missed daily run", "combiner": "OR", "enabled": true, "conditions": []}
 JSON
 resume_step() {
-  local route="$1" step="$2" policy="${3:-$LIVE/missed-run-policy.json}" status=0
+  local route="$1" step="$2" policy="${3:-$LIVE/missed-run-policy.json}" status=0 upgrade=0 line
+  local -a proof=()
+  if [[ "$route" == upgrade ]]; then
+    upgrade=1
+    while IFS= read -r line; do proof+=("$line"); done <"$LIVE/upgrade-resume-proof.env"
+  fi
   env PATH="$LIVE/bin:$PATH" FAKE_CLOUD_STATE="$LIVE/$route-resume-state.json" \
     FAKE_CLOUD_LOG="$LIVE/$route-resume-calls.jsonl" FAKE_UV_LOG="$LIVE/$route-uv.log" \
-    CLOUDSDK_CONFIG="$LIVE/gcloud-config" CLOUDSDK_CORE_DISABLE_PROMPTS=1 \
-    ROOT="$ROOT" WORK_DIR="$LIVE" PLAN=0 UPGRADE=0 PROJECT=test-pmax-project REGION=europe-west1 \
+    FAKE_DOCKER_LOG="$LIVE/$route-docker.log" FAKE_BQ_HELP_CACHE="$BQ_HELP_CACHE" \
+    CLOUDSDK_CONFIG="$LIVE/$route-gcloud-config" CLOUDSDK_CORE_DISABLE_PROMPTS=1 \
+    ROOT="$LIVE/$route-root" IMAGE_REF="$RESUME_IMAGE_REF" LADDER_GENERATION="$RESUME_GENERATION" \
+    ALERT_PROOF_RECORD="$RESUME_ALERT_PROOF" ALERT_PROOF_SHA256="$RESUME_ALERT_PROOF_SHA256" \
+    WORK_DIR="$LIVE" PLAN=0 UPGRADE="$upgrade" PROJECT=test-pmax-project REGION=europe-west1 \
+    REPORT_BUCKET=test-report-bucket DATASET_VERIFY=pmax_marts_verify PHASE_ROOT="$ROOT/deploy/phases" \
     REVIEW_RECORDED=1 ALERT_PROVEN=1 PMAX_ALERT_CONFIRMED=1 PMAX_SKIPPED_ALERT_SILENT=1 \
-    bash -c 'set -euo pipefail
+    ${proof[@]+"${proof[@]}"} bash -c 'set -euo pipefail
       source "$1"
       validate_alert_proof() { :; }
       case "$3" in
@@ -208,7 +297,145 @@ resume_step() {
   printf '%s\n' "$status" >>"$LIVE/$route-resume.status"
 }
 for route in first upgrade; do
-  cp "$LIVE/$route-state.json" "$LIVE/$route-resume-state.json"
+  "$FAKE_PYTHON" - "$LIVE/$route-state.json" "$LIVE/$route-resume-state.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+state = json.loads(Path(sys.argv[1]).read_text())
+state["scheduler"]["pmax-pack-daily"]["retryConfig"]["maxDoublings"] = 16
+Path(sys.argv[2]).write_text(json.dumps(state))
+PY
+  read -r RESUME_IMAGE_REF RESUME_GENERATION < <("$FAKE_PYTHON" -c 'import json, sys
+state = json.load(open(sys.argv[1]))
+print(state["image_ref"], state["generation"])' "$LIVE/$route-root/deployments/test-pmax-project/ladder-continuation.json")
+  # Phase 90's alert proof of the generation, which the resume names (its
+  # record check is replaced above).
+  RESUME_ALERT_PROOF="$("$FAKE_PYTHON" - "$LIVE/$route-root/deployments/test-pmax-project" "$RESUME_IMAGE_REF" \
+    "$RESUME_GENERATION" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+records, image, generation = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+proof = records / ("alert-proof-" + image.rsplit("@", 1)[-1].replace(":", "-") + ".json")
+if not proof.exists():
+    proof.write_text(json.dumps({"image_digest": image, "generation": generation}))
+print(proof)
+PY
+)"
+  # The sha256 the replaced record check takes of the bytes it checked.
+  RESUME_ALERT_PROOF_SHA256="$("$FAKE_PYTHON" -c 'import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$RESUME_ALERT_PROOF")"
+  if [[ "$route" == upgrade ]]; then
+    "$FAKE_PYTHON" - "$ROOT" "$LIVE" "$RESUME_IMAGE_REF" "$RESUME_GENERATION" "$ANCHOR_CHECKOUT" \
+      "$TMP/config-window.yaml" >"$LIVE/upgrade-resume-proof.env" <<'PY'
+# What phases 75, 85 and 88 of the upgrade's launch would have left for
+# phase 95: their records in the route's records folder, what they set in
+# the ladder's shell (printed here as NAME=VALUE lines), and the cloud's
+# answers to the re-check, written into the resume state.
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+product, live, image, generation, anchor, config = sys.argv[1:]
+sys.path.insert(0, product + "/deploy/lib")
+import rollback_release
+from pmax_pack.retention import new_step_names
+
+day, key = "2026-12-06", image.rsplit("@", 1)[-1].replace(":", "-")
+records = Path(live) / "upgrade-root/deployments/test-pmax-project"
+tags = {"DRY_RUN_TAG": "d88-" + "1" * 16, "CANDIDATE_RUN_TAG": "c88-" + "2" * 16, "ANCHOR_RUN_TAG": "a88-" + "3" * 16}
+runs = {name: f"rebuild-{day}-20261206-0900000000{index}0-{tags[tag]}" for index, (name, tag) in enumerate((
+    ("DRY_RUN_RUN_ID", "DRY_RUN_TAG"), ("CANDIDATE_REBUILD_RUN_ID", "CANDIDATE_RUN_TAG"),
+    ("ANCHOR_REBUILD_RUN_ID", "ANCHOR_RUN_TAG")))}
+population_run, t = f"run-{day}-20261206-070000000000-ldo-20261206070000-1", "2026-12-06T08:30:00.000000Z"
+fourteen, eight = list(rollback_release.reporting_ddl_steps()), list(rollback_release.ANCHOR_REPORTING_DDL)
+counts = json.dumps({table: 10 for table in fourteen}, sort_keys=True, separators=(",", ":"))
+candidate, anchor_run = runs["CANDIDATE_REBUILD_RUN_ID"], runs["ANCHOR_REBUILD_RUN_ID"]
+record = records / f"rehearsal-evidence-{key}.json"
+record.write_text(json.dumps({
+    "image_digest": image, "target_dataset": "pmax_marts_verify", "confirmed_value": "91",
+    "rehearsal_passed": True, "option_map_asserted": True, "never_expire_asserted": True,
+    "looker_probes_passed": True, "anchor_rehearsal_applicable": True, "anchor_rebuild_passed": True,
+    "twin_restored": True, "twin_diff_passed": True, "release_proof_passed": True,
+    "anchor_source_commit": "%040d" % 7, "anchor_digest": "test-image@sha256:anchor", "anchor_checkout": anchor,
+    "anchor_hard_failures": 0, "anchor_as_of": day,
+    "anchor_report_uri": f"gs://test-report-bucket/reports/test-pmax-project/{anchor_run}.md",
+    "proof": {"status": "PASSED", "image_digest": image, "run_day": day, "population_run_id": population_run,
+              "population_t": t, "candidate_rebuild_run_id": candidate, "anchor_rebuild_run_id": anchor_run,
+              "candidate_snapshot": {"path": live + "/candidate/snapshot.duckdb", "sha256": "1" * 64,
+                                     "tables": fourteen},
+              "anchor_snapshot": {"path": live + "/anchor/snapshot.duckdb", "sha256": "2" * 64, "tables": eight},
+              "checker": {"passed": True, "tables": fourteen, "exit": 0},
+              "diff": {"passed": True, "tables": eight, "exit": 0},
+              "caps": {"passed": True, "run_id": candidate,
+                       "steps": {name: {"class": "billed", "measured": 10485760, "passed": True}
+                                 for name in new_step_names(Path(anchor) / "src/pmax_pack/manifest.yaml")}}}}))
+rebuild = f"rebuild-{day}-20261206-080000000000-p70-" + "4" * 16
+validation = records / f"signed-review-validation-{key}.json"
+validation.write_text(json.dumps({
+    "validated": True, "decision": "GO", "image_digest": image, "run_id": rebuild,
+    "recorded_run_started_at": "2026-12-06T08:00:00+00:00",
+    "report_uri": f"gs://test-report-bucket/reports/test-pmax-project/{rebuild}.md",
+    "parity_run_id": "parity-fixture", "reviewer": "operator@example.test",
+    "reviewed_at": "2026-12-06T08:45:00+00:00", "validated_at": "2026-12-06T08:46:00+00:00"},
+    indent=2, sort_keys=True) + "\n")
+(records / f"upgrade-rebuild-evidence-{key}.json").write_text(json.dumps({
+    "run_id": rebuild, "image_digest": image, "mode": "rebuild", "status": "SUCCESS",
+    "started_at": "2026-12-06T08:00:00Z"}))
+# The second signature of the generation, as phases 70, 80 and 85 and the
+# driver record it in the ladder continuation: an earlier rebuild reviewed,
+# then the review of this one, each bound to its parity and recorded with the
+# validation bytes the continuation keeps.
+continuation = records / "ladder-continuation.json"
+ladder = json.loads(continuation.read_text())
+first = {"run_id": f"rebuild-{day}-20261206-060000000000-p70-" + "5" * 16, "image_digest": image, "mode": "rebuild",
+         "status": "SUCCESS", "started_at": "2026-12-06T06:00:00Z"}
+parity = {"parity_run_id": "parity-fixture", "date": day}
+text = validation.read_text()
+earlier = json.dumps({**json.loads(text), "run_id": first["run_id"],
+                      "recorded_run_started_at": "2026-12-06T06:00:00+00:00"})
+targets, reviews = [], []
+for target, kept in ((first, earlier),
+                     (json.loads((records / f"upgrade-rebuild-evidence-{key}.json").read_text()), text)):
+    digest = hashlib.sha256(kept.encode()).hexdigest()
+    targets.append({"run": target, "parity": parity, "review": {"run_id": target["run_id"], "sha256": digest}})
+    reviews.append({"run_id": target["run_id"], "parity_run_id": parity["parity_run_id"], "sha256": digest,
+                    "validation": kept, "recorded_at": "2026-12-06T08:46:00+00:00",
+                    "target_run_id": target["run_id"], "parity": parity})
+ladder["review_binding"] = {"generation": generation, "image": image, "reviews": reviews, "targets": targets}
+continuation.write_text(json.dumps(ladder))
+(records / f"population-evidence-{key}.json").write_text(json.dumps({"image_digest": image, "entries": [
+    {"run_day": day, "run_id": population_run, "generation": generation, "started_at": "2026-12-06T07:00:00.000000Z",
+     "t": t}]}))
+floor = [{"row_count": "4", "observed_days": "2", "latest_observed_day": "2026-12-05"}]
+baseline = records / f"observation-before-{key}-{generation}-pass1.json"
+for path in (baseline, records / "observation-before.json"):
+    path.write_text(json.dumps(floor))
+state_path = Path(live) / "upgrade-resume-state.json"
+state = json.loads(state_path.read_text())
+state["query_answers"] = [
+    {"contains": "AS run_rows", "rows": [
+        {"table_name": table, "row_count": "10", "run_rows": "10", "run_ids": "1", "run_id": population_run,
+         "as_of_rows": "10", "as_of_days": "1", "as_of": day} for table in fourteen]},
+    {"contains": "event_ts >= TIMESTAMP(@t)", "rows": [
+        {"run_id": run_id, "first_event": "2026-12-06T09:00:00.000000Z", "status": "SUCCESS", "mode": "rebuild",
+         "as_of": day} for run_id in runs.values()]}]
+state_path.write_text(json.dumps(state))
+values = {"RUN_DAY": day, "CONFIG_LOCAL": config, "STORAGE": "window", "REPORTING_WINDOW_DAYS": "90",
+          "POPULATION_RUN_ID": population_run, "POPULATION_T": t, "POPULATION_TABLE_ROWS": counts, **tags, **runs,
+          "REHEARSAL_RECORD_SHA256": hashlib.sha256(record.read_bytes()).hexdigest(),
+          # The sha256 the driver keeps after phase 85 wrote the validation.
+          "REVIEW_VALIDATION_SHA256": hashlib.sha256(validation.read_bytes()).hexdigest(),
+          "OBSERVATION_PASS1_RECORD": str(baseline),
+          "OBSERVATION_SQL": "SELECT COUNT(*) AS row_count, COUNT(DISTINCT observed_date) AS observed_days, "
+                             "MAX(observed_date) AS latest_observed_day FROM `test-pmax-project.pmax_raw.raw_observations`"}
+for name, value in values.items():
+    print(f"{name}={value}")
+PY
+  fi
   : >"$LIVE/$route-resume-calls.jsonl"
   : >"$LIVE/$route-resume.status"
   resume_step "$route" resume
@@ -223,6 +450,10 @@ for route in first upgrade; do
   resume_step "$route" policy
   resume_step "$route" resume
 done
+
+[[ -z "${PMAX_TEST_LIVE_DUMP:-}" ]] || \
+  cp "$LIVE"/*.out "$LIVE"/*.status "$LIVE"/*.jsonl "$LIVE"/*.log "$LIVE"/*-state.json \
+    "$LIVE"/*-disabled-from "$LIVE"/*-disabled-to "$PMAX_TEST_LIVE_DUMP/"
 
 "$FAKE_PYTHON" - "$LIVE" <<'PY'
 import json
@@ -335,12 +566,51 @@ for route in ("first", "upgrade"):
             continue
         if call["args"][:3] in (["monitoring", "policies", "create"], ["monitoring", "policies", "update"]):
             order["policy"] = index
+        if call["args"][:4] == ["run", "jobs", "executions", "list"]:
+            order.setdefault("idle", index)
         if call["args"][:4] == ["scheduler", "jobs", "update", "http"]:
             order.setdefault("retries", index)
         if call["args"][:3] == ["scheduler", "jobs", "resume"]:
             order.setdefault("resume", index)
-    check(set(order) == {"policy", "retries", "resume"} and order["policy"] < order["retries"] < order["resume"],
-          f"the retries must follow the missed-night policy and precede the resume: {order}")
+    check(set(order) == {"policy", "idle", "retries", "resume"}
+          and order["policy"] < order["idle"] < order["retries"] < order["resume"],
+          f"the retries must follow the missed-night policy and the idle check and precede the resume: {order}")
+    check(sum(c["args"][:4] == ["run", "jobs", "executions", "list"] for c in resume_calls) == 1,
+          "phase 95 ran its idle check on a refused step or more than once")
+    resumed_out = (live / f"{route}-resume-resume.out").read_text()
+    if route == "first":
+        # The release's step before the resume has no previous image to prove on a
+        # first install: it returns at once and reads nothing.
+        check("release proof not applicable: no previous image" in resumed_out,
+              "phase 95 did not report its release proof step as not applicable without a previous image")
+        check(not any(c["args"][:3] == ["run", "jobs", "describe"] or "query" in c["args"] for c in resume_calls),
+              "phase 95 read the job or queried BigQuery although no previous image exists")
+    else:
+        # The upgrade's step before the resume ran on the records and the
+        # shell values phases 75, 85 and 88 leave: the rehearsal record by its
+        # sha256, the review's rebuild, then the re-check of the job's image,
+        # the publication and the ledger since T, after the idle check and
+        # before the retries. The observation gate read the floor first.
+        check("PROOF  RESUME  the rehearsal record holds this launch's twin proof" in resumed_out
+              and "holds exactly the 3 runs phase 88 proved" in resumed_out
+              and "release proof not applicable" not in resumed_out,
+              "phase 95 of the upgrade did not run the release's check before the resume: " + resumed_out[-900:])
+        reads = [index for index, call in enumerate(resume_calls) if call["exit"] == 0 and (
+            call["args"][:3] == ["run", "jobs", "describe"] or "AS run_rows" in " ".join(call["args"])
+            or "event_ts >= TIMESTAMP(@t)" in " ".join(call["args"]))]
+        check(len(reads) == 3 and "idle" in order and "retries" in order
+              and order["idle"] < min(reads) and max(reads) < order["retries"],
+              f"the re-check must read the job, the publication and the ledger after the idle check and "
+              f"before the retries: {reads}, {order}")
+        records = live / "upgrade-root/deployments/test-pmax-project"
+        gate = next(records.glob("observation-gate-*.json"), None)
+        check(gate is not None and json.loads(gate.read_text()).get("no_regression") is True,
+              "phase 95 of the upgrade wrote no observation gate record")
+    # The resume was marked for the generation and image of the route's continuation.
+    ladder = json.loads((live / f"{route}-root/deployments/test-pmax-project/ladder-continuation.json").read_text())
+    check((ladder.get("resume_mark") or {}).get("image") == ladder["image_ref"]
+          and ladder["resume_mark"]["generation"] == ladder["generation"],
+          f"phase 95 did not mark the resume of the route's continuation: {ladder.get('resume_mark')}")
     # 65: the config object exists.
     check("gs://test-config-bucket/test.yaml" in state.get("objects", {}), "phase 65 uploaded no config")
     leaves = [" ".join(a for a in c["args"] if not a.startswith("-"))[:40] for c in calls]

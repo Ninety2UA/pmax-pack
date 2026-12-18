@@ -1,0 +1,352 @@
+{
+  "conv_asset": {
+    "columns": [
+      "account_id",
+      "ad_network_type",
+      "all_conversions",
+      "all_conversions_value",
+      "asset_group_id",
+      "asset_id",
+      "campaign_id",
+      "conversion_action",
+      "conversion_action_name",
+      "conversions",
+      "conversions_value",
+      "date",
+      "field_type",
+      "loaded_at",
+      "query_hash",
+      "run_id"
+    ],
+    "sha256": "4d1f3302fda25195ae91c193c56f4e82235a4f2bddac403fa7361d5c15738a10",
+    "query_hash": "df6212cd9ace964e7b7c3b8be1f358fe5c87e1dfa419b57aca361ceb4b3279c5"
+  },
+  "conv_asset_group": {
+    "columns": [
+      "account_id",
+      "ad_network_type",
+      "all_conversions",
+      "all_conversions_value",
+      "asset_group_id",
+      "asset_group_name",
+      "campaign_id",
+      "conversion_action",
+      "conversion_action_name",
+      "conversions",
+      "conversions_value",
+      "date",
+      "loaded_at",
+      "query_hash",
+      "run_id"
+    ],
+    "sha256": "e01786a656fe64242f371336d5ba373f9d39ea1d3c647762334f51cafd969762",
+    "query_hash": "253e684fe47ab785fa0d9ffd59b55defe7b0aa252fb40697c44dc05d3e560133"
+  },
+  "conv_campaign": {
+    "columns": [
+      "account_id",
+      "ad_network_type",
+      "all_conversions",
+      "all_conversions_value",
+      "campaign_id",
+      "campaign_name",
+      "conversion_action",
+      "conversion_action_name",
+      "conversions",
+      "conversions_value",
+      "date",
+      "loaded_at",
+      "query_hash",
+      "run_id"
+    ],
+    "sha256": "be2f198908fe2bbae8e5f419c5cbd699ef268ce99def46df8a2f51c98597e2be",
+    "query_hash": "09355dc8ee7e937369c0387d685aa121c2cc9c71d8e0e478904ad516caaf6574"
+  },
+  "entities_asset": {
+    "columns": [
+      "account_id",
+      "asset_group_id",
+      "asset_id",
+      "asset_name",
+      "asset_type",
+      "campaign_id",
+      "image_height_pixels",
+      "image_url",
+      "image_width_pixels",
+      "loaded_at",
+      "orientation",
+      "query_hash",
+      "run_id",
+      "snapshot_date",
+      "text",
+      "video_id",
+      "video_title"
+    ],
+    "sha256": "f832e6a2124b8c130716f3d7e9e750c836ff5771a75cdfb17ef691b3097b801c",
+    "query_hash": "b64ab804205b498367150249a18e54eb6b354a1cf0756e610ca763171b2ddd01"
+  },
+  "entities_asset_group": {
+    "columns": [
+      "account_id",
+      "ad_strength",
+      "ad_strength_action_items",
+      "asset_group_id",
+      "asset_group_name",
+      "campaign_id",
+      "final_urls",
+      "loaded_at",
+      "primary_status",
+      "primary_status_reasons",
+      "query_hash",
+      "run_id",
+      "snapshot_date",
+      "status"
+    ],
+    "sha256": "e0c6dd7150c25fa85a99ce11e295f85d01959dcbc3438ca7d800e1a844589c90",
+    "query_hash": "93d0a4e0880ab8161cc8f1c66c9f39e77a576109f692223e6fc941c65782d487"
+  },
+  "entities_asset_group_asset": {
+    "columns": [
+      "account_id",
+      "asset_group_id",
+      "asset_id",
+      "campaign_id",
+      "field_type",
+      "loaded_at",
+      "primary_status",
+      "primary_status_reasons",
+      "query_hash",
+      "run_id",
+      "snapshot_date",
+      "source",
+      "status"
+    ],
+    "sha256": "74a97032a2a6dc9d1ba2dcfa9c47bcc7b85aca0b044e9f3d3d8f74e02f4bdcdb",
+    "query_hash": "b64ab804205b498367150249a18e54eb6b354a1cf0756e610ca763171b2ddd01"
+  },
+  "entities_asset_group_signal": {
+    "columns": [
+      "account_id",
+      "approval_status",
+      "asset_group_id",
+      "audience",
+      "campaign_id",
+      "loaded_at",
+      "query_hash",
+      "run_id",
+      "search_theme",
+      "signal_resource_name",
+      "snapshot_date"
+    ],
+    "sha256": "60be6010e0837378d2784210a827fb2888eea333607ebdc4ab0e6c63b94b4ea9",
+    "query_hash": "2c0da9d310b1e4aad1ec7caefb4f7e3994699d0b0247ec2bdbbba0201011f924"
+  },
+  "entities_campaign": {
+    "columns": [
+      "account_id",
+      "advertising_channel_type",
+      "asset_automation_settings",
+      "budget_amount_micros",
+      "budget_explicitly_shared",
+      "budget_id",
+      "budget_period",
+      "campaign_id",
+      "campaign_name",
+      "end_date_time",
+      "loaded_at",
+      "negative_geo_target_type",
+      "positive_geo_target_type",
+      "primary_status",
+      "primary_status_reasons",
+      "query_hash",
+      "run_id",
+      "snapshot_date",
+      "start_date_time",
+      "status"
+    ],
+    "sha256": "f50ef8ffc2e32e19dae9c4b2a9aa8e8433ddba1f220f7ea8dc22186196d0bf16",
+    "query_hash": "7a7f725d88cd67fe7dc0955a1de4b641c5c5f9e03095734c5888271bbbb096f0"
+  },
+  "entities_campaign_asset": {
+    "columns": [
+      "account_id",
+      "advertising_channel_type",
+      "asset_id",
+      "asset_resource_name",
+      "campaign_id",
+      "field_type",
+      "loaded_at",
+      "primary_status",
+      "primary_status_reasons",
+      "query_hash",
+      "run_id",
+      "snapshot_date",
+      "status"
+    ],
+    "sha256": "379209664f26471aebc78712414f24a53bbb961758ccbb7df39f1037b2fcff5d",
+    "query_hash": "e17d336c74b776883b18e22e1aa7aab2955cdb9ef396916b2312d7eb92d18da5"
+  },
+  "entities_conversion_action": {
+    "columns": [
+      "account_id",
+      "category",
+      "click_through_lookback_window_days",
+      "conversion_action_id",
+      "conversion_action_name",
+      "conversion_action_type",
+      "counting_type",
+      "include_in_conversions_metric",
+      "loaded_at",
+      "primary_for_goal",
+      "query_hash",
+      "run_id",
+      "snapshot_date",
+      "status",
+      "view_through_lookback_window_days"
+    ],
+    "sha256": "b222e25495859af56d9bfb4fe223c01728ee3872e7e4e4b5615ca1f43eaf0a84",
+    "query_hash": "da2dbf0b91a3337237d73e92e85e243f796e934fd5b2d4de625f9ee86d511731"
+  },
+  "entities_customer": {
+    "columns": [
+      "account_id",
+      "currency_code",
+      "descriptive_name",
+      "loaded_at",
+      "manager",
+      "query_hash",
+      "run_id",
+      "snapshot_date",
+      "status",
+      "time_zone"
+    ],
+    "sha256": "ef73291e8b25ce0c1228f3323a2505b8c91d1bcc93e156fc1c732974f0886700",
+    "query_hash": "388141154366138aa91d80526071206f3d176fa20f0c16830ff2c817075cbb56"
+  },
+  "entities_customer_asset": {
+    "columns": [
+      "account_id",
+      "asset_id",
+      "asset_resource_name",
+      "field_type",
+      "loaded_at",
+      "primary_status",
+      "primary_status_reasons",
+      "query_hash",
+      "run_id",
+      "snapshot_date",
+      "status"
+    ],
+    "sha256": "83904c9d1264c20d2112ef52820c598f4bbb5bb97e0233e4b0063c591cfd2722",
+    "query_hash": "6f627b8df3b2bb4a1efdd28cd1b9a9e6af2bbc62c674877ac240d4e4aa18903c"
+  },
+  "lag_asset_group": {
+    "columns": [
+      "account_id",
+      "ad_network_type",
+      "all_conversions",
+      "all_conversions_value",
+      "asset_group_id",
+      "asset_group_name",
+      "campaign_id",
+      "conversion_action",
+      "conversion_action_name",
+      "conversion_lag_bucket",
+      "conversions",
+      "conversions_value",
+      "date",
+      "loaded_at",
+      "query_hash",
+      "run_id"
+    ],
+    "sha256": "e09b5fec69abdc27e4a81f0b7b3369314d6e484e59f27f79df9d8b8db8de0ec2",
+    "query_hash": "587450f0d38fce59faa5f3d63c87bcf1845bcb24f816bb04a3accce970b325ae"
+  },
+  "lag_campaign": {
+    "columns": [
+      "account_id",
+      "ad_network_type",
+      "all_conversions",
+      "all_conversions_value",
+      "campaign_id",
+      "campaign_name",
+      "conversion_action",
+      "conversion_action_name",
+      "conversion_lag_bucket",
+      "conversions",
+      "conversions_value",
+      "date",
+      "loaded_at",
+      "query_hash",
+      "run_id"
+    ],
+    "sha256": "3beaa02a8d0abd07e75c47336ee314303b476c51b7fdf9e94dc53e771fdf477c",
+    "query_hash": "aa476ef62ec30fe9c2c052cfa7925054bf431366948caf63b55ea084f45a86a7"
+  },
+  "volume_asset": {
+    "columns": [
+      "account_id",
+      "ad_network_type",
+      "all_conversions",
+      "all_conversions_value",
+      "asset_group_id",
+      "asset_id",
+      "campaign_id",
+      "clicks",
+      "conversions",
+      "conversions_value",
+      "cost_micros",
+      "date",
+      "field_type",
+      "impressions",
+      "loaded_at",
+      "query_hash",
+      "run_id"
+    ],
+    "sha256": "196e87b2a43bb303395ae006e68151cc372797f122003a6156d2940ae1d0c98d",
+    "query_hash": "17cd5373585797ce8af37ddb6d291f7a95bbc6989a122b5817504b1fd53db2f3"
+  },
+  "volume_asset_group": {
+    "columns": [
+      "account_id",
+      "ad_network_type",
+      "all_conversions",
+      "all_conversions_value",
+      "asset_group_id",
+      "asset_group_name",
+      "campaign_id",
+      "clicks",
+      "conversions",
+      "conversions_value",
+      "cost_micros",
+      "date",
+      "impressions",
+      "loaded_at",
+      "query_hash",
+      "run_id"
+    ],
+    "sha256": "2396c1ff3b3cdc33d827be8f68aa22b3e5f8f207434824219171eb4120a95cb4",
+    "query_hash": "a516f5accb98f6c4133e5bd9be5adf174ebc2d83c4718cedf6dab5ce05878738"
+  },
+  "volume_campaign": {
+    "columns": [
+      "account_id",
+      "ad_network_type",
+      "all_conversions",
+      "all_conversions_value",
+      "campaign_id",
+      "campaign_name",
+      "clicks",
+      "conversions",
+      "conversions_value",
+      "cost_micros",
+      "date",
+      "impressions",
+      "loaded_at",
+      "query_hash",
+      "run_id"
+    ],
+    "sha256": "4e6abba98828faf3ab6eaf02d870cd522c6eab5c1cd47f8212b1e657dd7330fa",
+    "query_hash": "5aeb8d4ef8128456955d59dc733033453c780a1499bfbc97e570eb19ca3dbee0"
+  }
+}

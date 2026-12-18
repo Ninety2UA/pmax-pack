@@ -31,7 +31,7 @@ dependencies allow; ledger rows written before v2.2.0 name its three former
 stages `score`, `lag` and `cohort` instead. Manifest steps run in a pool
 of 24 workers, and when more steps are ready than workers are free, the step
 with the longest chain of steps still behind it starts first. Raw loads
-run in a pool of 17 workers, one per raw table; the per-table metadata calls
+run in a pool of 25 workers, one per raw table; the per-table metadata calls
 before them run in the same pool, and every one finishes before a load starts. At the start of each manifest call one table listing per target
 dataset shows which tables exist, and a `ddl` step whose table already exists
 is not submitted, since its `CREATE TABLE IF NOT EXISTS` would change nothing. A dry run, `rebuild --dry-run` included, still submits every step. Views
@@ -43,7 +43,7 @@ each table's columns; their rows carry that query's `query_hash`.
 The default reporting window is 90 days.
 The daily pull includes the partial run day; reporting publishes complete
 click days from `as_of - reporting_window_days` through `as_of - 1`. Reporting
-DDL runs before one transaction replaces all eight reporting tables. A HARD
+DDL runs before one transaction replaces all reporting tables. A HARD
 validation failure stops before publish, leaving the previous reporting
 generation available. Marts can therefore be newer than the reporting tables.
 
@@ -113,7 +113,9 @@ minutes, so a long rebuild keeps its lease while it makes progress. A run
 refuses to write once less than five minutes of its lease remain, and a
 report read is bounded by 300 s or the lease time left and refused once the
 lease expired. A run whose lease was taken over fails at its next renewal or
-before its next raw table write, naming the lost lease. An execution killed
+before its next raw table write, naming the lost lease. When one breakdown
+worker loses the lease while another fails, the run fails as the lost lease
+and writes no failure report. An execution killed
 without SIGTERM keeps the lease until it expires; the run that then takes it
 over writes the missing exit row: FAILED, `ended without an exit row; closed
 by run <run id>`. A live run also closes a run older than 25 h that holds no
@@ -124,8 +126,9 @@ lease in that state closes no stale run that night.
 
 These safeguards cost a healthy night about 4 to 7 s: one read of the
 verification lease and one ledger query at start, a lease check before each
-of the 17 raw table writes, and the `entities_customer` load held back until
-the other loads finished. In return no run replaces raw tables under a lease
+of the 19 raw table writes of families A to D, before each part load of the
+five breakdown tables and before their swap, and the `entities_customer` load
+held back until the other loads finished. In return no run replaces raw tables under a lease
 it lost, a partial load never leaves a snapshot day that reads as complete,
 and every run that died without an exit row gets one.
 
@@ -184,8 +187,8 @@ the saved-config fallback if the upgrade cannot finish before the next morning.
 Use the migration guide's [invocation convention](migrations/v2.1.0.md#invocation-convention)
 for `REGION`, credentials, `EVIDENCE` and the private scratch directory.
 On every paused scheduled morning from
-step 0 through phase-95 resume, check PAUSED and no live lease/incomplete
-execution.
+step 0 through phase-95 resume, check PAUSED, no live or verify lease and no
+incomplete execution.
 
 Before the manual execution, use the configured `REPORT_BUCKET` and run
 these readbacks as the operator. Raw outputs stay in `EVIDENCE_SCRATCH`:
@@ -196,11 +199,13 @@ gcloud scheduler jobs describe pmax-pack-daily --project="$PROJECT" \
 gcloud run jobs executions list --job=pmax-pack-daily --project="$PROJECT" \
   --region="$REGION" --format=json --quiet \
   > "$EVIDENCE_SCRATCH/executions.json" 2> "$EVIDENCE_SCRATCH/idle.err"
-if gcloud storage objects describe "gs://$REPORT_BUCKET/lease.json" \
+if CLOUDSDK_CORE_CONSOLE_LOG_FORMAT=standard \
+  gcloud storage objects describe "gs://$REPORT_BUCKET/lease.json" \
   --project="$PROJECT" --format=json --quiet \
   > "$EVIDENCE_SCRATCH/lease-metadata.json" 2> "$EVIDENCE_SCRATCH/lease-read.err"; then
   LEASE_PRESENT=1
-elif grep -Eq '(^|[^0-9])404([^0-9]|$)|NotFoundException' "$EVIDENCE_SCRATCH/lease-read.err"; then
+elif uv run python deploy/lib/storage_absent.py "gs://$REPORT_BUCKET/lease.json" \
+    "$EVIDENCE_SCRATCH/lease-read.err"; then
   LEASE_PRESENT=0
   echo 'lease absent'
 else
@@ -212,8 +217,15 @@ fi
 Require Scheduler's result to be `PAUSED`. For every returned execution,
 require a nonempty `status.completionTime`; an empty list is acceptable, an
 unreadable list is not. Inspect the lease describe exit status immediately:
-only a confirmed `404`/`NotFoundException` proves absence. A permission,
-network or other error is NO-GO. If the object exists, read its body:
+only gcloud's not-found line for that very object proves absence, read line
+by line by `deploy/lib/storage_absent.py` as the ladder's idle check reads it
+(run these checks from the product folder). Keep
+`CLOUDSDK_CORE_CONSOLE_LOG_FORMAT=standard` on the describe so no line carries
+a timestamp. A refused read (permission or authentication), another status,
+an `HTTPError 404` line, a second error or any other text is NO-GO, and so is
+a `404` that appears only inside a bucket, dataset or project name. Beside the
+not-found line only the SDK's access token cache warnings for a locked cache
+and its log directory warning may stand; any other warning is NO-GO too. If the object exists, read its body:
 
 ```bash
 if [[ "$LEASE_PRESENT" == 1 ]]; then
@@ -238,9 +250,51 @@ PY_LEASE_READ
 fi
 ```
 
-An expired lease alone does not prove a Cloud Run execution stopped; all three
-checks must pass. Record the UTC check time, Scheduler state, incomplete
-execution count, and lease absent/expired result, then remove the raw files.
+A rebuild into the verify datasets holds a lease of its own, named after the
+`marts_verify` dataset of the config. Read it the same way: set
+`VERIFY_DATASET` to that dataset's name, then
+
+```bash
+VERIFY_LEASE="gs://$REPORT_BUCKET/lease-$VERIFY_DATASET.json"
+if CLOUDSDK_CORE_CONSOLE_LOG_FORMAT=standard \
+  gcloud storage objects describe "$VERIFY_LEASE" --project="$PROJECT" \
+  --format=json --quiet > /dev/null 2> "$EVIDENCE_SCRATCH/verify-lease-read.err"; then
+  gcloud storage cat "$VERIFY_LEASE" --project="$PROJECT" --quiet \
+    > "$EVIDENCE_SCRATCH/verify-lease.json"
+  uv run python - "$EVIDENCE_SCRATCH/verify-lease.json" <<'PY_VERIFY_LEASE_READ'
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+try:
+    value = json.loads(Path(sys.argv[1]).read_text())
+    expires = datetime.fromisoformat(value['expires_at'].replace('Z', '+00:00'))
+    if expires.tzinfo is None:
+        raise ValueError('missing timezone')
+except (ValueError, KeyError, TypeError, AttributeError):
+    raise SystemExit('NO-GO: cannot prove the verify lease expired') from None
+if expires > datetime.now(timezone.utc):
+    raise SystemExit('NO-GO: verify lease held; wait for the twin rebuild')
+print('verify lease expired')
+PY_VERIFY_LEASE_READ
+elif uv run python deploy/lib/storage_absent.py "$VERIFY_LEASE" \
+    "$EVIDENCE_SCRATCH/verify-lease-read.err"; then
+  echo 'verify lease absent'
+else
+  echo 'NO-GO: cannot prove the verify lease absent'
+  exit 1
+fi
+```
+
+The same rule decides the verify lease: a refused read (permission or
+authentication) is NO-GO, checked before anything else, and only the
+not-found answer for `$VERIFY_LEASE` itself proves it absent. A lease left by a killed rebuild frees itself at its `expires_at`, at
+most 7 hours after its last renewal.
+
+An expired lease alone does not prove a Cloud Run execution stopped; every
+check must pass. Record the UTC check time, Scheduler state, incomplete
+execution count, and the live and verify lease absent/expired results, then
+remove the raw files.
 Wait outside the ladder for a live holder; never delete or overwrite the lease
 to make the checks pass. This follows `assert_ladder_idle` in `deploy/deploy.sh`.
 Only after these checks, execute the manual run:
@@ -299,8 +353,11 @@ changes them. Phase 70 starts one supervised incremental
 `run` as the plan probe; its `pending_after` is authoritative. A zero ends the
 loop after that one execution, which still counts against
 `PMAX_FIRST_RUN_MAX_EXECUTIONS`.
-After the drain, phase 70 rebuilds history with `--window-start` at the clamped
-start. Every repeated phase-70 invocation includes the full applicable sequence.
+After the drain, phase 70 rebuilds history with `--window-start` at the earlier of
+the start and the run date minus `reporting_window_days`, clamped to the wall: a
+rebuild never starts after that floor, because publish replaces the whole reporting
+window. The start still bounds the fetch. Phase 00 refuses a start after the run
+date. Every repeated phase-70 invocation includes the full applicable sequence.
 
 For a reviewed historical repair after checkpoint reset, invoke backfill from
 the product root with the normal config and credential inputs:
@@ -390,7 +447,7 @@ uv run python scripts/twin_diff.py snapshot --twin --out SNAPSHOTS/twin
 uv run python scripts/twin_diff.py diff SNAPSHOTS/live SNAPSHOTS/twin
 ```
 
-`snapshot` copies the eight published tables (`--with-marts` adds the mart
+`snapshot` copies the fourteen published tables (`--with-marts` adds the mart
 tables, `--tables` names others) into `snapshot.duckdb` in the output folder.
 `--twin` reads the reporting verify and marts verify datasets. `diff` compares
 each table on its key columns and prints rows only in A, rows only in B, and
@@ -425,10 +482,23 @@ config's (default: the config's `reporting_window_days`, else 90).
 | 6 `gads` | each export row against `performance_campaign` summed over networks for the same campaign and day, week or range, at the precision the export shows (clicks and impressions exactly, other figures rounded half up to the export's decimals). It fails on a difference, and on an export with no figure inside the published days |
 | 7 `cohort_values` | each campaign and asset-group cohort cell against the latest raw lag rows by the bucket-to-age rule of `int_lag_prefix.sql` (an uncapped final window rung against every lag row with a known lag, one off a bucket boundary against the raw total), and each asset cell against the stored observation `int_observation_cells.sql` selects, on the windows check 8 derives. It fails on a number, unknown-lag sum, provenance or unavailable reason the raw data does not give, a cell published twice, or a complete window rung that does not reconcile with Google's click-day total: the volume row for `PRIMARY` and `ALL_CONVERSIONS`, the action's own conversion row for a named action |
 | 8 `cohort_rows` | the cohort rows and their `window_days`, `window_provenance` and `is_window_rung` against those the raw data, the config and the settings snapshots give by the rules of `int_lookback_windows.sql`, read from the marts dataset's stored snapshot days, else from the latest raw loads. An action's window follows a setting changed after the click ([cohorts](cohorts.md)). It fails on a missing row, an extra row or a window column that differs |
-| 9 `published_as_of` | the dates, `as_of` and `run_id` of every published table. It fails on a row dated outside the published window or without an `as_of` or `run_id`, on more than one `as_of` or run across the tables, or on an `as_of` other than `--as-of` |
+| 9 `published_as_of` | the dates, `as_of` and `run_id` of all fourteen published tables. It fails on a missing table, a row of a window table dated outside the published window, a row of `asset_approvals` that is not the snapshot of `as_of`, a row without an `as_of` or `run_id`, more than one `as_of` or run across the tables, an `as_of` other than `--as-of`, or a run other than `--expect-run-id` |
+| 10 `breakdown_coverage` | the coverage of the five breakdown tables. The expected accounts are those of the raw customer snapshot of `as_of`, of `campaign_truth` and of `breakdown_coverage` in the published window. It fails when no account is expected, when an expected account and day lacks a coverage row for one of the five tables or has rows of two runs, when the raw rows of a table and day are not the rows of the covering run, or when they are not as many as the coverage counts. A raw table it cannot find fails; it is not read as a table without rows |
+| 11 `breakdown_tables` | each breakdown table against the covered raw load of its report, summed by every dimension Google returned: the rows each table publishes (for `product_groups` the units of the Shopping source), keys both ways with NULL matching NULL, counts exactly, cost in whole micros, conversions within the tolerance, NULL apart from 0. It also derives each attribute as of the day with its provenance: campaign name and status, account currency, country code and name, and a listing group's asset group name, path and root flag. It fails on a difference, a missing coverage table or raw table, raw rows no coverage row of their run counts, and a contracted column the table lacks |
+| 12 `breakdown_cost_bound` | the cost of `search_terms`, `countries`, `products` and `product_groups` per day, account, campaign and network against `campaign_truth` in the same currency. It prints each table's share of the campaign cost per account and currency and the rows without a cost, and fails on every key above the campaign's cost or a missing table. Product conversions above the campaign's are printed, not judged; impressions and clicks are never compared |
+| 13 `asset_approvals` | `asset_approvals` of `as_of` against a walk over the raw link snapshots on the complete days (`--marts-dataset`, else the raw rule): the links, their names as of that day, the statuses, the policy state, the topic and type pairs, and each status's date and basis. It fails on any difference |
 
 There is no check 5: the pipeline's nightly assertion `assert_cross_grain_identity` compares the two cohort
 grains with each other.
+
+Checks 10 to 13 judge the published window of `as_of` whatever `--start` and
+`--end` say. `--expect-run-id RUN` names the run all fourteen tables must
+carry. The pipeline's own cost bound is a SOFT warning that still publishes;
+check 12 fails instead, so a run whose breakdown cost passed the campaign's
+on some day fails the checker unless `--allow breakdown_cost_bound` names it.
+The upgrade ladder runs the checker in phase 75 on the live tables and in
+phase 88 on the twin, with `--as-of`, `--raw-as-of` and `--expect-run-id` and
+without `--allow`.
 
 The date range defaults to the reporting window that ends the day before the
 run day (`as_of` minus `reporting_window_days` through `as_of` minus one day),
@@ -488,7 +558,9 @@ statistics of every query job whose wait ended with the job done: the billed
 bytes of the job (a script's include its statements) and the statements a
 script ran, which `Total jobs` does not count. `finished query jobs` says how
 many submissions the two sums cover; a job cancelled or never waited on is
-not in them, and a retried job counts its last attempt only. A second table
+not in them, and a retried job counts its last attempt only. A finished job
+that reports no billed bytes makes the stage's and the step's billed bytes
+`unavailable`, never 0, and its step shows no share of the cap. A second table
 under the stage table gives the same three numbers per stage, and each
 stage's ledger `detail` carries them as `bytes_billed`, `child_jobs` and
 `measured_jobs`. Reconcile real nightly runs only, using the exact run ID and
@@ -916,20 +988,29 @@ lists `20-build-lifecycle`, and otherwise prints what it left out and goes on)
 and destructive recovery are operator-owned. Alert setup also requires the
 operator's evidence and confirmations before resume. Phase 60 leaves the
 Scheduler job paused with no retries; phase 95 sets its three retries after
-it has read back phase 90's missed-night policy as enabled, then resumes it.
+it has read back phase 90's missed-night policy as enabled, found the ladder
+idle and, on an upgrade, passed the release proof, then resumes it.
 
 The [migration guide](migrations/v2.1.0.md) binds config, image, signature and
 ladder generation across two passes. An explicit `PMAX_IMAGE_REF` takes
 precedence; automatic unfinished-generation reuse requires that the tree of the
 product folder at HEAD is the one the generation recorded and that the
-generation is no more than seven days old. A rollback sets `PMAX_IMAGE_REF` to the prior digest
+generation is no more than seven days old. On an upgrade, either image must be one this checkout
+built: phase 50 stops unless `image-build-<digest>.json`, written after each of its builds, names the
+image and the product tree at HEAD and says the build inputs were committed. On an upgrade the age and
+tree check also holds for a named or signed image of the unfinished generation, and a changed, staged,
+untracked or ignored build input (the Dockerfile and its ignore files, `pyproject.toml`, `uv.lock`,
+`README.md`, `LICENSE`, `NOTICE`, `src/`, `deploy/` and the two checkers in `scripts/`) stops the launch
+before phase 25 pauses the Scheduler and again in phase 50. A rollback sets `PMAX_IMAGE_REF` to the prior digest
 only after the schema/config/retention preparation described there. It runs
 the recorded anchor checkout's own ladder without building. The anchor is the
 release live before the upgrade, named in `rollback-anchor.txt`; phase 88
 rehearses its rollback on the twins. A v2.1.0 anchor republishes
 `pmax_reporting` for the recorded reporting date; a v2.0.3 anchor does not
 publish, so reporting stays at the last candidate `as_of`; tell consumers that
-date.
+date. A v2.2.0 anchor's ladder cannot finish as a rollback route from v2.3.0:
+[its migration page](migrations/v2.3.0.md#rollback) runs it unsigned up to
+phase 80 and resumes the Scheduler by hand.
 
 Public CI is fixture-only and credential-free. It never federates to Google
 Cloud. Public CI lints dataset references in the SQL templates under

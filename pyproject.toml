@@ -1,7 +1,7 @@
 [project]
 name = "pmax-pack"
 # The latest release tag (docs/releases/); each release bumps it with the tag.
-version = "2.2.1"
+version = "2.3.0"
 description = "Google Ads Performance Max data engine: gaarf extraction to BigQuery marts"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -36,6 +36,7 @@ dev = [
     "pytest",
     "sqlglot",
     "pyyaml",
+    "pytest-xdist",
 ]
 # The pull-request dependency audit runs the locked, hashed auditor from this
 # group; it is never installed into the image.

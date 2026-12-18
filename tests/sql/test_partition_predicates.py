@@ -818,6 +818,18 @@ PYTHON_DEFERRED = {
         "Python lane: the report reads its own run's assertion rows by run_id "
         "with no event_ts bound."
     ),
+    ("runner", f"{PLACEHOLDER}.v_int_entities_campaign", "e", "snapshot_date"): (
+        "Python lane: the campaign spine of the breakdown marts takes the newest "
+        "campaign snapshot at or before each day, which can be any earlier day, "
+        "so it reads every snapshot up to as_of; it reads one row per campaign "
+        "and day of the facts, not per fact row."
+    ),
+    ("runner", f"{PLACEHOLDER}.v_int_entities_customer", "c", "snapshot_date"): (
+        "Python lane: the currency spine of the breakdown marts takes the newest "
+        "customer snapshot at or before each day, which can be any earlier day, "
+        "so it reads every snapshot up to as_of; it reads one row per account "
+        "and day of the facts, not per fact row."
+    ),
     ("cli", f"{PLACEHOLDER}.stages", "stages", "event_ts"): (
         "Python lane: the report reads the latest parity row with no event_ts "
         "bound."

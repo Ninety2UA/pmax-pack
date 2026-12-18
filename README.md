@@ -6,14 +6,15 @@
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/diagrams/readme-hero-dark-static.png">
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/diagrams/readme-hero-static.png">
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/readme-hero-dark.webp">
-  <img src="docs/diagrams/readme-hero.webp" width="1600" alt="Looping animation of one night: a single Cloud Run Job starts every step in turn. Performance Max rows stream from Google Ads into a new typed-history layer in BigQuery, feed validated marts, pass a validation scan, and one transaction swaps all eight reporting tables to the new generation at once; Looker Studio redraws, the job checks off its run report, and the reporting window moves forward one day.">
+  <img src="docs/diagrams/readme-hero.webp" width="1600" alt="Looping animation of one night: a single Cloud Run Job starts every step in turn. Performance Max rows stream from Google Ads into a new typed-history layer in BigQuery, feed validated marts, pass a validation scan, and one transaction swaps all the reporting tables to the new generation at once; Looker Studio redraws, the job checks off its run report, and the reporting window moves forward one day.">
 </picture>
 
 An operator-owned Google Ads pipeline for BigQuery, with campaign truth, asset
 diagnostics, cohort CPA and ROAS, and a report explaining what each run could prove.
 
-The pack publishes eight tables for Looker Studio. They hold the configured
-reporting window, fully restated each night. The operator chooses whether
+The pack publishes fourteen tables for Looker Studio. Thirteen hold the
+configured reporting window, fully restated each night; `asset_approvals` holds
+the run day's snapshot of asset-link approvals. The operator chooses whether
 older click-day history expires or accumulates. One Cloud Run Job owns
 extraction, validation, publication, and the run ledger.
 
@@ -28,8 +29,8 @@ extraction, validation, publication, and the run ledger.
 | Diagnose a run, rebuild history, or respond to an incident | [Operations](docs/operations.md) |
 | Create the Google Ads credential and pick an access level | [Credentials](docs/credentials.md) |
 | Install, upgrade, run, or roll back the pack | [Deploy and upgrade](#deploy-and-upgrade) |
-| Read the detail of this release's upgrade and rollback | [v2.2.0 migration](docs/migrations/v2.2.0.md) |
-| Review permissions or release changes | [IAM](deploy/iam.md) · [Release notes](docs/releases/v2.2.1.md) |
+| Read the detail of this release's upgrade and rollback | [v2.3.0 migration](docs/migrations/v2.3.0.md) |
+| Review permissions or release changes | [IAM](deploy/iam.md) · [Release notes](docs/releases/v2.3.0.md) |
 
 ## What you get
 
@@ -38,9 +39,10 @@ the source and build that produced it.
 
 | Capability | Delivered behavior |
 |---|---|
-| Reporting | Eight materialized tables in `pmax_reporting`, restricted to the last `reporting_window_days` full click days. The default is 90. |
+| Reporting | Fourteen materialized tables in `pmax_reporting`. Thirteen cover the last `reporting_window_days` full click days (default 90); `asset_approvals` holds the `as_of` snapshot. |
 | Campaign truth | Campaign-level cost, clicks, impressions, and conversions, kept separate from asset attribution. |
 | Asset diagnosis | Asset and asset-group facts, entity history, eligibility reasons, creative attributes, and best-practice score marts. |
+| Breakdowns | Placements, search terms, user countries, products and listing groups of Performance Max campaigns by day, each with the measures Google reports for it, and the approval state of every asset link with the day the pack first saw each status. |
 | Cohorts | Campaign and asset-group lag ladders plus asset observation ladders for every click day that spent money, with explicit `cohort_counting`, provenance, maturity, and unavailable reasons. |
 | History | `window` storage expires old click-day partitions; `incremental` storage retains them and resumes monthly extraction chunks. |
 | Operations | Lease protection, transactional replacements, digest and secret-version pins, Scheduler retries, an alert for a night without a successful run, run reports, audit evidence, and a deployment ladder (the phased sequence that `deploy/deploy.sh` runs) with an operator review and a rehearsed rollback. |
@@ -91,13 +93,13 @@ The datasets have distinct readers and lifetimes:
 |---|---|
 | `pmax_raw` | Landed fact partitions, entity snapshots, and the append-only observation diary. |
 | `pmax_marts` | Typed intermediates (latest row per key, read straight from raw), additive marts, entity history, and score marts. |
-| `pmax_reporting` | The eight dashboard tables. The dedicated read-only Looker service account, `pmax-looker`, has its only data grant here. |
+| `pmax_reporting` | The fourteen dashboard tables. The dedicated read-only Looker service account, `pmax-looker`, has its only data grant here. |
 | `pmax_ops` | Run and stage evidence, assertions, and extraction checkpoints. |
 | `pmax_marts_verify`, `pmax_reporting_verify` | The paired rebuild and migration rehearsal destinations. A rebuild into them holds a lease of its own, so two cannot write the same tables. |
 | Snapshot and parity datasets | Upgrade evidence and isolated comparison work, with their own access boundaries. |
 
 A reporting publication first prepares table schemas, then replaces the
-contents of all eight tables in one transaction. A HARD validation failure
+contents of all fourteen tables in one transaction. A HARD validation failure
 prevents that publication. The marts may then contain the attempted generation,
 while readers keep the previous reporting generation. The SQL uses BigQuery's
 [atomic multi-table transaction support](https://docs.cloud.google.com/bigquery/docs/transactions).
@@ -122,12 +124,17 @@ extract -> load -> observe -> backfill -> build
         -> validate -> publish -> report
 ```
 
-Extraction runs the 16 queries through a bounded pool and spools rows per table
-(one query feeds both `entities_asset` and `entities_asset_group_asset`).
+Extraction runs 23 queries. The five breakdown queries come first, on two
+workers: each table is fetched in date chunks, loaded in parts into a landing
+table, and counted per account and day. Their spools are closed before the
+other 18 queries run through a bounded pool and spool rows per table (one
+query feeds both `entities_asset` and `entities_asset_group_asset`).
 A failed query is retried, so one transient Google Ads error does not fail the
 night. No load begins until extraction succeeds for every required account.
-Each fact table then gets one landing load and its own transactional range
-replacement; entity snapshot loads share the 17-worker load pool. The
+The five breakdown tables and `breakdown_coverage`, which holds their counts,
+are replaced together in one transaction. Each other fact table gets one
+landing load and its own transactional range replacement; entity snapshot
+loads share the 25-worker load pool. The
 replacement clears empty days inside the fetched interval and leaves trailing
 days outside it untouched. Landing tables have a 24-hour expiration and a
 guarded cleanup path.
@@ -150,7 +157,8 @@ assertions, and report collectors one at a time.
 The nightly pull and click-keyed transforms include the partial run day:
 `as_of - R` through `as_of`, where `R = reporting_window_days`. Reporting
 publication excludes that partial day and exposes `as_of - R` through
-`as_of - 1`. Enlarging a rebuild's `--window-start` can derive older marts,
+`as_of - 1`. `asset_approvals` is the exception: it publishes the `as_of`
+snapshot only. Enlarging a rebuild's `--window-start` can derive older marts,
 but does not enlarge the reporting tables.
 
 ## Read the right grain
@@ -172,8 +180,14 @@ but does not enlarge the reporting tables.
 | `cohort_campaign` | Campaign conversion-lag cohorts. |
 | `cohort_asset_group` | Asset-group conversion-lag cohorts. |
 | `cohort_asset` | Asset cohorts from the observation diary. |
+| `placements` | Where Performance Max ads showed, with impressions only. |
+| `search_terms` | The search terms Google lists for a campaign, with its measures. |
+| `countries` | The countries users were in, targeted or not. |
+| `products` | Products of a retail feed, with Google's measures per product. |
+| `product_groups` | The listing groups of each asset group, leaf units of the Shopping source. |
+| `asset_approvals` | Each asset link's approval and review status today, with the day each status was first seen. |
 
-Looker Studio reads only these eight tables; no views sit in the reporting
+Looker Studio reads only these fourteen tables; no views sit in the reporting
 path. Create CPA, ROAS, and CTR from the reporting tables using the
 [tested calculated-field recipes](docs/data-model.md#looker-studio-calculated-fields).
 
@@ -262,7 +276,7 @@ Older incremental rows that have not been restated can retain NULL
 | Older click-day history | Expires at `R + 1` days by partition boundary. | Retained without partition expiration. |
 | Monthly history backfill | No pending chunks. | Resumes pending chunks from the configured start. |
 | `start_date` | Ignored, with a warning if supplied. | Must be month-aligned; an omitted start is the first day of the month containing the run date minus `reporting_window_days`. |
-| Dashboard coverage | Last R full click days. | Last R full click days. |
+| Dashboard coverage | Last R full click days; `asset_approvals` shows the run day's snapshot. | Last R full click days; `asset_approvals` shows the run day's snapshot. |
 | Entity snapshots and observations | Never automatically expired by this rule. | Never automatically expired by this rule. |
 
 The extra day protects the oldest partition during the run. Retention
@@ -324,8 +338,8 @@ pieces:
   Google grants it to the project that owns the OAuth client, not to a developer
   token. Enabling the Google Ads API starts the project at Test, which reaches
   test accounts only. Reporting on your own accounts needs Explorer, which
-  allows 2,880 operations a day and is reviewed automatically; the pack sends 16
-  queries per account per night.
+  allows 2,880 operations a day and is reviewed automatically; with the
+  default 90-day window the pack uses 47 operations per account per night.
 - **An OAuth client** of type Desktop app, created in that same project. A client
   borrowed from another project brings that project's access level along, and
   it stops working when that project is shut down.
@@ -392,7 +406,7 @@ The notification channel is the full resource name of the channel the alerts
 go to; `gcloud beta monitoring channels list` prints it. The query quota is
 the measured value from the list above: `--plan` passes without it, and a live
 phase 45 refuses without it. The probe expiry is a future UTC time that covers
-both ladder passes. Keep the same expiry on every invocation:
+every invocation of the install or upgrade. Keep the same expiry on every invocation:
 
 ```bash
 export PROJECT="your-gcp-project-id"
@@ -421,7 +435,8 @@ gcloud auth application-default login \
 ```
 
 Preview the ladder. A first install passes the local config file; an upgrade
-reads the config object and passes `--upgrade` instead:
+reads the config object, passes `--upgrade` instead and names the anchor
+checkout (see the upgrade steps), without which phase 00 stops:
 
 ```bash
 # First install
@@ -434,6 +449,7 @@ bash deploy/deploy.sh \
   --plan
 
 # Upgrade
+PMAX_ANCHOR_CHECKOUT=/path/to/anchor-checkout/product-root \
 bash deploy/deploy.sh \
   --project "$PROJECT" \
   --region "$REGION" \
@@ -445,21 +461,33 @@ bash deploy/deploy.sh \
 `--plan` runs read-only target checks and resolves the ladder generation
 without writing it. Its output lists configured principals, including editor
 addresses, so keep it private and never commit it.
-A live phase creates a resource only when a read proved it absent. A refused
-or failed read stops the phase. A first deployment stopped halfway can be
-resumed.
+A live phase creates a resource only when a read proved it absent, and a
+refused or failed read stops it. The exceptions are phase 10, which enables
+every API when it cannot list the enabled ones, and phase 45, which writes the
+quota override when it cannot read the current value. A first deployment
+stopped halfway can be resumed.
 
 ### Rules for every live invocation
 
 - The human-run phases are 10, 40, 45, 55, 68, 85, 89 and 95. On a terminal
-  the ladder asks you to type `yes` before each one except 85. Without a
-  terminal, it runs one (again except 85) only when the operator's own
-  `PMAX_CONFIRMED_PHASES` lists it by name, for example
-  `10-apis,40-iam,45-wif,55-invoker,68-migration`; otherwise it stops there. The variable applies to one command, so write the whole list
-  on every invocation.
+  the ladder asks you to type `yes` before each one except 85, unless
+  `PMAX_CONFIRMED_PHASES` already lists it. Without a terminal, it runs one
+  (again except 85) only when the operator's own `PMAX_CONFIRMED_PHASES` lists
+  it by name, for example `10-apis,40-iam,45-wif,55-invoker,68-migration`;
+  otherwise it stops there. The variable applies to one command, so write the
+  whole list on every invocation.
 - Phase 85 never takes `yes`. It validates the signed review that
   `PMAX_SIGNED_REVIEW` names, or, on a terminal, asks for the file's path. Never
-  list `85-review`, and never use `--yes`; the ladder refuses both.
+  list `85-review`, and never use `--yes`; the ladder refuses both. Leave the
+  `signed-review-validation-<digest>.json` it writes alone during the launch:
+  the ladder keeps its sha256 after phase 85 and stops on a link or other bytes
+  before phase 89's retention apply and phase 95's resume, and the apply checks
+  phase 89's private copy of those bytes by the same sha256. On an upgrade,
+  `ladder-continuation.json` records the rebuild phase 85 asks you to sign and
+  each review it validated, with that rebuild and its parity: phase 95 resumes
+  only on the second signature of a generation, a review counts only with the
+  validation bytes kept for it, and a lost rebuild record or a cut validation
+  copy is written back from it.
 - Phase 20 switches on the build bucket's 30-day delete rule for `source/` only
   when the operator's `PMAX_CONFIRMED_PHASES` holds `20-build-lifecycle`, even on
   a terminal; otherwise it prints what it left out and goes on.
@@ -475,11 +503,20 @@ resumed.
   exists makes the ladder refuse. On a terminal, phase 95 asks instead.
 - Without `PMAX_IMAGE_REF`, a later invocation of an unfinished ladder reuses
   the image an earlier one built, as long as the product folder's committed
-  tree at `HEAD` is unchanged and that build is at most seven days old.
-  Otherwise it refuses and names `PMAX_FORCE_BUILD=1`. The check reads the
-  committed tree and does not see uncommitted edits, so deploy from a clean
-  checkout. A signed pass always names the image with `PMAX_IMAGE_REF` and
-  never builds.
+  tree at `HEAD` is the one the unfinished generation started with, and that
+  generation started at most seven days ago. Otherwise it refuses and names
+  `PMAX_FORCE_BUILD=1`. On an upgrade the same
+  age and tree check holds for an image `PMAX_IMAGE_REF` or a signed pass
+  names, and the ladder builds and deploys only from committed build inputs:
+  the Dockerfile and its ignore files, `pyproject.toml`, `uv.lock`,
+  `README.md`, `LICENSE`, `NOTICE`, `src/`, `deploy/` and the two checkers in
+  `scripts/`. A changed, staged, untracked or ignored file among them stops
+  the launch before phase 25 pauses the Scheduler, and again in phase 50; the
+  records folder, the docs and the tests are not read. A signed pass always
+  names the image with `PMAX_IMAGE_REF` and never builds. When an upgrade
+  stopped after phase 25 and before phase 50 bound an image, an unsigned
+  launch may name one in `PMAX_IMAGE_REF`: it passes the same checks and phase
+  50 binds it to that generation once.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/upgrade-sequence-dark.png">
@@ -526,7 +563,10 @@ resumed.
    `PMAX_PARITY_DATE` to that day on every later invocation.
 5. Run the second invocation. Leave out `--config-file` from now on, because
    phase 65 uploaded the config and phase 00 refuses the flag once the object
-   exists.
+   exists. The same holds when invocation 1 stopped in phase 65 after the
+   upload. Phase 30 then takes the secret version phase 65 saved in
+   `deployment-pending.json`, but only when the config object has the sha256
+   saved with it, and phase 65 writes the deployment record.
 
    ```bash
    PMAX_PARITY_LOCAL_CONFIRMED=1 PMAX_PARITY_DATE=YYYY-MM-DD \
@@ -585,121 +625,145 @@ resumed.
    the Scheduler for the drill day and resume it afterwards. Until the drill
    has passed, check every morning yourself that the night's run succeeded.
 
-### Upgrade from v2.1.x to v2.2.0
+### Upgrade from v2.2.x to v2.3.0
 
-The upgrade runs two ladder passes with one signed review between them. Read
-[the v2.2.0 migration page](docs/migrations/v2.2.0.md), its Rollback section
-included, before step 1. That page builds on
-[the v2.1.0 procedure](docs/migrations/v2.1.0.md) for retries, continuations
-and the evidence to keep. Image reuse follows the rule under
-[Rules for every live invocation](#rules-for-every-live-invocation), which
-replaces the v2.1.0 one.
+With stdin closed and no failed invocation, the upgrade takes five
+invocations and two signed reviews. Read
+[the v2.3.0 migration page](docs/migrations/v2.3.0.md), its Rollback section
+included, before step 1. It says what each invocation proves and stops for,
+what to read before each signature, and what to do when an invocation stops.
+The upgrade from v2.1.x to v2.2.0 is on
+[the v2.2.0 migration page](docs/migrations/v2.2.0.md).
 
 Before step 1, set the inputs from [Configure and preview](#configure-and-preview)
-in your shell; steps 1 and 3 use `$PROJECT` and `$REGION`. Put the live
-deployment's `deployments/<project>/` records into this checkout's product
-root. On an upgrade, phase 30 reads the pinned secret version from
-`deployments/<project>/deployment.yaml` there and refuses without it.
+in your shell. Put the live deployment's `deployments/<project>/` records into
+this checkout's product root. On an upgrade, phase 30 reads the pinned secret
+version from `deployments/<project>/deployment.yaml` there and refuses without
+it. Every invocation publishes before the checks from outside the run, and
+readers see each publish at once, so run the upgrade at a time when a wrong
+figure for some hours does no harm.
 
-1. After that morning's scheduled run has finished, pause the Scheduler:
-
-   ```bash
-   gcloud scheduler jobs pause pmax-pack-daily --project="$PROJECT" --location="$REGION" --quiet
-   ```
-
-   Then wait until every execution has a completion time and no run holds the
-   lease, using the [idle checks](docs/operations.md#paused-morning-execution).
-2. From now until phase 95 resumes the schedule, start one manual `run` at the
-   scheduled time every morning ([Run the pack](#run-the-pack)). A missed
-   morning loses that day's observation for good. Do not start it while a
-   ladder invocation is running.
-3. Write the rollback anchor. Read the image the Job runs now:
+1. Write the rollback anchor. Phase 95 of the v2.2.0 upgrade printed two lines
+   for it. Check that the image is the one the Job runs now:
 
    ```bash
    gcloud run jobs describe pmax-pack-daily --project="$PROJECT" --region="$REGION" \
      --format='value(spec.template.spec.template.spec.containers[0].image)' --quiet
    ```
 
-   Save a copy of the `deployments/<project>/rollback-anchor.txt` your v2.1.x
-   deployment used: a rollback to v2.1.x needs it back. Then write
-   `deployments/<project>/rollback-anchor.txt` under the product root, with
-   that image and the 40-character commit that built it:
+   Then write `deployments/<project>/rollback-anchor.txt` under the product
+   root:
 
    ```text
    anchor_digest=<image printed above>
-   anchor_source_commit=<commit that built it>
+   anchor_source_commit=<full 40-character commit that built it>
    ```
 
-   A v2.1.x phase 95 does not print these lines: take the commit of the v2.1.x
-   release tag you deployed (`git rev-list -n 1 <tag>`). From v2.2.0 on, phase
-   95 prints both lines for the next upgrade. The ladder never writes this
-   file. Clone a fresh checkout at that commit and keep it clean. For the signed
-   pass, set `PMAX_ANCHOR_CHECKOUT` to its product root.
-4. Sign in fresh and read the upgrade preview. An upgrade reads its config from
+   The ladder never writes this file. Clone a fresh checkout at that commit and
+   keep it clean. Every invocation of the upgrade, the preview included, sets
+   `PMAX_ANCHOR_CHECKOUT` to its product root: phase 00 verifies it before
+   anything is deployed.
+2. Write `deployments/<project>/source-characterization-rows.json`, the rows
+   the source characterization counted per breakdown table, account and day,
+   in the form the migration page shows. Phase 00 stops without it, the preview
+   included. Give the operator `bigquery.jobs.listAll` on the project as well.
+   Phase 00 of every invocation reads one row of the job history as the
+   operator, under a 10 GiB cap, and stops before anything changes when the
+   read is refused. The preview prints that read without running it.
+3. Sign in fresh and read the upgrade preview. An upgrade reads its config from
    `$CONFIG_URI` and refuses `--config-file`. The config must name `storage`.
-5. Run pass 1, first invocation, with stdin closed. Set
-   `PMAX_MIGRATION_REVIEWED=1` only after reading the migration page; the flag
-   stands for your review of phase 68's schema change and phase 89's
-   retention. On an `incremental` deployment, also set
-   `PMAX_RETENTION_CONFIRMED=never`, which phase 68 needs.
+   On an `incremental` deployment the preview stops when `start_date` is later
+   than the run day less `reporting_window_days`: the anchor's history rebuild,
+   which a rollback runs, would refuse it. Launch on or after the day it names.
+4. Invocation 1, with stdin closed. Set `PMAX_MIGRATION_REVIEWED=1` only after
+   reading the migration page; the flag stands for your review of phase 68's
+   schema change and phase 89's retention. Leave `PMAX_RUN_DAY` unset. On an
+   `incremental` deployment, also set `PMAX_RETENTION_CONFIRMED=never` on every
+   invocation, which phase 68 needs.
 
    ```bash
    PMAX_MIGRATION_REVIEWED=1 \
    PMAX_CONFIRMED_PHASES=10-apis,40-iam,45-wif,55-invoker,68-migration \
+   PMAX_ANCHOR_CHECKOUT=/path/to/anchor-checkout/product-root \
    bash deploy/deploy.sh \
      --project "$PROJECT" --region "$REGION" \
      --config-uri "$CONFIG_URI" --credential-file "$CREDENTIAL_FILE" \
      --upgrade </dev/null
    ```
 
-   It records the image the Job ran before, builds and deploys the candidate,
-   migrates the schema at phase 68, rebuilds and publishes at phase 70,
-   exercises the lease at phase 75, and stops at phase 80 with a `LOCAL` line.
-   On an `incremental` deployment, phase 70 follows the rebuild with the same
-   `run` loop and history rebuild as a first install.
-6. Run the `LOCAL` command as in step 4 of the first install, and keep its day
+   Phase 25 pauses the Scheduler. Phase 68 proves the rollback's load on a
+   scratch copy before it migrates, phase 70 rebuilds and publishes, phase 75
+   runs a full `run` with the new reports and checks it, and the invocation
+   stops at phase 80 with a `LOCAL` line. On an `incremental` deployment,
+   phase 70 first runs `run` one to `PMAX_FIRST_RUN_MAX_EXECUTIONS` times (3 by
+   default), then its `history` rebuild. From here to the resume, start no
+   `run`, `rebuild`, `backfill` or checkpoint reset by hand. Plan the
+   invocations so that every UTC day until the resume has one: phase 75's run
+   takes the day's observation, and a day without any run loses it for good.
+5. Run the `LOCAL` command as in step 4 of the first install, and keep its day
    in `PMAX_PARITY_DATE`.
-7. Run pass 1, second invocation: the same command with
-   `PMAX_PARITY_LOCAL_CONFIRMED=1` and `PMAX_PARITY_DATE=YYYY-MM-DD` added.
-   Phases 00 to 80 repeat, phase 70's rebuild included, and the pass stops at
-   phase 85 with the seven `review expected` lines.
-8. Write the signed review as in step 6 of the first install.
-9. Run the signed pass on a terminal:
+6. Invocation 2: the same command with `PMAX_PARITY_LOCAL_CONFIRMED=1` and
+   `PMAX_PARITY_DATE=YYYY-MM-DD` added. It stops at phase 85 with seven
+   `review expected` lines, which name the rebuild of invocation 1.
+7. Read that rebuild's report, the `PROOF` lines of invocation 2's phase 75 and
+   the report of its population run, then write the first signed review as in
+   step 6 of the first install, here `/secure/path/signed-review-1.yaml`.
+8. Invocation 3, signed, with stdin closed:
 
    ```bash
    PMAX_MIGRATION_REVIEWED=1 \
    PMAX_PARITY_LOCAL_CONFIRMED=1 PMAX_PARITY_DATE=YYYY-MM-DD \
    PMAX_IMAGE_REF='<printed image_digest>' \
-   PMAX_SIGNED_REVIEW=/secure/path/signed-review.yaml \
+   PMAX_SIGNED_REVIEW=/secure/path/signed-review-1.yaml \
    PMAX_RETENTION_CONFIRMED='<value phase 00 prints>' \
+   PMAX_CONFIRMED_PHASES=10-apis,40-iam,45-wif,55-invoker,68-migration,89-retention \
    PMAX_ANCHOR_CHECKOUT=/path/to/anchor-checkout/product-root \
    bash deploy/deploy.sh \
      --project "$PROJECT" --region "$REGION" \
      --config-uri "$CONFIG_URI" --credential-file "$CREDENTIAL_FILE" \
-     --upgrade
+     --upgrade </dev/null
    ```
 
-   Type `yes` at each human-run phase. Phases 00 to 80 repeat, phase 85
-   validates your review, and phase 88 rehearses the candidate and then the
-   rollback to the anchor on the verification datasets, with the anchor's own
-   code. The pass stops if that rehearsal fails. Phase 89 applies the
-   retention, and phase 90 sets up the failed-job and missed-run alerts and
-   starts one execution that fails on purpose.
-10. Check the alert emails and resume, as in step 8 of the first install. On
-    an upgrade, phase 95 also refuses when the observation log holds fewer rows
-    or days, or an earlier latest observed day, than at the start of pass 1.
+   Phase 85 validates your review, phase 88 rehearses the candidate and the
+   rollback to the anchor on the verification datasets and checks the twin,
+   phase 89 applies the retention, and phase 90 starts one execution that fails
+   on purpose. The invocation stops before phase 95.
+9. Check the alert emails as in step 8 of the first install. Then invocation 4,
+   the same command with both alert flags added, `,95-resume` appended to the
+   list, and the first review still named:
 
-    Without a terminal, run the signed pass with stdin closed and
-    `PMAX_CONFIRMED_PHASES=10-apis,40-iam,45-wif,55-invoker,68-migration,89-retention`.
-    It stops before phase 95. After the email checks, run it again with both
-    alert flags added and `,95-resume` appended to the list. On an upgrade,
-    this invocation reruns phase 70's rebuild, so phase 85 prints seven new
-    `review expected` lines and stops. Sign a new review of those values and
-    run the same command a third time with `PMAX_SIGNED_REVIEW` naming the new
-    review; that invocation runs through phase 95. On a terminal, this whole
-    step is one invocation.
-11. Work through "Confirm in the live project" on the migration page, the
-    missed-night alert drill included (see step 9 of the first install).
+   ```bash
+   PMAX_MIGRATION_REVIEWED=1 \
+   PMAX_PARITY_LOCAL_CONFIRMED=1 PMAX_PARITY_DATE=YYYY-MM-DD \
+   PMAX_IMAGE_REF='<printed image_digest>' \
+   PMAX_SIGNED_REVIEW=/secure/path/signed-review-1.yaml \
+   PMAX_RETENTION_CONFIRMED='<value phase 00 prints>' \
+   PMAX_ALERT_CONFIRMED=1 PMAX_SKIPPED_ALERT_SILENT=1 \
+   PMAX_CONFIRMED_PHASES=10-apis,40-iam,45-wif,55-invoker,68-migration,89-retention,95-resume \
+   PMAX_ANCHOR_CHECKOUT=/path/to/anchor-checkout/product-root \
+   bash deploy/deploy.sh \
+     --project "$PROJECT" --region "$REGION" \
+     --config-uri "$CONFIG_URI" --credential-file "$CREDENTIAL_FILE" \
+     --upgrade </dev/null
+   ```
+
+   Phase 70 rebuilds again and records this rebuild, so the first review no
+   longer fits: phase 85 stops with seven new `review expected` lines.
+10. Read that rebuild's report, the `PROOF` lines of invocation 4's phase 75
+    and the twin proof that invocation 3 recorded, as the migration page
+    lists, then sign the second review, `/secure/path/signed-review-2.yaml`.
+11. Invocation 5: the command of step 9 with `PMAX_SIGNED_REVIEW` naming the
+    second review. It runs through phase 95, which checks the proof and the
+    live tables once more, gives the Scheduler its retries and resumes it.
+    Read the first scheduled night's report.
+
+An invocation that fails after phase 85 accepted a review adds an invocation
+and a signature: the next one rebuilds and stops at phase 85 for it. An
+invocation that crosses UTC midnight before its population run starts, or on a
+`window` deployment before that run has loaded, is started again. A cap out of
+band or another fix in the code means a new image, which starts again at step 4
+with `PMAX_FORCE_BUILD=1` and without the earlier `PMAX_IMAGE_REF`, review and
+alert flags. The migration page covers each case.
 
 ### Run the pack
 
@@ -727,7 +791,8 @@ gcloud run jobs executions describe EXECUTION_NAME --project="$PROJECT" --region
   --format='value(status.completionTime,status.succeededCount,status.failedCount)' --quiet
 ```
 
-A run that finds the lease held ends SKIPPED and changes nothing. A second
+A run that finds the lease held ends SKIPPED: it writes its ledger rows and a
+SKIPPED report, and loads and publishes nothing. A second
 complete run on the same day extracts and publishes the same dates again, and
 its observation reading takes the place of the earlier one. A rebuild or
 backfill you start through the Job needs `--task-timeout=6h` (or `24h`);
@@ -741,50 +806,55 @@ upgrade, named in `rollback-anchor.txt` by its image and source commit. Phase
 88 of every upgrade rehearses that rollback on the twins with the anchor's own
 code and locked dependencies, and the pass stops if the rehearsal fails. Each
 release's migration page lists what its rollback undoes before the anchor's
-own ladder runs. A v2.1.0 anchor republishes `pmax_reporting` for the recorded
-reporting date; a v2.0.3 anchor does not publish, so dashboards stay at the
-last candidate `as_of`.
+own ladder runs.
 
-To roll back from v2.2.0 to v2.1.x, follow the
-[Rollback](docs/migrations/v2.2.0.md#rollback) steps on the migration page in
-this order. Run each SQL statement there as the operator through its labelled,
-capped runner:
+To roll back from v2.3.0 to v2.2.x, follow the
+[Rollback](docs/migrations/v2.3.0.md#rollback) steps on the migration page in
+order. In short:
 
-1. Pause the Scheduler and wait until every execution of the Job has a
-   completion time.
-2. Drop the three columns v2.2.0 added (step 0). The v2.1.0 writers fail while
-   they exist.
-3. Record the date reporting holds now as `REPORTING_DATE` (step 1).
-4. List the snapshot days missing from the nine `stg_entities_*` tables
-   (step 2).
-5. Refill those days with `deploy/rollback-refill-entity-staging.sh` (step 3).
-   Run it without `--apply` first and read the printed commands. Then run it
-   with `--apply` yourself. It asks for a typed yes and checks that the
-   Scheduler is paused. An agent never runs it with `--apply`.
-6. Redeploy the anchor release through its own ladder (step 4). Set
-   `ROLLBACK_IMAGE_REF` to the `anchor_digest` value in the v2.2.0
-   deployment's `rollback-anchor.txt`. Make a fresh clone at that file's
-   `anchor_source_commit` and copy your `deployments/<project>/` records into
-   it. Then put back the `rollback-anchor.txt` you saved in upgrade step 3,
-   because the v2.1.x ladder checks its own anchor. Move the clone's records
-   named with the digest of `ROLLBACK_IMAGE_REF` into a folder of their own,
-   as the migration page says. Left in place, they make phase 85 ask you to
-   sign the original upgrade's parity run. Run the first invocation shown on
-   the migration page with `PMAX_RUN_DAY="$REPORTING_DATE"`, and on an
-   `incremental` deployment also with `PMAX_RETENTION_CONFIRMED=never`. It
-   deploys the anchor image without a build, rebuilds the live marts once for
-   `REPORTING_DATE` (on an `incremental` deployment followed by `run` and
-   `history`), and stops at phase 80.
-7. Verify before going on (step 5). Re-run the step 2 query: every row left
-   must have zero raw rows and be one you recorded. Re-run the step 1 query:
-   it must return `REPORTING_DATE` or later.
-8. Finish the anchor's ladder as the migration page describes. Run its
-   `LOCAL` parity command. Run the second invocation with
-   `PMAX_PARITY_LOCAL_CONFIRMED=1` and stdin closed; it stops at phase 85
-   and prints the values to sign. Sign a review of them. Then run the signed
-   invocation with both alert flags unset. Check the alert emails before
-   phase 95 resumes the Scheduler. Without a terminal, the resume takes two
-   more invocations and a second signature, as in upgrade step 10.
+1. Settle any deploy or resume mark the upgrade left, as the page's first
+   step says; the inventory's plan read stops when it cannot read the ladder
+   continuation. Then pause the Scheduler, read it back as paused, and wait
+   until every execution has a completion time and both leases, the live one
+   and the twin's, are free. A read that fails proves nothing: read again.
+2. Run the read-only inventory, `deploy/lib/rollback_inventory.py`. It prints
+   what the upgrade left and writes the statements of the next two steps. It
+   stops when the copy of step 4 and its check would not fit the runner's
+   10 GiB cap. Its `launch-day` read then prints the day of step 5's launch.
+   It stops when the rollback clone lacks this release's deployment record
+   (after the anchor's phase 65 has run, the anchor's rewrite of it with the
+   same pin), or when the anchor's history rebuild would refuse that day.
+3. Clear the partition expiry of the tables v2.3.0 added, from the statements
+   the inventory wrote, then check that the anchor's own retention preview
+   prints no change. The previews run even when there is nothing to clear. A
+   twin cohort table that a cut phase 88 left without its expiry gets the
+   anchor's expiry from the same statements.
+4. Copy the stored policy state, then, with the owner's word on the day, drop
+   the four columns v2.3.0 added to `entities_asset_group_asset` in one
+   statement. The v2.2.0 loader fails while they exist.
+5. Run the anchor's ladder unsigned from a fresh clone at the anchor's commit,
+   with `PMAX_IMAGE_REF` naming the anchor's image and `PMAX_RUN_DAY` the
+   launch day: the published date on a `window` deployment, the current UTC
+   date on `incremental`. It must stop at phase 80. The launch clears the
+   signature, parity and alert flags a launch of v2.3.0 leaves in the shell.
+   Before every launch, the first and each retry, read the launch day again,
+   and launch every retry from the same clone.
+6. Run the inventory's `drill` read. It checks the anchor's winning run,
+   downloads its report and checks that the tables the anchor publishes carry
+   that run and its day.
+7. Make by hand the checks the anchor's phase 95 would have made, give the
+   Scheduler its retries and resume it.
+8. Record the rollback in v2.3.0's records folder: one launch of v2.3.0's
+   ladder with `PMAX_ROLLED_BACK_TO` naming the anchor's image, no phase
+   confirmed and standard input closed. It checks that the Job runs that image
+   and the Scheduler is enabled, and marks an unfinished generation abandoned
+   (a completed one needs no record), so the next upgrade starts a new one.
+   Then run the plan read again and check its `GENERATION` line, as the
+   page's step 8 says.
+
+The six reporting tables v2.3.0 added, and the raw and mart tables that feed
+them, stay and stop updating. To roll back from v2.2.0
+to v2.1.x, follow [the v2.2.0 migration page](docs/migrations/v2.2.0.md#rollback).
 
 The migration page also lists what a rollback loses for good, and what of
 this route has never run against a live deployment.
@@ -795,8 +865,9 @@ The ladder sets up four alert policies. Phase 40 creates the one for
 unexpected access to the credential secret, phase 45 the one for the query
 quota, and phase 90 the ones for a failed execution and for a night without a
 successful run. The last one opens when 25 hours pass without the line a
-successful daily run writes. [IAM](deploy/iam.md) describes each policy and
-its drill.
+successful daily run writes. [IAM](deploy/iam.md) describes each policy; the
+missed-run drill and its seed line are in
+[the v2.2.0 migration page](docs/migrations/v2.2.0.md#missed-night-alert).
 
 Expect the missed-run alert to open once within minutes of the ladder's first
 phase 90, and to close by itself. Phase 90 creates the log-based metric
@@ -868,7 +939,8 @@ and backfills leave that pointer unchanged.
 | SOFT finding | Read the affected grain, date range, and reason; publication can proceed. |
 | `FAILED` with `terminated by SIGTERM` | The execution was cancelled or reached the task timeout. The report names the stage it reached; the lease it kept expires by itself. |
 | `load_rejected_rows` above zero | Google returned fact rows without a date or outside the requested window. They were counted and not loaded. |
-| `unavailable` cohort cells | Read `unavailable_reason`: first-snapshot coverage, seed-only readings, carry gaps, the reporting-window cap, a reported conversion with no lag row, a lag row or a stored reading without a number, a window rung with no total row, or a reading due after the last successful observation. |
+| `unavailable` cohort cells | Read `unavailable_reason`: first-snapshot coverage, seed-only readings, carry gaps, the reporting-window cap, a reported conversion with no lag row, a lag row or a stored reading without a number, a window rung with no total row, a reporting window that is not a lag bucket boundary, or a reading due after the last successful observation. |
+| An empty breakdown table | The run report notes why: `the source returned no rows`, `not loaded: no coverage in the window`, or for `product_groups` `the loaded rows hold no Shopping leaf`. |
 | Pending incremental chunks | History extraction is incomplete; compare `pending_before` and `pending_after`. |
 | Retention drift | Reconcile table options through [the operator procedure](docs/data-model.md#operator-command-used-by-the-ladder); the runtime reports drift and does not apply ALTERs. |
 | Mixed chart generations | Refresh every source and compare both `as_of` and `run_id` before diagnosing a data reconciliation defect. |
@@ -897,9 +969,9 @@ the same target. Its parts also run alone:
 
 | Command | Checks |
 |---|---|
-| `uv run pytest -q` | Unit tests and the SQL fixture suite. |
-| `make deploy-test` | The deploy plan, review, first-run, and live-ladder harnesses on fake `gcloud` and `bq` that answer as the installed CLIs do. The plan harness also runs the rollback rehearsal harness and checks every command the ladder prints against the installed Cloud SDK. |
-| `make lint` | Dataset references, the GAQL of every query against the pinned API version, and a render and parse of every manifest step. |
+| `make test` | Unit tests and the SQL fixture suite, on several workers. `PMAX_TEST_WORKERS=1` runs them in one process, as `uv run pytest -q` does. |
+| `make deploy-test` | The rollback rehearsal, deploy plan, live-ladder, first-run, and review harnesses on fake `gcloud` and `bq` that answer as the installed CLIs do. Each has its own target, such as `make deploy-test-rehearsal`. These targets and `make gates` refuse a variable that narrows a run, such as `U11_CASE`; run the harness file itself for that. The plan harness checks every command the ladder prints against the installed Cloud SDK. |
+| `make lint` | Dataset references, the GAQL of every query against the pinned API version, and a render and parse of every manifest step, which refuses an outer join without a plain equality of its two sides, as BigQuery does. |
 | `make scrub` | No deployment identifier or secret pattern in a tracked file. |
 
 Pull-request CI uses sanitized fixtures and read-only repository permissions,
@@ -910,7 +982,8 @@ lint is advisory for documented warnings; an undocumented warning fails the
 pin. The lint covers the rendered manifest SQL and the SQL the Python modules
 build.
 
-Each diagram is an HTML file in [docs/diagrams/src/](docs/diagrams/src/), in a
+Each diagram except the animated hero (source in `docs/diagrams/hero-src/`) is
+an HTML file in [docs/diagrams/src/](docs/diagrams/src/), in a
 light and a dark version, exported as a PNG at twice its size.
 `docs/diagrams/src/exports.sha256` records the source each PNG was exported
 from. `tests/unit/test_doc_diagrams.py` fails when a source changes without a

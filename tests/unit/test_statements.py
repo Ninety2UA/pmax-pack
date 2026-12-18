@@ -67,7 +67,7 @@ def test_every_manifest_step_splits_without_an_unvalidated_construct(storage):
     )
     ctx = SimpleNamespace(as_of=date(2026, 1, 31), run_id="fixture",
                           window_start=date(2025, 11, 2))
-    assert len(manifest.steps) == 91
+    assert len(manifest.steps) == 119
     scripts = 0
     for step in manifest.steps:
         sql = render(step, config, ctx)
@@ -82,4 +82,5 @@ def test_every_manifest_step_splits_without_an_unvalidated_construct(storage):
                 # A temporary relation is read only through its inlined SELECT.
                 bare = re.sub(rf"\) AS {name}\b", "", statement)
                 assert not re.search(rf"\b{name}\b(?!\.)", bare), (step.name, name)
-    assert scripts == 13
+    # Each breakdown mart build is a script too.
+    assert scripts == 18

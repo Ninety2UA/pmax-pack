@@ -187,7 +187,7 @@ alert_poll_result() {
   [[ "$2" == FAILED ]] || die "alert drill execution is not confirmed failed ($2); retry the recorded execution"
 }
 poll_execution "$ALERT_FAILURE_EXECUTION" "${PMAX_EXECUTION_MAX_POLLS:-360}" \
-  "${PMAX_EXECUTION_POLL_SECONDS:-60}" alert_poll_result
+  "${PMAX_EXECUTION_POLL_SECONDS:-60}" alert_poll_result "$(execution_poll_deadline 21600)"
 [[ "$EXECUTION_RESULT" == FAILED ]] || die "deliberate failed execution unexpectedly succeeded"
 capture_cmd ALERT_FAILED_STATE gcloud run jobs executions describe "$ALERT_FAILURE_EXECUTION" \
   --project="$PROJECT" --region="$REGION" \
@@ -221,11 +221,11 @@ with temporary.open("x", encoding="utf-8") as stream:
 print(temporary)
 PY_ALERT_PROOF
 )" || die "could not prepare alert-proof"
-# A refused validation must not leave the staged proof behind (a refused writer leaves no temporary).
-trap 'rm -f -- "$ALERT_PROOF_PREPARED"; rm -rf "$WORK_DIR"' EXIT
+# A refused validation must not leave the staged proof behind (a refused writer
+# leaves no temporary). Once the proof is moved into place the name is empty.
+register_exit_cleanup "rm -f -- $(printf '%q' "$ALERT_PROOF_PREPARED")"
 validate_alert_proof "$ALERT_PROOF_PREPARED"
 replace_alert_record "$ALERT_PROOF_RECORD" "$ALERT_PROOF_PREPARED"
-trap 'rm -rf "$WORK_DIR"' EXIT
 echo "phase 90: alert-proof recorded; observe the failed-job email and pass-1 SKIPPED silence before setting both confirmation flags"
 ALERT_PROVEN=1
 export ALERT_PROVEN ALERT_PROOF_RECORD

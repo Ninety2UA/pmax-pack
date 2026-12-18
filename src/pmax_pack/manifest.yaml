@@ -139,6 +139,19 @@ steps:
     depends_on: [int_entities_asset_group_signal, build_int_complete_snapshot_days]
     partition_field: snapshot_date
     clustering_fields: [account_id, campaign_id, asset_group_id]
+  - name: int_entities_listing_group_filter
+    kind: ddl
+    sql: int/int_entities_listing_group_filter_ddl.sql
+    depends_on: []
+    partition_field: snapshot_date
+    clustering_fields: [account_id, campaign_id, asset_group_id]
+  - name: build_int_entities_listing_group_filter
+    kind: table
+    sql: int/int_entities_listing_group_filter.sql
+    depends_on: [int_entities_listing_group_filter, build_int_complete_snapshot_days]
+    partition_field: snapshot_date
+    clustering_fields: [account_id, campaign_id, asset_group_id]
+    maximum_bytes_billed: 125829120
   - name: int_entities_campaign_asset
     kind: ddl
     sql: int/int_entities_campaign_asset_ddl.sql
@@ -203,6 +216,10 @@ steps:
     kind: view
     sql: views/v_int_entities_asset_group_signal.sql
     depends_on: [build_int_complete_snapshot_days, build_int_entities_asset_group_signal]
+  - name: v_int_entities_listing_group_filter
+    kind: view
+    sql: views/v_int_entities_listing_group_filter.sql
+    depends_on: [build_int_complete_snapshot_days, build_int_entities_listing_group_filter]
   - name: v_int_entities_campaign_asset
     kind: view
     sql: views/v_int_entities_campaign_asset.sql
@@ -419,6 +436,91 @@ steps:
       - build_mart_entities_asset
     partition_field: snapshot_date
     clustering_fields: [account_id, campaign_id, asset_group_id]
+  - name: mart_placement
+    kind: ddl
+    sql: ddl/mart_placement.sql
+    depends_on: []
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, placement_type, placement]
+  - name: build_mart_placement
+    kind: table
+    sql: mart/mart_placement.sql
+    depends_on: [mart_placement, v_int_entities_campaign]
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, placement_type, placement]
+    maximum_bytes_billed: 2147483648
+  - name: mart_search_term
+    kind: ddl
+    sql: ddl/mart_search_term.sql
+    depends_on: []
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, search_term]
+  - name: build_mart_search_term
+    kind: table
+    sql: mart/mart_search_term.sql
+    depends_on: [mart_search_term, v_int_entities_campaign, v_int_entities_customer]
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, search_term]
+    maximum_bytes_billed: 2147483648
+  - name: mart_country
+    kind: ddl
+    sql: ddl/mart_country.sql
+    depends_on: []
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, country_code]
+  - name: build_mart_country
+    kind: table
+    sql: mart/mart_country.sql
+    depends_on: [mart_country, v_int_entities_campaign, v_int_entities_customer]
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, country_code]
+    maximum_bytes_billed: 1073741824
+  - name: mart_product
+    kind: ddl
+    sql: ddl/mart_product.sql
+    depends_on: []
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, product_merchant_id, product_item_id]
+  - name: build_mart_product
+    kind: table
+    sql: mart/mart_product.sql
+    depends_on: [mart_product, v_int_entities_campaign, v_int_entities_customer]
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, product_merchant_id, product_item_id]
+    maximum_bytes_billed: 2147483648
+  - name: mart_product_group
+    kind: ddl
+    sql: ddl/mart_product_group.sql
+    depends_on: []
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, asset_group_id, listing_group_filter_id]
+  - name: build_mart_product_group
+    kind: table
+    sql: mart/mart_product_group.sql
+    depends_on:
+      - mart_product_group
+      - v_int_entities_campaign
+      - v_int_entities_customer
+      - v_int_entities_asset_group
+      - v_int_entities_listing_group_filter
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, asset_group_id, listing_group_filter_id]
+    maximum_bytes_billed: 1073741824
+  # Approval state of the asset links of the snapshot, from the snapshot
+  # history of the raw link table.
+  - name: mart_asset_approvals
+    kind: ddl
+    sql: ddl/mart_asset_approvals.sql
+    depends_on: []
+    partition_field: snapshot_date
+    clustering_fields: [account_id, campaign_id, asset_group_id, asset_id]
+  - name: build_mart_asset_approvals
+    kind: table
+    sql: mart/mart_asset_approvals.sql
+    depends_on: [mart_asset_approvals, build_int_complete_snapshot_days]
+    partition_field: snapshot_date
+    clustering_fields: [account_id, campaign_id, asset_group_id, asset_id]
+    maximum_bytes_billed: 2147483648
 
   - name: assert_unique_keys
     kind: assertion
@@ -437,6 +539,13 @@ steps:
       - build_mart_bp_campaign
       - build_mart_bp_asset_group
       - build_mart_bp_extended
+      - build_mart_placement
+      - build_mart_search_term
+      - build_mart_country
+      - build_mart_product
+      - build_mart_product_group
+      - build_mart_asset_approvals
+      - build_int_entities_listing_group_filter
     severity: HARD
   - name: assert_not_null
     kind: assertion
@@ -445,6 +554,12 @@ steps:
       - build_mart_performance_campaign
       - build_mart_performance_asset_group
       - build_mart_performance_asset
+      - build_mart_placement
+      - build_mart_search_term
+      - build_mart_country
+      - build_mart_product
+      - build_mart_product_group
+      - build_mart_asset_approvals
     severity: HARD
   - name: assert_cohort_integrity
     kind: assertion
@@ -477,6 +592,7 @@ steps:
       - build_mart_entities_asset_group_signal
       - build_mart_entities_campaign_asset
       - build_mart_entities_conversion_action
+      - build_int_entities_listing_group_filter
     severity: HARD
   - name: assert_asset_not_over_campaign
     kind: assertion
@@ -526,6 +642,58 @@ steps:
       - build_mart_entities_campaign
       - build_mart_performance_campaign
     severity: SOFT
+  - name: assert_breakdown_reconciliation
+    kind: assertion
+    sql: assertions/assert_breakdown_reconciliation.sql
+    depends_on:
+      - build_mart_placement
+      - build_mart_search_term
+      - build_mart_country
+      - build_mart_product
+      - build_mart_product_group
+    severity: HARD
+    maximum_bytes_billed: 461373440
+  - name: assert_breakdown_cost_bound
+    kind: assertion
+    sql: assertions/assert_breakdown_cost_bound.sql
+    depends_on:
+      - build_mart_search_term
+      - build_mart_country
+      - build_mart_product
+      - build_mart_product_group
+      - build_mart_performance_campaign
+    severity: SOFT
+    maximum_bytes_billed: 1073741824
+  - name: assert_product_group_not_published
+    kind: assertion
+    sql: assertions/assert_product_group_not_published.sql
+    depends_on: [build_mart_product_group]
+    severity: SOFT
+    maximum_bytes_billed: 41943040
+  - name: assert_breakdown_coverage
+    kind: assertion
+    sql: assertions/assert_breakdown_coverage.sql
+    depends_on: []
+    severity: HARD
+    maximum_bytes_billed: 251658240
+  - name: assert_breakdown_not_loaded
+    kind: assertion
+    sql: assertions/assert_breakdown_not_loaded.sql
+    depends_on: [build_mart_performance_campaign]
+    severity: SOFT
+    maximum_bytes_billed: 314572800
+  - name: assert_breakdown_load_run
+    kind: assertion
+    sql: assertions/assert_breakdown_load_run.sql
+    depends_on: [build_int_complete_snapshot_days]
+    severity: SOFT
+    maximum_bytes_billed: 83886080
+  - name: assert_asset_approvals_verified
+    kind: assertion
+    sql: assertions/assert_asset_approvals_verified.sql
+    depends_on: [build_int_complete_snapshot_days, build_mart_asset_approvals]
+    severity: HARD
+    maximum_bytes_billed: 209715200
 
   # Reporting DDL runs after validation; the whole set publishes in one job.
   - name: performance_campaign
@@ -584,6 +752,48 @@ steps:
     depends_on: []
     partition_field: click_date
     clustering_fields: [account_id, campaign_id, asset_id, metric_basis]
+  - name: placements
+    kind: ddl
+    sql: reporting/placements.sql
+    target_dataset: reporting
+    depends_on: []
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, placement_type, placement]
+  - name: search_terms
+    kind: ddl
+    sql: reporting/search_terms.sql
+    target_dataset: reporting
+    depends_on: []
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, search_term]
+  - name: countries
+    kind: ddl
+    sql: reporting/countries.sql
+    target_dataset: reporting
+    depends_on: []
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, country_code]
+  - name: products
+    kind: ddl
+    sql: reporting/products.sql
+    target_dataset: reporting
+    depends_on: []
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, product_merchant_id, product_item_id]
+  - name: product_groups
+    kind: ddl
+    sql: reporting/product_groups.sql
+    target_dataset: reporting
+    depends_on: []
+    partition_field: date
+    clustering_fields: [account_id, campaign_id, asset_group_id, listing_group_filter_id]
+  - name: asset_approvals
+    kind: ddl
+    sql: reporting/asset_approvals.sql
+    target_dataset: reporting
+    depends_on: []
+    partition_field: snapshot_date
+    clustering_fields: [account_id, campaign_id, asset_group_id, asset_id]
   - name: publish_reporting
     kind: table
     sql: reporting/publish_reporting.sql
@@ -597,9 +807,24 @@ steps:
       - cohort_campaign
       - cohort_asset_group
       - cohort_asset
+      - placements
+      - search_terms
+      - countries
+      - products
+      - product_groups
+      - asset_approvals
       - build_mart_performance_campaign
       - build_mart_performance_asset_group
       - build_mart_performance_asset
       - build_mart_cohort_campaign
       - build_mart_cohort_asset_group
       - build_mart_cohort_asset
+      - build_mart_placement
+      - build_mart_search_term
+      - build_mart_country
+      - build_mart_product
+      - build_mart_product_group
+      - build_mart_asset_approvals
+      - v_int_entities_campaign
+      - v_int_entities_asset_group
+      - v_int_entities_asset
