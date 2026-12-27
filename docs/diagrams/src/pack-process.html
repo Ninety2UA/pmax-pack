@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>How the pack works, from setup to upgrade</title>
+  <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;600;700&family=Geist+Mono:wght@500&display=swap" rel="stylesheet">
+  <style>
+    /* Mint is what the pack does, amber is what you do, the white bar is the check. */
+    :root { --ground: #07130f; --edge: #173229; --zone: #0c1f18; --ink: #f4fff9; --muted: #b0cabe; --mint: #8fe3bf; --deep: #3f8a6e; --you: #f0b64e; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: transparent; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    svg { width: 100%; min-width: 960px; display: block; font-family: 'Hanken Grotesk', system-ui, sans-serif; }
+    .mono { font-family: 'Geist Mono', ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <div class="diagram-container">
+    <svg viewBox="0 0 960 384" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="pack-process-title pack-process-desc">
+      <title id="pack-process-title">How the pack works, from setup to upgrade</title>
+      <desc id="pack-process-desc">Five steps. You connect Google Ads and a settings file. You start one command that installs the pack, and you approve it. The pack then pulls, checks and publishes fourteen tables every night by itself. You read your numbers and the run report. An upgrade is one launch with one approval, and the nights go on with the new version.</desc>
+      <defs>
+        <clipPath id="pack-process-panel"><rect x="1.5" y="1.5" width="957" height="381" rx="16"/></clipPath>
+        <marker id="pack-process-mint" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="14" refX="11" refY="7" orient="auto"><path d="M0 0 L12 7 L0 14 Z" fill="var(--mint)"/></marker>
+        <marker id="pack-process-you" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="14" refX="11" refY="7" orient="auto"><path d="M0 0 L12 7 L0 14 Z" fill="var(--you)"/></marker>
+      </defs>
+      <rect x="0.75" y="0.75" width="958.5" height="382.5" rx="16" fill="var(--ground)" stroke="var(--edge)" stroke-width="1.5"/>
+      <path d="M46 152 H340" fill="none" stroke="var(--you)" stroke-width="2.4"/>
+      <path d="M620 152 H908 Q922 152 922 166 V330 Q922 344 908 344 H494 Q480 344 480 330 V291" fill="none" stroke="var(--you)" stroke-width="2.4" marker-end="url(#pack-process-you)"/>
+      <path d="M480 46 L480 25" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.22" fill="none"/>
+      <path d="M487.4 46.3 L488.9 25.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.22" fill="none"/>
+      <path d="M494.8 47 L497.7 26.2" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.23" fill="none"/>
+      <path d="M502 48.3 L506.4 27.8" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.23" fill="none"/>
+      <path d="M509.2 50.1 L515 29.9" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.23" fill="none"/>
+      <path d="M516.3 52.4 L523.4 32.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.24" fill="none"/>
+      <path d="M523.1 55.2 L531.7 36" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.24" fill="none"/>
+      <path d="M529.8 58.4 L539.6 39.9" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.25" fill="none"/>
+      <path d="M536.2 62.1 L547.3 44.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.25" fill="none"/>
+      <path d="M542.3 66.2 L554.6 49.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.26" fill="none"/>
+      <path d="M548.1 70.8 L561.6 54.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.27" fill="none"/>
+      <path d="M553.6 75.7 L568.2 60.6" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.27" fill="none"/>
+      <path d="M558.8 81.1 L574.4 67" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.28" fill="none"/>
+      <path d="M563.5 86.7 L580.1 73.8" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.28" fill="none"/>
+      <path d="M567.9 92.7 L585.3 81" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.29" fill="none"/>
+      <path d="M571.8 99 L590 88.5" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.30" fill="none"/>
+      <path d="M575.3 105.5 L594.1 96.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.30" fill="none"/>
+      <path d="M578.3 112.3 L597.8 104.4" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.31" fill="none"/>
+      <path d="M580.8 119.2 L600.8 112.8" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.32" fill="none"/>
+      <path d="M582.9 126.4 L603.2 121.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.32" fill="none"/>
+      <path d="M584.4 133.6 L605.1 129.9" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.33" fill="none"/>
+      <path d="M585.4 140.9 L606.3 138.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.34" fill="none"/>
+      <path d="M585.9 148.3 L606.9 147.6" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.35" fill="none"/>
+      <path d="M585.9 155.7 L606.9 156.4" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.35" fill="none"/>
+      <path d="M585.4 163.1 L606.3 165.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.36" fill="none"/>
+      <path d="M584.4 170.4 L605.1 174.1" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.37" fill="none"/>
+      <path d="M582.9 177.6 L603.2 182.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.38" fill="none"/>
+      <path d="M580.8 184.8 L600.8 191.2" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.39" fill="none"/>
+      <path d="M578.3 191.7 L597.8 199.6" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.39" fill="none"/>
+      <path d="M575.3 198.5 L594.1 207.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.40" fill="none"/>
+      <path d="M571.8 205 L590 215.5" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.41" fill="none"/>
+      <path d="M567.9 211.3 L585.3 223" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.42" fill="none"/>
+      <path d="M563.5 217.3 L580.1 230.2" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.43" fill="none"/>
+      <path d="M558.8 222.9 L574.4 237" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.43" fill="none"/>
+      <path d="M553.6 228.3 L568.2 243.4" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.44" fill="none"/>
+      <path d="M548.1 233.2 L561.6 249.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.45" fill="none"/>
+      <path d="M542.3 237.8 L554.6 254.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.46" fill="none"/>
+      <path d="M536.2 241.9 L547.3 259.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.47" fill="none"/>
+      <path d="M529.8 245.6 L539.6 264.1" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.48" fill="none"/>
+      <path d="M523.1 248.8 L531.7 268" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.49" fill="none"/>
+      <path d="M516.3 251.6 L523.4 271.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.50" fill="none"/>
+      <path d="M509.2 253.9 L515 274.1" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.50" fill="none"/>
+      <path d="M502 255.7 L506.4 276.2" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.51" fill="none"/>
+      <path d="M494.8 257 L497.7 277.8" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.52" fill="none"/>
+      <path d="M487.4 257.7 L488.9 278.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.53" fill="none"/>
+      <path d="M480 258 L480 279" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.54" fill="none"/>
+      <path d="M472.6 257.7 L471.1 278.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.55" fill="none"/>
+      <path d="M465.2 257 L462.3 277.8" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.56" fill="none"/>
+      <path d="M458 255.7 L453.6 276.2" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.57" fill="none"/>
+      <path d="M450.8 253.9 L445 274.1" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.58" fill="none"/>
+      <path d="M443.7 251.6 L436.6 271.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.59" fill="none"/>
+      <path d="M436.9 248.8 L428.3 268" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.60" fill="none"/>
+      <path d="M430.2 245.6 L420.4 264.1" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.61" fill="none"/>
+      <path d="M423.8 241.9 L412.7 259.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.62" fill="none"/>
+      <path d="M417.7 237.8 L405.4 254.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.63" fill="none"/>
+      <path d="M411.9 233.2 L398.4 249.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.64" fill="none"/>
+      <path d="M406.4 228.3 L391.8 243.4" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.65" fill="none"/>
+      <path d="M401.2 222.9 L385.6 237" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.66" fill="none"/>
+      <path d="M396.5 217.3 L379.9 230.2" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.67" fill="none"/>
+      <path d="M392.1 211.3 L374.7 223" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.68" fill="none"/>
+      <path d="M388.2 205 L370 215.5" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.69" fill="none"/>
+      <path d="M384.7 198.5 L365.9 207.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.70" fill="none"/>
+      <path d="M381.7 191.7 L362.2 199.6" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.71" fill="none"/>
+      <path d="M379.2 184.8 L359.2 191.2" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.72" fill="none"/>
+      <path d="M377.1 177.6 L356.8 182.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.73" fill="none"/>
+      <path d="M375.6 170.4 L354.9 174.1" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.74" fill="none"/>
+      <path d="M374.6 163.1 L353.7 165.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.75" fill="none"/>
+      <path d="M374.1 155.7 L353.1 156.4" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.76" fill="none"/>
+      <path d="M374.1 148.3 L353.1 147.6" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.77" fill="none"/>
+      <path d="M374.6 140.9 L353.7 138.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.78" fill="none"/>
+      <path d="M375.6 133.6 L354.9 129.9" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.79" fill="none"/>
+      <path d="M377.1 126.4 L356.8 121.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.80" fill="none"/>
+      <path d="M379.2 119.2 L359.2 112.8" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.81" fill="none"/>
+      <path d="M381.7 112.3 L362.2 104.4" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.82" fill="none"/>
+      <path d="M384.7 105.5 L365.9 96.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.83" fill="none"/>
+      <path d="M388.2 99 L370 88.5" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.84" fill="none"/>
+      <path d="M392.1 92.7 L374.7 81" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.86" fill="none"/>
+      <path d="M396.5 86.7 L379.9 73.8" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.87" fill="none"/>
+      <path d="M401.2 81.1 L385.6 67" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.88" fill="none"/>
+      <path d="M406.4 75.7 L391.8 60.6" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.89" fill="none"/>
+      <path d="M411.9 70.8 L398.4 54.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.90" fill="none"/>
+      <path d="M417.7 66.2 L405.4 49.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.91" fill="none"/>
+      <path d="M423.8 62.1 L412.7 44.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.92" fill="none"/>
+      <path d="M430.2 58.4 L420.4 39.9" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.93" fill="none"/>
+      <path d="M436.9 55.2 L428.3 36" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.94" fill="none"/>
+      <path d="M443.7 52.4 L436.6 32.7" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.95" fill="none"/>
+      <path d="M450.8 50.1 L445 29.9" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.97" fill="none"/>
+      <path d="M458 48.3 L453.6 27.8" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.98" fill="none"/>
+      <path d="M465.2 47 L462.3 26.2" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="0.99" fill="none"/>
+      <path d="M472.6 46.3 L471.1 25.3" stroke="var(--mint)" stroke-width="3" stroke-linecap="round" stroke-opacity="1.00" fill="none"/>
+      <circle cx="46" cy="152" r="8.5" fill="var(--you)"/>
+      <circle cx="206" cy="152" r="8.5" fill="var(--you)"/>
+      <circle cx="650" cy="152" r="8.5" fill="var(--you)"/>
+      <circle cx="794" cy="152" r="8.5" fill="var(--you)"/>
+      <text x="38" y="127" font-size="18" font-weight="600" fill="var(--you)">you</text>
+      <text x="642" y="127" font-size="18" font-weight="600" fill="var(--you)">you</text>
+      <text x="38" y="196" font-size="26" font-weight="700" fill="var(--ink)" letter-spacing="-0.02em">Connect</text>
+      <text x="38" y="220" font-size="18" font-weight="400" fill="var(--muted)">Google Ads and a</text>
+      <text x="38" y="243" font-size="18" font-weight="400" fill="var(--muted)">settings file</text>
+      <text x="198" y="196" font-size="26" font-weight="700" fill="var(--ink)" letter-spacing="-0.02em">Install</text>
+      <text x="198" y="220" font-size="18" font-weight="400" fill="var(--muted)">One command,</text>
+      <text x="198" y="243" font-size="18" font-weight="400" fill="var(--muted)">one approval</text>
+      <text x="642" y="196" font-size="26" font-weight="700" fill="var(--ink)" letter-spacing="-0.02em">Read</text>
+      <text x="642" y="220" font-size="18" font-weight="400" fill="var(--muted)">Your numbers</text>
+      <text x="642" y="243" font-size="18" font-weight="400" fill="var(--muted)">and a run report</text>
+      <text x="786" y="196" font-size="26" font-weight="700" fill="var(--ink)" letter-spacing="-0.02em">Upgrade</text>
+      <text x="786" y="220" font-size="18" font-weight="400" fill="var(--muted)">One launch,</text>
+      <text x="786" y="243" font-size="18" font-weight="400" fill="var(--muted)">one approval</text>
+      <text x="480" y="138" font-size="34" font-weight="700" fill="var(--ink)" text-anchor="middle" letter-spacing="-0.03em">Every night</text>
+      <text x="480" y="166" font-size="18" font-weight="400" fill="var(--muted)" text-anchor="middle">14 tables, checked</text>
+      <text x="480" y="191" font-size="18" font-weight="600" fill="var(--mint)" text-anchor="middle">runs by itself</text>
+      <rect x="541" y="329" width="320" height="30" fill="var(--ground)"/>
+      <text x="701" y="350" font-size="18.5" font-weight="600" fill="var(--ink)" text-anchor="middle">the nights go on, on the new version</text>
+    </svg>
+  </div>
+</body>
+</html>

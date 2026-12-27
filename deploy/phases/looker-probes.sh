@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared by the unrecorded pass-1 pre-check and phase 88's recorded proof.
+# Shared by phase 75's unrecorded precheck and phase 88's recorded proof.
 # No IAM changes. bq uses the invocation-scoped gcloud impersonation property.
 looker_probes() {
   uv run python - "$1" "$PLAN" "$PROJECT" "$DATASET_REPORTING" \

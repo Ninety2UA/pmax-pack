@@ -24,7 +24,6 @@ ANCHOR_APPLICABLE="${ANCHOR_REHEARSAL_REQUIRED:-$UPGRADE}"
 ANCHOR_WINDOW_UNCOVERED='{"days": null, "source": null}'
 
 if [[ "$PLAN" -eq 0 ]]; then
-  [[ "${REVIEW_RECORDED:-0}" == 1 ]] || die "phase 88 requires the signed review"
   [[ "${PMAX_RETENTION_CONFIRMED:-}" == "$RETENTION_VALUE" ]] || \
     die "phase 88 requires PMAX_RETENTION_CONFIRMED=$RETENTION_VALUE"
 fi
@@ -726,7 +725,7 @@ else
   echo "anchor rehearsal not applicable: no previous image"
 fi
 
-# Pass 2 never sleeps for IAM propagation. The pass-1 precheck owns that window.
+# Phase 75's precheck waited for IAM propagation; this probe does not sleep.
 timing_begin 88-rehearsal/looker-probes
 LOOKER_REHEARSAL_OUTPUT="$(PMAX_LOOKER_RETRY_SECONDS=0 looker_probes full)" || \
   die "phase 88 Looker probes failed"

@@ -1,6 +1,6 @@
 """Validate the rollback anchor's config with the anchor's own parser.
 
-Phase 00 (signed upgrade pass) and phase 88 both call this before anything is
+Phase 00 and phase 88 both call this before anything is
 written. The anchor is the release that was live before the upgrade; its
 config is the one that was live with it (by default the config the ladder
 read, since an upgrade never replaces the config object). The anchor's

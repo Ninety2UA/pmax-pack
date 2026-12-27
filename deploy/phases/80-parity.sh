@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Real-data parity is operator-run only. CI never reaches this phase.
+# Run live parity on real rows as the operator, on this machine, and record it.
+# CI never reaches this phase.
 
 PARITY_ACCOUNT="${PMAX_PARITY_ACCOUNT:-${ACCOUNTS_CSV%%,*}}"
 PARITY_DATE="${PMAX_PARITY_DATE:-$RUN_DAY}"
@@ -118,43 +119,51 @@ if [[ "$PLAN" -eq 1 ]]; then
     "$RESOURCE_LABELS"
 fi
 
-BT=$'\x60'
-printf 'LOCAL '
-printf '%q ' env "PMAX_CONFIG=$CONFIG_URI" \
-  "GOOGLE_ADS_CONFIGURATION_FILE_PATH=$CREDENTIAL_FILE" \
-  "PMAX_IMAGE_DIGEST=$IMAGE_REF" uv run pmax-pack parity --source live \
-  --account "$PARITY_ACCOUNT" --date "$PARITY_DATE"
-printf '\n'
+[[ -z "${PMAX_PARITY_LOCAL_CONFIRMED:-}" ]] || \
+  echo "phase 80: PMAX_PARITY_LOCAL_CONFIRMED is not read; this phase runs parity itself"
 
-printf -v PARITY_SQL \
-  "SELECT run_id, status, detail FROM ${BT}%s.%s.stages${BT} WHERE run_id = 'parity-%s-%s' AND stage = 'parity' QUALIFY ROW_NUMBER() OVER (ORDER BY event_ts DESC) = 1" \
-  "$PROJECT" "$DATASET_OPS" "$PARITY_ACCOUNT" "$PARITY_DATE"
+# The run id of this launch's parity run, and only that run counts: a row of
+# the same account and day from another launch, or from a run by hand, proves
+# nothing here. A tag is p80- and 16 hex digits; parity adds it to its run id.
 if [[ "$PLAN" -eq 1 ]]; then
+  PARITY_RUN_TAG=p80-plan-attempt
+else
+  PARITY_RUN_TAG="p80-$(uv run python -c 'import secrets; print(secrets.token_hex(8))')" || \
+    die "phase 80 could not draw its run tag"
+  [[ "$PARITY_RUN_TAG" =~ ^p80-[0-9a-f]{16}$ ]] || die "the phase-80 run tag is not p80- and 16 hex digits"
+fi
+PARITY_RUN_ID="parity-${PARITY_ACCOUNT}-${PARITY_DATE}-${PARITY_RUN_TAG}"
+PARITY_COMMAND=(env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= "PMAX_CONFIG=$CONFIG_URI"
+  "GOOGLE_ADS_CONFIGURATION_FILE_PATH=$CREDENTIAL_FILE" "PMAX_IMAGE_DIGEST=$IMAGE_REF"
+  "PMAX_RUN_ID=$PARITY_RUN_TAG" uv run pmax-pack parity --source live
+  --account "$PARITY_ACCOUNT" --date "$PARITY_DATE")
+BT=$'\x60'
+printf -v PARITY_SQL \
+  "SELECT run_id, status, detail FROM ${BT}%s.%s.stages${BT} WHERE run_id = '%s' AND stage = 'parity' QUALIFY ROW_NUMBER() OVER (ORDER BY event_ts DESC) = 1" \
+  "$PROJECT" "$DATASET_OPS" "$PARITY_RUN_ID"
+if [[ "$PLAN" -eq 1 ]]; then
+  print_command "${PARITY_COMMAND[@]}"
   print_command bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
     --use_legacy_sql=false "$PARITY_SQL"
 else
-  [[ "${PMAX_PARITY_LOCAL_CONFIRMED:-0}" == 1 ]] || \
-    die "run the printed local parity command as $OPERATOR_IDENTITY, then set PMAX_PARITY_LOCAL_CONFIRMED=1"
+  echo "phase 80: live parity of account $PARITY_ACCOUNT for $PARITY_DATE, run $PARITY_RUN_ID"
+  "${PARITY_COMMAND[@]}" || \
+    die "phase 80 stopped: the parity run $PARITY_RUN_ID did not pass (exit $?); its output is above"
   PARITY_EVIDENCE="$(bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
     --use_legacy_sql=false "$PARITY_SQL")"
-  PARITY_RUN_ID="parity-${PARITY_ACCOUNT}-${PARITY_DATE}"
   RECORD_DIR="$ROOT/deployments/$PROJECT"
-  IMAGE_RECORD_KEY="${IMAGE_REF##*@}"
-  IMAGE_RECORD_KEY="${IMAGE_RECORD_KEY//:/-}"
-  PARITY_RECORD="$RECORD_DIR/parity-evidence-$IMAGE_RECORD_KEY.json"
+  PARITY_RECORD="$RECORD_DIR/parity-evidence-$(image_record_key "$IMAGE_REF").json"
   mkdir -p "$RECORD_DIR"
   # The operator checkout's installed package is the accepted authority for
   # the packaged parity pins. The parity run records the validated config's
   # api_version, so the expected pin comes from that config, not the default.
   PACKAGED_PARITY_PINS="$(uv run python -c 'import json, sys; from pmax_pack.config import load_config; from pmax_pack.parity import REFERENCE_COMMIT, reference_query_hash; print(json.dumps({"query_hash": reference_query_hash(), "reference_commit": REFERENCE_COMMIT, "api_version": load_config(sys.argv[1]).api_version}))' "$CONFIG_LOCAL")"
-  VALIDATION_RECORD="$RECORD_DIR/signed-review-validation-$IMAGE_RECORD_KEY.json"
-  uv run python - "$PARITY_EVIDENCE" "$IMAGE_REF" "$PARITY_RUN_ID" \
-    "$PARITY_DATE" "$PARITY_RECORD" "${RUN_RECORD_PRESERVED:-0}" \
-    "$PACKAGED_PARITY_PINS" "$RESOURCE_LABELS" "$VALIDATION_RECORD" \
-    "${FIRST_DEPLOY_CONTINUATION:-0}" "$RECORD_DIR" "${LADDER_GENERATION:-}" \
-    "${BASH_SOURCE[0]%/*}/../lib" <<'PY'
+  # Phase 85 of this launch takes the record with these bytes only.
+  PARITY_RECORD_SHA256="$(uv run python - "$PARITY_EVIDENCE" "$IMAGE_REF" "$PARITY_RUN_ID" \
+    "$PARITY_DATE" "$PARITY_RECORD" "$PACKAGED_PARITY_PINS" "$RESOURCE_LABELS" "$PARITY_ACCOUNT" <<'PY'
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -177,7 +186,7 @@ if image_digest != image_ref:
     raise SystemExit(
         f"operator-run local parity image_digest mismatch: expected {image_ref}, got {image_digest}"
     )
-expected_pins = json.loads(sys.argv[7])
+expected_pins = json.loads(sys.argv[6])
 pin_fields = ("query_hash", "reference_commit", "api_version")
 for field in pin_fields:
     actual = detail.get(field)
@@ -193,75 +202,20 @@ if type(matched) is not int or matched <= 0:
     raise SystemExit("operator-run local parity compared no metrics (matched_metrics must be positive)")
 record = {
     "parity_run_id": expected_run_id,
+    "account": sys.argv[8],
     "date": sys.argv[4],
     "image_digest": image_digest,
-    "resource_labels": json.loads(sys.argv[8]),
+    "matched_metrics": matched,
+    "resource_labels": json.loads(sys.argv[7]),
     **{field: detail[field] for field in pin_fields},
 }
 path = Path(sys.argv[5])
-preserve_existing = sys.argv[6] == "1"
-# On an upgrade the parity identity is the one bound to the generation's
-# review target in the ladder continuation: kept while that target is
-# pending, fresh for a new target and for a new generation. The record and
-# validation files decide nothing then.
-sys.path.insert(0, sys.argv[13])
-from review_binding import BindingStop, bind_parity, recover_validation  # noqa: E402
-
-records = Path(sys.argv[11])
-try:
-    identity = None
-    if sys.argv[10] != "1":
-        identity = bind_parity(records, image=image_ref, generation=sys.argv[12],
-                               parity_run_id=expected_run_id, date=sys.argv[4])
-    if identity is None:
-        recover_validation(records, image=image_ref, path=Path(sys.argv[9]))
-except BindingStop as exc:
-    raise SystemExit(f"phase-80 review binding: {exc}") from None
-if identity is not None:
-    record.update(identity)
-elif path.exists() and preserve_existing:
-    try:
-        existing = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"existing parity evidence is invalid: {exc}") from None
-    if not isinstance(existing, dict) or existing.get("image_digest") != image_ref:
-        raise SystemExit("existing parity evidence does not match current image")
-    # A same-digest upgrade reuses the digest-keyed record of an earlier
-    # generation. An identity that an earlier signed review already validated
-    # is consumed: carrying it forward would make phase 85 demand that old
-    # parity instead of this generation's. A first-deployment continuation
-    # keeps its identity until phase 95 records completion (mirrors phase 70).
-    validated_parity_run_id = None
-    validation_path = Path(sys.argv[9])
-    if validation_path.exists():
-        try:
-            validation = json.loads(validation_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise SystemExit(f"existing review validation is invalid: {exc}") from None
-        if isinstance(validation, dict) and validation.get("validated") is True:
-            validated_parity_run_id = validation.get("parity_run_id")
-    first_deploy_continuation = sys.argv[10] == "1"
-    identity_consumed = (
-        validated_parity_run_id is not None
-        and existing.get("parity_run_id") == validated_parity_run_id
-        and not first_deploy_continuation
-    )
-    if identity_consumed:
-        print(
-            f"existing parity identity {existing.get('parity_run_id')} already validated "
-            f"by an earlier signed review; binding fresh parity {expected_run_id}"
-        )
-    else:
-        existing.update({field: detail[field] for field in pin_fields})
-        existing["resource_labels"] = json.loads(sys.argv[8])
-        record = existing
-        print(f"preserving unvalidated parity evidence identity: {path}")
+data = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
 temporary = path.with_suffix(path.suffix + ".tmp")
-temporary.write_text(
-    json.dumps(record, indent=2, sort_keys=True) + "\n",
-    encoding="utf-8",
-)
+temporary.write_bytes(data)
 temporary.replace(path)
+print(hashlib.sha256(data).hexdigest())
 PY
+)" || die "phase 80 stopped: the parity run $PARITY_RUN_ID is no proof for this launch"
+  export PARITY_RECORD PARITY_RECORD_SHA256
 fi
-export PARITY_ACCOUNT PARITY_DATE IMAGE_RECORD_KEY

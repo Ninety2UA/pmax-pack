@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from pmax_pack.labels import label_value
+from pmax_pack.labels import tagged_run_id
 from pmax_pack.redact import install_redaction, redact
 from pmax_pack.runner import RunTerminated, execution_pool
 from pmax_pack.termination import STATE as TERMINATION, on_sigterm
@@ -249,7 +249,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--confirmed", default=os.environ.get("PMAX_RETENTION_CONFIRMED"),
         help="exact expiration day count, or never in incremental mode",
     )
-    p_retention.add_argument("--record", type=Path, help="durable per-digest JSON record")
+    p_retention.add_argument(
+        "--record", type=Path,
+        help="durable per-digest JSON record; a live preview given one also makes the apply's operator, idle, "
+             "lease and inventory checks",
+    )
     p_retention.add_argument("--digest", default=os.environ.get("PMAX_IMAGE_DIGEST"))
     p_retention.add_argument(
         "--phase-88-record", help="phase-88 rehearsal record file (phase 89 and the twin)",
@@ -264,6 +268,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_retention.add_argument(
         "--review-record-sha256",
         help="the sha256 the launch kept after phase 85 wrote that record; other bytes refuse (phase 89)",
+    )
+    p_retention.add_argument(
+        "--shown-changes-sha256",
+        help="the sha256 the preview printed for its change list; another list refuses (phase 89)",
+    )
+    p_retention.add_argument(
+        "--launch-day", help="the UTC day the launch started; on another day the apply refuses (phase 89)",
     )
     p_retention.add_argument(
         "--anchor-rehearsal-required", choices=("0", "1"),
@@ -332,13 +343,7 @@ def _run_day(args: argparse.Namespace) -> date:
 
 def _run_id(args: argparse.Namespace, run_day: date) -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S%f")
-    base = f"{args.command}-{run_day.isoformat()}-{stamp}"
-    supplied = os.environ.get("PMAX_RUN_ID")
-    if supplied:
-        suffix = label_value(supplied)
-        available = 63 - len(base) - 1
-        return f"{base}-{suffix[:available]}"
-    return base
+    return tagged_run_id(f"{args.command}-{run_day.isoformat()}-{stamp}")
 
 
 def _bootstrap_report_bucket(config_source: str) -> str | None:
@@ -1105,6 +1110,8 @@ def _table_metrics(client: Any, config: Any, ctx: Any) -> list[Any]:
         "mart_cohort_campaign": google_expected,
     }
     expected = {table: ctx.as_of for table, _ in _TABLE_FRESHNESS}
+    # The nightly run finds placement rows through the day before its run day.
+    expected["mart_placement"] = ctx.as_of - timedelta(days=1)
     expected.update(cohort_expected)
     expected.update({
         f"{reporting_dataset}.{table}": cohort_expected.get(
@@ -2820,9 +2827,10 @@ def _retention_drift(
 def _retention(args: argparse.Namespace) -> int:
     """Preview retention or apply only with the ladder's explicit confirmation."""
     from pmax_pack.retention import (
-        alter_statements, apply_retention, assert_table_expirations, confirmation_value,
-        dataset_default_drift, read_dataset_options, read_table_options,
-        retention_changes, rollback_deadline_messages, rollback_header,
+        alter_statements, apply_retention, assert_record_holds, assert_table_expirations,
+        changes_sha256, check_lease_free, check_live_operator_and_idle, confirmation_value,
+        dataset_default_drift, read_dataset_options,
+        read_table_options, retention_changes, rollback_deadline_messages, rollback_header,
         rollback_statements, time_travel_evidence, time_travel_summary,
     )
     from pmax_pack.runner import load_manifest
@@ -2873,12 +2881,17 @@ def _retention(args: argparse.Namespace) -> int:
         if defaults:
             raise ValueError("retention dataset default guard refused")
         hours, sources = time_travel_evidence(config, datasets, target_dataset=target)
+        undo_hours = min(hours.values())
         print(
-            f"retention rollback deadline: ALTER timestamp + {min(hours.values())}h; "
+            f"retention rollback deadline: ALTER timestamp + {undo_hours}h; "
             + time_travel_summary(hours, sources)
         )
         for statement in statements:
             print(statement)
+        shown = changes_sha256(
+            changes, confirmed=confirmation_value(config), target_dataset=target, undo_hours=undo_hours,
+        )
+        print(f"retention changes sha256: {shown}")
 
     if args.apply:
         record = apply_retention(
@@ -2889,6 +2902,8 @@ def _retention(args: argparse.Namespace) -> int:
             target_dataset=target, show_plan=show_plan,
             review_record=args.review_record,
             review_record_sha256=args.review_record_sha256,
+            shown_changes_sha256=args.shown_changes_sha256,
+            launch_day=args.launch_day,
             clearing_migration_record=args.clearing_migration_record,
             storage_client=dependencies.storage_client,
             anchor_required=(
@@ -2900,10 +2915,15 @@ def _retention(args: argparse.Namespace) -> int:
         for message in rollback_deadline_messages(record):
             print(message)
     else:
+        if args.record is not None and target is None:
+            check_live_operator_and_idle(config)
+            check_lease_free(dependencies.storage_client, config, datetime.now(timezone.utc))
         live = read_table_options(dependencies.bq_client, config, run_id, target_dataset=target)
         datasets = read_dataset_options(dependencies.bq_client, config, target_dataset=target)
         changes = retention_changes(config, manifest, live, target_dataset=target)
         show_plan(live, datasets, changes)
+        if args.record is not None and target is None:
+            assert_record_holds(args.record, changes)
     return 0
 
 

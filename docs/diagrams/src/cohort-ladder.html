@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>One click day on the cohort ladder</title>
+  <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;600;700&family=Geist+Mono:wght@500&display=swap" rel="stylesheet">
+  <style>
+    /* Mint is what the pack does, amber is what you do, the white bar is the check. */
+    :root { --ground: #07130f; --edge: #173229; --zone: #0c1f18; --ink: #f4fff9; --muted: #b0cabe; --mint: #8fe3bf; --deep: #3f8a6e; --you: #f0b64e; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: transparent; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    svg { width: 100%; min-width: 960px; display: block; font-family: 'Hanken Grotesk', system-ui, sans-serif; }
+    .mono { font-family: 'Geist Mono', ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <div class="diagram-container">
+    <svg viewBox="0 0 960 520" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="cohort-ladder-title cohort-ladder-desc">
+      <title id="cohort-ladder-title">One click day on the cohort ladder</title>
+      <desc id="cohort-ladder-desc">Example for a campaign, with invented figures. Clicks of 1 September cost 100 dollars. They had brought 40 dollars after one day, 70 after three, 120 after five and 150 after seven, so ROAS climbs from 40 to 150 percent against the same cost. The steps for 14 and 30 days show 165 percent so far, are still open and are marked immature. Every cell is measured, carried or unavailable with a reason.</desc>
+      <defs>
+        <clipPath id="cohort-ladder-panel"><rect x="1.5" y="1.5" width="957" height="517" rx="16"/></clipPath>
+        <marker id="cohort-ladder-mint" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="14" refX="11" refY="7" orient="auto"><path d="M0 0 L12 7 L0 14 Z" fill="var(--mint)"/></marker>
+        <marker id="cohort-ladder-you" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="14" refX="11" refY="7" orient="auto"><path d="M0 0 L12 7 L0 14 Z" fill="var(--you)"/></marker>
+      </defs>
+      <rect x="0.75" y="0.75" width="958.5" height="518.5" rx="16" fill="var(--ground)" stroke="var(--edge)" stroke-width="1.5"/>
+      <text x="40" y="62" font-size="26" font-weight="700" fill="var(--ink)" letter-spacing="-0.02em">Clicks of</text>
+      <text x="40" y="92" font-size="26" font-weight="700" fill="var(--ink)" letter-spacing="-0.02em">1 September</text>
+      <text x="40" y="124" font-size="18" font-weight="600" fill="var(--you)">cost $100 that day</text>
+      <text x="40" y="162" font-size="16.5" font-weight="400" fill="var(--muted)">The cost stays with the</text>
+      <text x="40" y="184" font-size="16.5" font-weight="400" fill="var(--muted)">click day. Each step adds</text>
+      <text x="40" y="206" font-size="16.5" font-weight="400" fill="var(--muted)">up what the same clicks</text>
+      <text x="40" y="228" font-size="16.5" font-weight="400" fill="var(--muted)">had brought by that age.</text>
+      <text x="40" y="276" font-size="16.5" font-weight="600" fill="var(--mint)">Example for a campaign</text>
+      <text x="40" y="314" font-size="16.5" font-weight="400" fill="var(--muted)">Assets also have a D0,</text>
+      <text x="40" y="335" font-size="16.5" font-weight="400" fill="var(--muted)">read the next morning.</text>
+      <rect x="280" y="282" width="90" height="54" rx="7" fill="var(--mint)" fill-opacity="0.26"/>
+      <text x="325" y="270" font-size="23" font-weight="700" fill="var(--ink)" text-anchor="middle" letter-spacing="-0.02em">40%</text>
+      <text x="325" y="322" font-size="17" font-weight="600" fill="var(--ink)" text-anchor="middle">$40</text>
+      <text x="325" y="364" font-size="20" font-weight="700" fill="var(--ink)" text-anchor="middle" letter-spacing="-0.02em">D1</text>
+      <text x="325" y="386" font-size="16.5" font-weight="400" fill="var(--muted)" text-anchor="middle">1 day</text>
+      <rect x="389" y="241" width="90" height="95" rx="7" fill="var(--mint)" fill-opacity="0.42"/>
+      <text x="434" y="229" font-size="23" font-weight="700" fill="var(--ink)" text-anchor="middle" letter-spacing="-0.02em">70%</text>
+      <text x="434" y="322" font-size="17" font-weight="600" fill="var(--ink)" text-anchor="middle">$70</text>
+      <text x="434" y="364" font-size="20" font-weight="700" fill="var(--ink)" text-anchor="middle" letter-spacing="-0.02em">D3</text>
+      <text x="434" y="386" font-size="16.5" font-weight="400" fill="var(--muted)" text-anchor="middle">3 days</text>
+      <rect x="498" y="173" width="90" height="163" rx="7" fill="var(--mint)" fill-opacity="0.66"/>
+      <text x="543" y="161" font-size="23" font-weight="700" fill="var(--ink)" text-anchor="middle" letter-spacing="-0.02em">120%</text>
+      <text x="543" y="322" font-size="17" font-weight="600" fill="var(--ground)" text-anchor="middle">$120</text>
+      <text x="543" y="364" font-size="20" font-weight="700" fill="var(--ink)" text-anchor="middle" letter-spacing="-0.02em">D5</text>
+      <text x="543" y="386" font-size="16.5" font-weight="400" fill="var(--muted)" text-anchor="middle">5 days</text>
+      <rect x="607" y="132" width="90" height="204" rx="7" fill="var(--mint)" fill-opacity="1"/>
+      <text x="652" y="120" font-size="23" font-weight="700" fill="var(--ink)" text-anchor="middle" letter-spacing="-0.02em">150%</text>
+      <text x="652" y="322" font-size="17" font-weight="600" fill="var(--ground)" text-anchor="middle">$150</text>
+      <text x="652" y="364" font-size="20" font-weight="700" fill="var(--ink)" text-anchor="middle" letter-spacing="-0.02em">D7</text>
+      <text x="652" y="386" font-size="16.5" font-weight="400" fill="var(--muted)" text-anchor="middle">7 days</text>
+      <rect x="717" y="112" width="88" height="224" rx="7" fill="none" stroke="var(--mint)" stroke-width="1.8" stroke-dasharray="4 6" stroke-opacity="0.75"/>
+      <text x="761" y="100" font-size="23" font-weight="700" fill="var(--muted)" text-anchor="middle" letter-spacing="-0.02em">165%</text>
+      <text x="761" y="322" font-size="17" font-weight="600" fill="var(--ink)" text-anchor="middle">$165</text>
+      <text x="761" y="364" font-size="20" font-weight="700" fill="var(--ink)" text-anchor="middle" letter-spacing="-0.02em">D14</text>
+      <text x="761" y="386" font-size="16.5" font-weight="400" fill="var(--muted)" text-anchor="middle">14 days</text>
+      <rect x="826" y="112" width="88" height="224" rx="7" fill="none" stroke="var(--mint)" stroke-width="1.8" stroke-dasharray="4 6" stroke-opacity="0.75"/>
+      <text x="870" y="100" font-size="23" font-weight="700" fill="var(--muted)" text-anchor="middle" letter-spacing="-0.02em">165%</text>
+      <text x="870" y="322" font-size="17" font-weight="600" fill="var(--ink)" text-anchor="middle">$165</text>
+      <text x="870" y="364" font-size="20" font-weight="700" fill="var(--ink)" text-anchor="middle" letter-spacing="-0.02em">D30</text>
+      <text x="870" y="386" font-size="16.5" font-weight="400" fill="var(--muted)" text-anchor="middle">30 days</text>
+      <path d="M266 200 H925" fill="none" stroke="var(--you)" stroke-width="2" stroke-dasharray="3 7"/>
+      <text x="276" y="189" font-size="16.5" font-weight="600" fill="var(--you)">cost, $100</text>
+      <path d="M266 336 H925" fill="none" stroke="var(--mint)" stroke-width="1.6" stroke-opacity="0.5"/>
+      <text x="276" y="48" font-size="18" font-weight="600" fill="var(--ink)">ROAS by age of the click</text>
+      <text x="915" y="48" font-size="16.5" font-weight="400" fill="var(--muted)" text-anchor="end">still open, marked immature</text>
+      <circle cx="48" cy="444" r="8.5" fill="var(--mint)"/>
+      <text x="68" y="451" font-size="20" font-weight="700" fill="var(--ink)" letter-spacing="-0.02em">measured</text>
+      <text x="68" y="475" font-size="16.5" font-weight="400" fill="var(--muted)">taken from Google's</text>
+      <text x="68" y="496" font-size="16.5" font-weight="400" fill="var(--muted)">reports, no estimate</text>
+      <circle cx="358" cy="444" r="7.5" fill="var(--ground)" stroke="var(--mint)" stroke-width="2.4"/>
+      <text x="378" y="451" font-size="20" font-weight="700" fill="var(--ink)" letter-spacing="-0.02em">carried</text>
+      <text x="378" y="475" font-size="16.5" font-weight="400" fill="var(--muted)">an asset reading up to</text>
+      <text x="378" y="496" font-size="16.5" font-weight="400" fill="var(--muted)">five days old</text>
+      <circle cx="668" cy="444" r="7.5" fill="var(--ground)" stroke="var(--you)" stroke-width="2.4"/>
+      <text x="688" y="451" font-size="20" font-weight="700" fill="var(--ink)" letter-spacing="-0.02em">unavailable</text>
+      <text x="688" y="475" font-size="16.5" font-weight="400" fill="var(--muted)">no number, but the</text>
+      <text x="688" y="496" font-size="16.5" font-weight="400" fill="var(--muted)">reason why</text>
+    </svg>
+  </div>
+</body>
+</html>

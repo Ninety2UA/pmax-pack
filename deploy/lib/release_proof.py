@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """This release's reads of BigQuery for its proof steps on the ladder.
 
-Phases 00, 68, 75, 88, 89 and 95 call them through deploy/phases/release-proof.sh.
+Phases 00, 68, 75, 85, 88, 89 and 95 call them through deploy/phases/release-proof.sh.
 The driver binds phase 85's validation with ``review-bind`` after a live phase 85.
 """
 from __future__ import annotations
@@ -884,8 +884,7 @@ def check_generation(generation: str) -> str:
 
 def append_evidence(path: Path, *, image: str, entry: dict[str, Any]) -> list[dict[str, Any]]:
     """Append this launch's entry; return the entries before it. Every entry
-    stays, of every generation of the image: the source check reads them all,
-    the review check only those of the active generation."""
+    stays, of every generation of the image: the source check reads them all."""
     if path.exists() or path.is_symlink():
         document = _load_json(path, "population evidence")
         if (not isinstance(document, dict) or document.get("image_digest") != image
@@ -1533,9 +1532,55 @@ def published_tables() -> tuple[str, ...]:
     return tuple(reporting_ddl_steps())
 
 
+# The fields of phase 70's run record, for the run that published.
+PUBLISHED_FIELDS = ("run_id", "report_uri", "status", "credential_fingerprint", "image_digest", "mode", "started_at",
+                    "finished_at")
+
+
+def published_run(config: Any, *, day: date, image: str, fingerprint: str, records: Path, drill: Drill, plan: bool,
+                  published: Path | None, read: Callable[[list[str]], str],
+                  say: Callable[[str], None]) -> dict[str, Any] | None:
+    """Phase 75, on every route: the winner of the drill is the run whose rows
+    the live tables hold. Its ledger row and its report pass their checks, and
+    its record is what the signed review names. ``published`` receives the
+    sha256 of the record, which phases 85 and 95 of the launch ask for.
+    Returns the winner, or None in plan mode."""
+    project, ops = config.deployment.project, config.datasets.ops
+    record_path = records / f"published-run-evidence-{image_key(image)}.json"
+    winner_read = _bq_query(config, day, winner_sql(project, ops), f"phase_started_at:TIMESTAMP:{drill.phase_started_at}",
+                            f"owner_run_id::{drill.owner_run_id}", f"contender_run_id::{drill.contender_run_id}",
+                            max_rows=3)
+    if plan:
+        read(winner_read)
+        say(f"require exactly one SUCCESS of {drill.owner_run_id} and {drill.contender_run_id}: a run of "
+            f"{image}, the pinned credential, publish SUCCESS, as_of {day.isoformat()}")
+        read([*AS_OPERATOR, "gcloud", "storage", "cat",
+              "gs://<the winner's report_uri>", f"--project={project}", "--quiet"])
+        say("require the winner's report to be a PASS report of that run with 0 hard failures")
+        say(f"write that run to {record_path}, the run the signed review names")
+        return None
+    if not fingerprint:
+        raise ProofStop("the pinned credential fingerprint is not set")
+    winner = find_winner(_read_rows(read(winner_read), "drill ledger"), drill)
+    check_winner(winner, image=image, fingerprint=fingerprint, day=day)
+    run_id = winner["run_id"]
+    report = read([*AS_OPERATOR, "gcloud", "storage", "cat",
+                   winner["report_uri"], f"--project={project}", "--quiet"])
+    check_report(report, run_id=run_id, day=day)
+    for field, what in (("started_at", "the winner's start"), ("finished_at", "the winner's exit")):
+        winner[field] = _iso(_moment(winner.get(field), what))
+    say(f"WINNER  {run_id} (execution {winner['execution']}): SUCCESS of {image}, the pinned credential, "
+        f"publish SUCCESS, a PASS report, as_of {day.isoformat()}")
+    _write_json(record_path, {field: winner[field] for field in PUBLISHED_FIELDS})
+    if published is not None:
+        published.write_text(file_sha256(record_path) + "\n", encoding="utf-8")
+    return winner
+
+
 def after_lease_drill(config: Any, *, day: date, image: str, fingerprint: str, records: Path, drill: Drill,
                       anchor_manifest: Path | None, checker: Path, config_path: str, plan: bool, generation: str,
                       anchor: str = "", region: str = "", exports: Path | None = None,
+                      published: Path | None = None,
                       run: Callable[[list[str]], str] = run_command,
                       check: Callable[[list[str]], int] | None = None,
                       now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -1564,16 +1609,16 @@ def after_lease_drill(config: Any, *, day: date, image: str, fingerprint: str, r
 
     read = _reader(plan, run)
 
-    drill_params = (f"phase_started_at:TIMESTAMP:{drill.phase_started_at}",
-                    f"owner_run_id::{drill.owner_run_id}", f"contender_run_id::{drill.contender_run_id}")
-    winner_read = _bq_query(config, day, winner_sql(project, ops), *drill_params, max_rows=3)
-    if plan:
-        read(winner_read)
-        say(f"require exactly one SUCCESS of {drill.owner_run_id} and {drill.contender_run_id}: a run of "
-            f"{image}, the pinned credential, publish SUCCESS, as_of {day.isoformat()}")
-        read([*AS_OPERATOR, "gcloud", "storage", "cat",
-              "gs://<the winner's report_uri>", f"--project={project}", "--quiet"])
-        say("require the winner's report to be a PASS report of that run with 0 hard failures")
+    if not plan:
+        check_generation(generation)
+        if anchor_manifest is None:
+            raise ProofStop("an upgrade names its anchor checkout, whose manifest tells the new steps")
+        if not anchor or any(character.isspace() for character in anchor):
+            raise ProofStop("the anchor digest is not set; phase 00 of an upgrade reads it from rollback-anchor.txt, "
+                            "and the source history of the upgrade is kept under it")
+    winner = published_run(config, day=day, image=image, fingerprint=fingerprint, records=records, drill=drill,
+                           plan=plan, published=published, read=read, say=say)
+    if winner is None:
         read(_bq_query(config, day, clock_sql(), max_rows=2))
         read(_bq_query(config, day, coverage_sql(project, raw), "run_id::<winner run id>",
                        "window_start:DATE:<window_start>", "window_end:DATE:<window_end>"))
@@ -1603,26 +1648,11 @@ def after_lease_drill(config: Any, *, day: date, image: str, fingerprint: str, r
         say("export POPULATION_RUN_ID, POPULATION_T and POPULATION_TABLE_ROWS to the later phases")
         return None
 
-    if not fingerprint:
-        raise ProofStop("the pinned credential fingerprint is not set")
-    check_generation(generation)
-    if anchor_manifest is None:
-        raise ProofStop("an upgrade names its anchor checkout, whose manifest tells the new steps")
-    if not anchor or any(character.isspace() for character in anchor):
-        raise ProofStop("the anchor digest is not set; phase 00 of an upgrade reads it from rollback-anchor.txt, "
-                        "and the source history of the upgrade is kept under it")
     manifest = manifest or load_manifest(Path(pmax_pack.__file__).parent / "manifest.yaml")
 
-    winner = find_winner(_read_rows(read(winner_read), "drill ledger"), drill)
-    check_winner(winner, image=image, fingerprint=fingerprint, day=day)
     run_id = winner["run_id"]
-    report = read([*AS_OPERATOR, "gcloud", "storage", "cat",
-                   winner["report_uri"], f"--project={project}", "--quiet"])
-    check_report(report, run_id=run_id, day=day)
-    finished_at = _moment(winner.get("finished_at"), "the winner's exit")
-    started_at = _moment(winner.get("started_at"), "the winner's start")
-    say(f"WINNER  {run_id} (execution {winner['execution']}): SUCCESS of {image}, the pinned credential, "
-        f"publish SUCCESS, a PASS report, as_of {day.isoformat()}")
+    finished_at = _moment(winner["finished_at"], "the winner's exit")
+    started_at = _moment(winner["started_at"], "the winner's start")
 
     [clock] = _read_rows(read(_bq_query(config, day, clock_sql(), max_rows=2)), "clock") or [{}]
     t = _moment(clock.get("t"), "BigQuery's time")
@@ -2107,7 +2137,7 @@ def after_anchor_rebuild(*, record: Path, anchor_run_id: str, twin_diff: Path, c
     return proof
 
 
-# Phases 89 and 95: the re-check before the two live actions.
+# Phases 85, 89 and 95: the re-check before the stop and before each live action.
 #
 # Between phase 75's live check and the resume the ladder itself publishes
 # nothing, but a run or a live rebuild started by hand takes the live lease,
@@ -2118,9 +2148,9 @@ def after_anchor_rebuild(*, record: Path, anchor_run_id: str, twin_diff: Path, c
 # run that writes STARTED and EXITED rows to the ledger. Phase 70's run (p70-)
 # and the drill's two runs end before T; phase 90's probe writes no ledger row.
 # The step narrows the gap to the seconds between its read and the action; the
-# operator's rule covers those: from the first launch to the resume nobody
-# starts a run, a rebuild, a backfill or a checkpoint reset against the
-# project by hand, and no second ladder runs.
+# operator's rule covers those: until the launch has ended nobody starts a
+# run, a rebuild, a backfill or a checkpoint reset against the project by hand,
+# and no second ladder runs.
 #
 # The ledger since T must then hold exactly those three runs, each by the full
 # run id phase 88 proved (it hands them on in the ladder's shell): the dry run
@@ -2270,7 +2300,7 @@ def recheck(config: Any, *, place: str, day: date, image: str, region: str, popu
             population_t: str, population_rows: str, tags: list[str], plan: bool, run_ids: list[str] = (),
             run: Callable[[list[str]], str] = run_command,
             sleep: Callable[[float], None] = time.sleep) -> None:
-    """The re-check of phase PLACE (89 or 95) before its live action."""
+    """The re-check of phase PLACE (85, 89 or 95), before its stop or its live action."""
     from pmax_pack.labels import label_value
 
     project, location = config.deployment.project, config.deployment.bigquery_location
@@ -2343,6 +2373,14 @@ def _plain_file_bytes(path: Path, label: str) -> bytes:
     return data
 
 
+def _bound_bytes(path: Path, label: str, sha256: str, otherwise: str) -> bytes:
+    """The bytes of a plain file, once they have the sha256 this launch kept."""
+    data = _plain_file_bytes(path, label)
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ProofStop(f"{label} {path} {otherwise}")
+    return data
+
+
 def bind_review_validation(private: Path, record: Path) -> str:
     """After a live phase 85: the sha256 of the validation phase 85 wrote to
     its private file, once the persistent copy it made holds the same bytes.
@@ -2372,10 +2410,8 @@ def verified_review_bytes(review: Path, *, image: str, review_sha256: str) -> tu
     if not review_sha256:
         raise ProofStop("REVIEW_VALIDATION_SHA256 is not set; the launch keeps it after phase 85 validates "
                         "the signed review")
-    data = _plain_file_bytes(review, "the signed review validation")
-    if hashlib.sha256(data).hexdigest() != review_sha256:
-        raise ProofStop(f"the signed review validation {review} is not the one phase 85 of this launch wrote: "
-                        "its sha256 differs")
+    data = _bound_bytes(review, "the signed review validation", review_sha256,
+                        "is not the one phase 85 of this launch wrote: its sha256 differs")
     try:
         validation = json.loads(data.decode("utf-8"))
     except ValueError:
@@ -2402,67 +2438,33 @@ def write_review_copy(path: Path, data: bytes) -> None:
         stream.write(data)
 
 
-def check_review_rebuild(review: Path, evidence: Path, run_record: Path, *, image: str, generation: str,
-                         review_sha256: str) -> str:
-    """The signed review's rebuild is the one phase 70 kept for it, and it
-    started after the first population run of the active generation started.
-    A rebuild that started no later shows nothing of what the population runs
-    loaded: on a terminal the signed launch could otherwise resume on the one
-    signature, which names launch 1's rebuild. An earlier generation of the
-    same image counts for nothing here. The validation is read once, against
-    the sha256 the launch kept after phase 85 (``read_review_validation``)."""
-    check_generation(generation)
+def check_reviewed_run(review: Path, run_record: Path, *, image: str, review_sha256: str, record_sha256: str,
+                       population_run_id: str | None) -> str:
+    """The signed review names the run that published the live tables: the one
+    in phase 75's record of this launch, byte for byte (``record_sha256``),
+    with its start, and the population run of the launch (None on a first
+    install, which has none). Both records are read once."""
     validation = read_review_validation(review, image=image, review_sha256=review_sha256)
     run_id = validation.get("run_id")
-    if not isinstance(run_id, str) or not run_id.strip():
-        raise ProofStop(f"the signed review validation {review} names no rebuild run id")
-    reviewed_start = _moment(validation.get("recorded_run_started_at"), "the signed review's rebuild start")
-    record = _load_json(run_record, "phase-70 rebuild record")
-    if not isinstance(record, dict) or record.get("image_digest") != image or record.get("run_id") != run_id:
-        kept = record.get("run_id") if isinstance(record, dict) else None
-        raise ProofStop(f"the signed review names the rebuild {run_id}, and the phase-70 record {run_record} keeps "
-                        f"{kept!r} of this image: the review is not of the rebuild phase 70 kept")
-    started = _moment(record.get("started_at"), "the kept rebuild's start")
+    if not record_sha256:
+        raise ProofStop("PUBLISHED_RUN_RECORD_SHA256 is not set; phase 75 of this launch keeps it")
+    record = json.loads(_bound_bytes(run_record, "phase 75's record of the published run", record_sha256,
+                                     "is not the one this launch wrote: its sha256 differs"))
+    if record["run_id"] != run_id or record["image_digest"] != image:
+        raise ProofStop(f"the signed review names the run {run_id}, and the run that published is "
+                        f"{record['run_id']} of {record['image_digest']}")
+    reviewed_start = _moment(validation.get("recorded_run_started_at"), "the signed review's run start")
+    started = _moment(record["started_at"], "the published run's start")
     if reviewed_start != started:
-        raise ProofStop(f"the signed review names the start {_iso(reviewed_start)} for the rebuild {run_id}, and "
-                        f"phase 70 recorded {_iso(started)}")
-    entries = [entry for entry in _evidence_entries(
-        evidence, image, f"the population evidence {evidence} is missing; phase 75 writes it in every launch")
-        if isinstance(entry, dict) and entry.get("generation") == generation]
-    if not entries:
-        raise ProofStop(f"the population evidence {evidence} holds no population run of the generation "
-                        f"{generation}; phase 75 of this generation writes it")
-    first = entries[0]
-    population = _moment(first.get("started_at"), "the first population run's start")
-    if started <= population:
-        raise ProofStop(
-            f"the signed review names the rebuild {run_id}, which started {_iso(started)}, not after the first "
-            f"population run of this generation, {first.get('run_id')}, started {_iso(population)}: that rebuild "
-            "shows nothing of what the population runs loaded. Start the launch again: its phase 70 records a new "
-            "rebuild, and phase 85 stops for a review of it")
+        raise ProofStop(f"the signed review names the start {_iso(reviewed_start)} for the run {run_id}, and "
+                        f"phase 75 recorded {_iso(started)}")
+    if population_run_id is not None and run_id != population_run_id:
+        raise ProofStop(f"the signed review names the run {run_id}, and the population run phase 75 proved is "
+                        f"{population_run_id or 'not set'}")
     return run_id
 
 
-def check_second_signature(run_record: Path, review: Path, *, image: str, generation: str, run_id: str) -> str:
-    """Phase 95 resumes only on the second signature of a generation: the
-    ladder continuation beside RUN_RECORD records phase 85's review of RUN_ID,
-    the pending review target, with REVIEW's bytes, and an earlier review of a
-    distinct rebuild that started before it (deploy/lib/review_binding.py).
-    Each review counts only with the validation the continuation keeps for
-    it: its bytes hash to the recorded sha256 and hold a GO of this image for
-    that rebuild, its start and its bound parity. A lost or replaced record of
-    the first target, or a review mark copied onto it, cannot turn one
-    signature into a resume."""
-    from review_binding import CONTINUATION, BindingStop, check_resume
-
-    try:
-        return check_resume(Path(run_record).parent / CONTINUATION, image=image, generation=generation,
-                            run_id=run_id, review=review)
-    except BindingStop as exc:
-        raise ProofStop(str(exc)) from None
-
-
-def before_resume(config: Any, *, record: Path, review: Path, evidence: Path, run_record: Path, generation: str,
+def before_resume(config: Any, *, record: Path, review: Path, run_record: Path, run_record_sha256: str,
                   verify_dataset: str, confirmed: str, record_sha256: str, review_sha256: str,
                   day: date, image: str, region: str, population_run_id: str, population_t: str,
                   population_rows: str, tags: list[str], plan: bool, run_ids: list[str] = (),
@@ -2472,9 +2474,8 @@ def before_resume(config: Any, *, record: Path, review: Path, evidence: Path, ru
     rehearsal record, byte for byte the one phase 88 of this launch finalized (``record_sha256``,
     the sha256 phase 88 printed), its twin proof checked whole a third time
     with this launch's values, the signed review validation, byte for byte the
-    one phase 85 of this launch wrote (``review_sha256``), and the
-    signed review's rebuild against the rebuild phase 70 kept and the first
-    population run of the active generation, then the re-check."""
+    one phase 85 of this launch wrote (``review_sha256``), and the run it
+    names against the run that published, then the re-check."""
     from pmax_pack.retention import check_rehearsal_record
 
     if plan:
@@ -2482,11 +2483,8 @@ def before_resume(config: Any, *, record: Path, review: Path, evidence: Path, ru
               "and to hold the twin proof of this launch's run day, population run and T, as phase 89 and the "
               "retention apply require it", flush=True)
         print(f"PLAN  RESUME  require {review} to be the validation phase 85 of this launch wrote, by its sha256, "
-              f"and the rebuild it names to be the one {run_record} keeps, started after "
-              f"the first population run of this generation in {evidence}", flush=True)
-        print(f"PLAN  RESUME  require the ladder continuation beside {run_record} to record phase 85's review of "
-              "that rebuild and an earlier review of this generation, of a distinct earlier rebuild, each with "
-              "the validation it keeps: a GO of this image for that rebuild, its start and its parity", flush=True)
+              f"and to name the run phase 75 of this launch recorded in {run_record} as the one that published",
+              flush=True)
     else:
         if not record_sha256:
             raise ProofStop("REHEARSAL_RECORD_SHA256 is not set; phase 88 of this launch prints it for the record "
@@ -2499,13 +2497,10 @@ def before_resume(config: Any, *, record: Path, review: Path, evidence: Path, ru
         except ValueError as exc:
             raise ProofStop("the phase-88 rehearsal record is not this launch's: "
                             + str(exc).removeprefix("retention: ")) from None
-        rebuild = check_review_rebuild(review, evidence, run_record, image=image, generation=generation,
-                                       review_sha256=review_sha256)
-        print(f"PROOF  RESUME  the rehearsal record holds this launch's twin proof; the signed review's rebuild "
-              f"{rebuild} started after the first population run of this generation", flush=True)
-        earlier = check_second_signature(run_record, review, image=image, generation=generation, run_id=rebuild)
-        print(f"PROOF  RESUME  the ladder continuation records the review of {rebuild} and the earlier review of "
-              f"{earlier} in this generation: this is its second signature", flush=True)
+        reviewed = check_reviewed_run(review, run_record, image=image, review_sha256=review_sha256,
+                                      record_sha256=run_record_sha256, population_run_id=population_run_id)
+        print(f"PROOF  RESUME  the rehearsal record holds this launch's twin proof; the signed review names "
+              f"{reviewed}, the run that published the live tables", flush=True)
     recheck(config, place="95", day=day, image=image, region=region, population_run_id=population_run_id,
             population_t=population_t, population_rows=population_rows, tags=tags, plan=plan, run_ids=run_ids,
             run=run, sleep=sleep)
@@ -2513,22 +2508,27 @@ def before_resume(config: Any, *, record: Path, review: Path, evidence: Path, ru
 
 def main(argv: list[str] | None = None) -> int:
     """The command line of phase 00's check of an upgrade's prerequisites,
-    of phase 75's step after the lease drill, of phase
+    of phase 75's two steps after the lease drill, of phase
     88's steps after the candidate's and the anchor's twin rebuilds, of the
     driver's binding of phase 85's validation, and of the steps of phases 89
     and 95 before their live actions."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     population = commands.add_parser("population")
-    for name in ("--config", "--run-day", "--image", "--records", "--phase-started-at", "--owner-run-id",
-                 "--owner-execution", "--contender-run-id", "--contender-execution", "--checker", "--region"):
+    published = commands.add_parser("published-run")
+    for command in (population, published):
+        for name in ("--config", "--run-day", "--image", "--records", "--phase-started-at", "--owner-run-id",
+                     "--owner-execution", "--contender-run-id", "--contender-execution"):
+            command.add_argument(name, required=True)
+        command.add_argument("--fingerprint", default="")
+        command.add_argument("--published", help="a file that receives the sha256 of the published run's record")
+        command.add_argument("--plan", choices=("0", "1"), default="0")
+    for name in ("--checker", "--region"):
         population.add_argument(name, required=True)
-    population.add_argument("--fingerprint", default="")
     population.add_argument("--generation", default="", help="the active ladder generation")
     population.add_argument("--anchor-checkout", default="")
     population.add_argument("--anchor-digest", default="", help="the image before the upgrade")
     population.add_argument("--exports")
-    population.add_argument("--plan", choices=("0", "1"), default="0")
     preflight = commands.add_parser("preflight")
     for name in ("--config", "--records", "--run-day"):
         preflight.add_argument(name, required=True)
@@ -2566,9 +2566,10 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--run-id", action="append", default=[], dest="run_ids",
                              help="the full run id phase 88 proved for a tag")
         command.add_argument("--plan", choices=("0", "1"), default="0")
-    for option in ("--record", "--review", "--evidence", "--run-record", "--verify-dataset", "--confirmed"):
+    for option in ("--record", "--review", "--run-record", "--verify-dataset", "--confirmed"):
         live["resume-check"].add_argument(option, required=True)
-    live["resume-check"].add_argument("--generation", default="", help="the active ladder generation")
+    live["resume-check"].add_argument("--run-record-sha256", default="",
+                                      help="the sha256 phase 75 of the launch kept for the published run's record")
     live["resume-check"].add_argument("--record-sha256", default="",
                                       help="the sha256 phase 88 of the launch printed for its record")
     live["resume-check"].add_argument("--review-sha256", default="",
@@ -2581,12 +2582,16 @@ def main(argv: list[str] | None = None) -> int:
         review_check.add_argument(option, required=True)
     review_check.add_argument("--review-sha256", default="",
                               help="the sha256 the launch kept for phase 85's validation")
+    review_check.add_argument("--run-record", default="",
+                              help="phase 75's record of the published run, which the review has to name at place 95")
+    review_check.add_argument("--run-record-sha256", default="",
+                              help="the sha256 phase 75 of the launch kept for that record")
     review_check.add_argument("--copy", default="",
                               help="a new private file that receives the verified bytes")
     args = parser.parse_args(argv)
     if args.command in ("review-bind", "review-check"):
         return _review_main(args)
-    if args.command == "population":
+    if args.command in ("population", "published-run"):
         return _population_main(args)
     if args.command == "preflight":
         return _preflight_main(args)
@@ -2656,8 +2661,8 @@ def _live_main(args: argparse.Namespace) -> int:
             recheck(config, place=args.place, **common)
         else:
             before_resume(config, record=Path(args.record), review=Path(args.review),
-                          evidence=Path(args.evidence), run_record=Path(args.run_record),
-                          generation=args.generation, verify_dataset=args.verify_dataset,
+                          run_record=Path(args.run_record), run_record_sha256=args.run_record_sha256,
+                          verify_dataset=args.verify_dataset,
                           confirmed=args.confirmed, record_sha256=args.record_sha256,
                           review_sha256=args.review_sha256, **common)
     except ProofStop as exc:
@@ -2670,6 +2675,11 @@ def _review_main(args: argparse.Namespace) -> int:
     try:
         if args.command == "review-bind":
             print(bind_review_validation(Path(args.private), Path(args.record)))
+        elif args.place == "95":
+            reviewed = check_reviewed_run(Path(args.review), Path(args.run_record), image=args.image,
+                                          review_sha256=args.review_sha256, record_sha256=args.run_record_sha256,
+                                          population_run_id=None)
+            print(f"PROOF  RESUME  the signed review names {reviewed}, the run that published the live tables")
         else:
             data, _ = verified_review_bytes(Path(args.review), image=args.image, review_sha256=args.review_sha256)
             if args.copy:
@@ -2698,12 +2708,18 @@ def _population_main(args: argparse.Namespace) -> int:
 
     drill = Drill(args.phase_started_at, args.owner_run_id, args.owner_execution,
                   args.contender_run_id, args.contender_execution)
-    anchor = (Path(args.anchor_checkout) / "src/pmax_pack/manifest.yaml") if args.anchor_checkout else None
+    plan = args.plan == "1"
+    common = dict(day=date.fromisoformat(args.run_day), image=args.image, fingerprint=args.fingerprint,
+                  records=Path(args.records), drill=drill, plan=plan,
+                  published=Path(args.published) if args.published else None)
     try:
-        after_lease_drill(load_config(args.config), day=date.fromisoformat(args.run_day), image=args.image,
-                          fingerprint=args.fingerprint, records=Path(args.records), drill=drill,
-                          anchor_manifest=anchor, checker=Path(args.checker).resolve(),
-                          config_path=args.config, plan=args.plan == "1", generation=args.generation,
+        if args.command == "published-run":
+            published_run(load_config(args.config), read=_reader(plan, run_command), **common,
+                          say=lambda line: print(f"{'PLAN' if plan else 'PROOF'}  PUBLISHED RUN  {line}", flush=True))
+            return 0
+        anchor = (Path(args.anchor_checkout) / "src/pmax_pack/manifest.yaml") if args.anchor_checkout else None
+        after_lease_drill(load_config(args.config), **common, anchor_manifest=anchor,
+                          checker=Path(args.checker).resolve(), config_path=args.config, generation=args.generation,
                           anchor=args.anchor_digest, region=args.region,
                           exports=Path(args.exports) if args.exports else None)
     except ProofStop as exc:

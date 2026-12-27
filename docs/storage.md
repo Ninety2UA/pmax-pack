@@ -1,17 +1,16 @@
 # Storage, history, and recovery
 
-<img src="diagrams/section-storage.png" width="72" height="72" alt="A rolling window beside retained historical sheets">
+<img src="diagrams/section-storage.png" width="72" height="72" alt="">
 
-`storage` controls whether older click-day history survives. It does not
-change the dashboard window: both modes publish the last
-`reporting_window_days` complete days into `pmax_reporting` after validation.
+`storage` decides whether older click days are kept. It does not change what
+your reports show: both modes publish the last `reporting_window_days` complete
+days into `pmax_reporting` after validation.
 Choose the storage mode before the upgrade, then review the actual retention
 map through the deployment ladder.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="diagrams/storage-tiers-dark.png">
-  <img src="diagrams/storage-tiers.png" width="960" alt="Storage mode changes click-day retention while both modes expose the same bounded reporting window.">
-</picture>
+<p align="center">
+<img src="diagrams/storage-tiers.png" width="960" alt="In window mode older click days expire after R plus one days. In incremental mode they stay, and up to 37 months of older campaign, asset group and asset days can be fetched from Google. Reports show the same last R full days in both modes. No rule expires the entity snapshots and the observation diary.">
+</p>
 
 ## Choose the history you need
 
@@ -22,7 +21,7 @@ map through the deployment ladder.
 | Historical backfill | Disabled; pending count is zero. | Pending monthly chunks are landed and checkpointed. |
 | `start_date` | Ignored, with a warning if supplied. | Must be the first day of a month; omitted value is month-aligned. |
 | Entity snapshots and observations | Retained. | Retained. |
-| What Looker sees | Last validated reporting window, ending yesterday. | The same bounded reporting window. |
+| What your reports see | Last validated reporting window, ending yesterday. | The same bounded reporting window. |
 | Main tradeoff | Smaller click-day history, with loss when older partitions expire. | Accumulating history and storage cost; old partitions stop receiving nightly restatements. |
 
 The fresh-config default is `window` with a 90-day reporting window. Upgrades
@@ -38,8 +37,8 @@ readings exist only if a successful run captured them at the time.
 
 ## Retention follows the partition column
 
-The code derives its retention map from raw and ops specifications plus every
-physical table declared by the SQL manifest and applies the following rule:
+The code builds its retention map from the raw and ops specifications and from
+every physical table the SQL manifest declares. It applies this rule:
 
 | Dataset and partition column | Examples | Window mode | Incremental mode |
 |---|---|---|---|
@@ -49,14 +48,16 @@ physical table declared by the SQL manifest and applies the following rule:
 | Raw, `observed_date` | `raw_observations` | Never expire | Never expire |
 | Reporting or ops, any column | Published tables, checkpoints, run and stage evidence | Never expire | Never expire |
 
-Here `R` is `reporting_window_days`. In particular, a best-practice mart
-partitioned by `snapshot_date` does not expire merely because it is a mart.
+Here `R` is `reporting_window_days`. A best-practice mart is partitioned by
+`snapshot_date`, so it does not expire, although it is a mart.
 Reporting tables have no TTL; the publish transaction replaces their contents
 to enforce the visible window. Verify twins are temporary rehearsal datasets
 with their own seven-day table default.
 
 BigQuery calculates daily partition expiration from midnight UTC at the
-partition boundary. Writing a partition again does not move that boundary.
+partition boundary. Writing a partition again does not move that boundary. On
+day T an expiry of N days removes the partitions before T minus N; the
+partition of T minus N goes at the next midnight UTC.
 The extra `+1` day leaves the oldest fetched click day present while the
 nightly replacement runs. For `R = 90`, the operator confirms 91, and the
 published table still contains 90 complete days. The runtime also refuses a
@@ -92,9 +93,9 @@ history from Google where available and rebuild derived tables. Neither route
 reconstructs an observation reading that was never collected or whose last
 copy was deleted.
 
-Use the [v2.1.0 migration](migrations/v2.1.0.md) for the two-pass procedure,
-retention rehearsal, confirmation with the exact echoed retention value, and
-rollback. The human-run
+The [upgrade guide](upgrade.md) describes the one launch that rehearses the new
+retention, shows it at its stop and applies it after the signed review; the
+[v2.1.0 migration](migrations/v2.1.0.md) describes its rollback. The human-run
 retention phase records the original inventory and time-travel evidence
 before mutation. A retry keeps that original recovery scope and its original
 deadline. A config edit alone is not a retention change.
@@ -110,16 +111,15 @@ labels or expiration, and other metadata changes can return data to active
 storage. Review phase 68's `ADD COLUMN` and phase 89's `SET OPTIONS` when
 estimating the cost of parked incremental history. Each partition qualifies
 independently, so nightly writes inside the reporting window do not by
-themselves reset parked older partitions. Consult the
+themselves reset parked older partitions. For the current
+rates, open the
 [BigQuery storage pricing page](https://cloud.google.com/bigquery/pricing#storage)
-and select the deployment's region and billing model; this guide deliberately
-prints no rates.
+and select the deployment's region and billing model.
 
 Long-term BigQuery pricing does not apply to Avro objects in Cloud Storage.
 The report bucket's `observations/<account>/<observed_date>/` copies sit outside
 its report lifecycle. Account for them separately. Reducing their retention is
-an incident or policy decision that must follow the data-protection procedure,
-not an incidental cost cleanup.
+an incident or policy decision and must follow the data-protection procedure.
 
 ## The observation bound is a permanent-loss decision
 
@@ -139,15 +139,15 @@ The same limitation applies to deletion. Removing an observation partition
 and all its Avro copies permanently removes that day's evidence. The affected
 asset rungs then remain unavailable unless a permitted earlier non-seed
 reading is within five calendar days. Never remove observations
-mid-ladder. Keep every preserved pass-1 baseline, abandon any unfinished
+mid-ladder. Keep every preserved first baseline, abandon any unfinished
 pre-deletion generation, and use the public
 [observation baseline query](operations.md#observation-baseline-query) to
 re-record the active observation reading before starting a fresh generation.
 Follow the [incident procedure](operations.md#incident-deletion-and-recovery)
 to select an unused reviewed image identity; forcing a build alone does not
-guarantee a digest without a preserved pass-1 baseline. If the resolved digest
-already has a preserved pass-1 baseline, stop. Never delete or lower a
-preserved pass-1 baseline to make the phase-95 observation gate pass.
+guarantee a digest without a preserved first baseline. If the resolved digest
+already has a preserved first baseline, stop. Never delete or lower a
+preserved first baseline to make the phase-95 observation gate pass.
 
 ## Deletion and residual retention
 
@@ -164,6 +164,7 @@ source recorded by the ladder, not an assumed seven-day recovery window.
 Fail-safe is not a normal operator query or restore path. See Google's
 [data-retention documentation](https://docs.cloud.google.com/bigquery/docs/time-travel).
 
-Cloud Storage copies and Looker cached results have separate lifetimes. Follow
-the incident procedure for copies and the [Looker guide](looker.md) for cache
-freshness and access revocation before closing the incident.
+Cloud Storage copies and the results a report has cached have separate
+lifetimes. Before you close the incident, follow the incident procedure for the
+copies and the [Looker guide](looker.md) for cache freshness and access
+revocation.

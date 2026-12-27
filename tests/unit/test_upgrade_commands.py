@@ -1,5 +1,5 @@
-"""The upgrade commands the operator copies: the README's upgrade steps and the
-commands of docs/migrations/v2.3.0.md, held to the code that consumes them.
+"""The commands the operator copies: the README's preview, the install and
+upgrade guides, and docs/migrations/v2.3.0.md, held to the code that consumes them.
 
 Each command is read from the page's bash blocks, with its continuation lines
 joined. A ladder command may name only flags deploy/deploy.sh parses and only
@@ -18,9 +18,11 @@ import pytest
 
 PRODUCT = Path(__file__).resolve().parents[2]
 README = PRODUCT / "README.md"
+INSTALL = PRODUCT / "docs/install.md"
+UPGRADE = PRODUCT / "docs/upgrade.md"
 PAGE = PRODUCT / "docs/migrations/v2.3.0.md"
 LADDER = PRODUCT / "deploy/deploy.sh"
-UPGRADE_SECTION = "### Upgrade from v2.2.x to v2.3.0"
+UPGRADE_SECTION = "## Upgrade from v2.2.x to v2.3.0"
 
 
 def _commands(text: str) -> list[str]:
@@ -129,32 +131,42 @@ def _problems(words: list[str]) -> list[str]:
     return problems
 
 
-# --- the README ----------------------------------------------------------------------
+# --- the README and the two guides ----------------------------------------------------
 
 
-def test_the_first_upgrade_command_of_the_readme_names_the_anchor_checkout():
-    upgrades = [words for words in _ladder_commands(README.read_text(encoding="utf-8")) if "--upgrade" in words]
-    assert upgrades
-    assert _assignments(upgrades[0]).get("PMAX_ANCHOR_CHECKOUT")
+def test_every_upgrade_command_of_the_guides_names_the_anchor_checkout():
+    upgrades = [words for page in (INSTALL, UPGRADE) for words in _ladder_commands(page.read_text(encoding="utf-8"))
+                if "--upgrade" in words]
+    assert len(upgrades) == 2
+    for words in upgrades:
+        assert _assignments(words).get("PMAX_ANCHOR_CHECKOUT"), words
 
 
-def test_the_readme_upgrade_names_the_first_review_in_launch_4_and_the_anchor_checkout_in_every_launch():
-    launches = _ladder_commands(_section(README.read_text(encoding="utf-8"), UPGRADE_SECTION))
-    values = [_assignments(words) for words in launches]
-    assert values and all(value.get("PMAX_ANCHOR_CHECKOUT") for value in values)
-    signed = [value for value in values if value.get("PMAX_SIGNED_REVIEW")]
-    assert signed, "the upgrade steps name no signed review"
-    first_review = signed[0]["PMAX_SIGNED_REVIEW"]
-    # Launch 4 is the first that lists 95-resume; it still names the first review.
-    launch_4 = next(value for value in values if "95-resume" in value.get("PMAX_CONFIRMED_PHASES", "").split(","))
-    assert launch_4["PMAX_SIGNED_REVIEW"] == first_review
-    assert launch_4.get("PMAX_ALERT_CONFIRMED") == "1" and launch_4.get("PMAX_SKIPPED_ALERT_SILENT") == "1"
+def test_the_readme_only_previews_the_ladder():
+    [preview] = _ladder_commands(README.read_text(encoding="utf-8"))
+    assert "--plan" in preview and "--upgrade" not in preview
+    assert not _assignments(preview)
+
+
+def test_the_upgrade_is_one_detached_launch_that_waits_for_the_operator():
+    launches = _ladder_commands(_section(UPGRADE.read_text(encoding="utf-8"), UPGRADE_SECTION))
+    [launch] = launches
+    values = _assignments(launch)
+    assert values.get("PMAX_ANCHOR_CHECKOUT") and values.get("PMAX_RETENTION_CONFIRMED")
+    # Both phases listed: without one of them the launch would end at its stop.
+    assert {"89-retention", "95-resume"} <= set(values["PMAX_CONFIRMED_PHASES"].split(","))
+    assert "85-review" not in values["PMAX_CONFIRMED_PHASES"]
+    # A launch refuses a signature and a confirmation from its environment.
+    assert not {"PMAX_SIGNED_REVIEW", "PMAX_ALERT_CONFIRMED", "PMAX_SKIPPED_ALERT_SILENT"} & set(values)
     # Nobody sets the run day on a forward launch.
-    assert not any("PMAX_RUN_DAY" in value for value in values)
+    assert "PMAX_RUN_DAY" not in values
 
 
-def test_every_readme_upgrade_command_is_one_the_ladder_accepts():
-    for words in _ladder_commands(_section(README.read_text(encoding="utf-8"), UPGRADE_SECTION)):
+@pytest.mark.parametrize("page", [README, INSTALL, UPGRADE], ids=lambda page: page.stem)
+def test_every_command_of_a_guide_is_one_its_program_accepts(page):
+    ladder = _ladder_commands(page.read_text(encoding="utf-8"))
+    assert ladder
+    for words in ladder:
         assert not _problems(words), words
 
 

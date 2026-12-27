@@ -1,7 +1,7 @@
 """The cases that read an earlier release's source from git history.
 
-They check out the source of v2.2.0 or v2.1.0, or of the recorded rollback
-anchor, by its commit. The public export and the public repository have none
+They check out the source of v2.3.0, v2.2.0 or v2.1.0, or of the recorded
+rollback anchor, by its commit. The public export and the public repository have none
 of the source repository's history, so there these cases skip, and their
 harnesses list the skip as known. In the source repository, where the product
 folder sits at PRODUCT_PREFIX, the commit must be there: an absent one (a
@@ -28,6 +28,7 @@ import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 PRODUCT_PREFIX = "products/pmax-performance-pack/"
+V230_COMMIT = "21396dc688bece57b3cfa491f63d13a02528c347"
 V220_COMMIT = "011587f117f4f3f11022460bddb28c02f2c6a0a2"
 V210_COMMIT = "202c0eaf5f6870063c7fd6707f5655e3baff42f6"
 

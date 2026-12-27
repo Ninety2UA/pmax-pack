@@ -38,7 +38,7 @@ v2.2.0 phase 45 no longer provisions the retained WIF resources, so it needs
 no GitHub IDs; the live pool stays until its owner removes it (below). The measured daily query allowance is
 documented under [query quota](#measure-and-prove-the-query-quota).
 `PMAX_NOTIFICATION_CHANNEL`, required by phases 40, 45 and 90 and by phase 00
-on the signed pass, is the alert channel's resource name,
+on every live launch, is the alert channel's resource name,
 `projects/<project>/notificationChannels/<id>`; its readback is under
 [audit alerts](#audit-and-alert-contract). The Looker probe expiry is
 under [reader credentials](#looker-service-account-credentials-and-probe-window).
@@ -130,7 +130,7 @@ and [data credentials guide](https://docs.cloud.google.com/data-studio/data-cred
 describe the managed-identity, service-agent, and editor requirements.
 
 Set `PMAX_LOOKER_PROBE_EXPIRES_AT` to a reviewed future UTC timestamp in
-`YYYY-MM-DDTHH:MM:SSZ` form covering both ladder passes. Phase 40 refuses a
+`YYYY-MM-DDTHH:MM:SSZ` form covering the whole launch, its wait at the stop included. Phase 40 refuses a
 missing, malformed, or expired live window before making any IAM changes.
 When the variable is unset, `--plan` prints an illustrative next-day expiry,
 which is not an authorization. Reuse the same explicit expiry for retries. An

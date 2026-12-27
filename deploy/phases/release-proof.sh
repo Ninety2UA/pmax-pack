@@ -5,25 +5,13 @@
 # alone, as it replaces deploy/lib/rollback_release.py. The Python steps live
 # in deploy/lib/release_proof.py and deploy/lib/anchor_load_proof.py.
 #
-# The places, in ladder order:
-#   release_proof_before_any_write         phase 00, after the config binding and the anchor
-#                                          checks, before any phase changes the project
-#   release_proof_before_migration         phase 68, before its first live statement
-#   release_proof_after_lease_drill        phase 75, after the drill's count check
-#   release_proof_after_dry_run            phase 88, after its dry run on the live marts
-#   release_proof_after_candidate_rebuild  phase 88, after the candidate's twin rebuild
-#   release_proof_after_anchor_rebuild     phase 88, after the anchor's twin rebuild,
-#                                          before the twin is restored
-#   release_proof_before_retention_apply   phase 89, directly before the retention apply
-#   release_proof_before_resume            phase 95, after its idle check and before any
-#                                          Scheduler write (retries, resume)
-#
 # On a first install and its continuation there is no previous image, so no
 # anchor to prove against: every function returns at once and says so, and
 # phase 88's record carries the proof status "not applicable: no previous
-# image". Three checks come before that return, because they hold on every
-# launch: the run day before the migration, and the own ledger rows of phase
-# 88's dry run and of its candidate rebuild.
+# image". Five checks do not wait for that, because they hold on every
+# launch: the run day before the migration, the run that published in phase
+# 75, the own ledger rows of phase 88's dry run and of its candidate rebuild,
+# and before the resume the review's run against the run that published.
 
 RELEASE_PROOF_LIB="${BASH_SOURCE[0]%/*}/../lib"
 
@@ -136,23 +124,33 @@ PY_ANCHOR_LOAD_PROOF
 }
 
 # Phase 75, after the drill's own count check and before the Looker precheck.
-# The winner of the drill is this launch's population run. The step exports
-# the winner's run id, T and the row count of each published table to the
-# later phases of this launch; the driver sources every phase into one shell.
+# The winner of the drill is the run that published the live tables: on every
+# route it is checked and recorded, and the sha256 of its record stays in this
+# launch's shell for phases 85 and 95. On an upgrade it is the launch's
+# population run too: the step exports the winner's run id, T and the row count
+# of each published table to the later phases; the driver sources every phase
+# into one shell.
 release_proof_after_lease_drill() {
+  local records="$ROOT/deployments/$PROJECT" exports="$WORK_DIR/population-exports"
+  local published="$WORK_DIR/published-run-sha256"
+  local -a drill=(--config "$CONFIG_LOCAL" --run-day "$RUN_DAY" --image "$IMAGE_REF"
+    --fingerprint "${PINNED_CREDENTIAL_FINGERPRINT:-}" --records "$records"
+    --phase-started-at "$LEASE_PHASE_STARTED_AT" --owner-run-id "$OWNER_RUN_ID" --owner-execution "$OWNER_EXECUTION"
+    --contender-run-id "$CONTENDER_RUN_ID" --contender-execution "$CONTENDER_EXECUTION"
+    --published "$published" --plan "$PLAN")
+  rm -f "$exports" "$published"
   if release_proof_not_applicable; then
+    uv run python "$RELEASE_PROOF_LIB/release_proof.py" published-run "${drill[@]}" || \
+      die "phase 75 stopped: the run that published the live tables did not pass its checks"
+    keep_published_run "$published"
     return 0
   fi
-  local records="$ROOT/deployments/$PROJECT" exports="$WORK_DIR/population-exports"
-  rm -f "$exports"
-  uv run python "$RELEASE_PROOF_LIB/release_proof.py" population --config "$CONFIG_LOCAL" \
-    --run-day "$RUN_DAY" --image "$IMAGE_REF" --region "$REGION" --fingerprint "${PINNED_CREDENTIAL_FINGERPRINT:-}" \
-    --records "$records" --generation "${LADDER_GENERATION:-}" --phase-started-at "$LEASE_PHASE_STARTED_AT" \
-    --owner-run-id "$OWNER_RUN_ID" --owner-execution "$OWNER_EXECUTION" \
-    --contender-run-id "$CONTENDER_RUN_ID" --contender-execution "$CONTENDER_EXECUTION" \
+  uv run python "$RELEASE_PROOF_LIB/release_proof.py" population "${drill[@]}" --region "$REGION" \
+    --generation "${LADDER_GENERATION:-}" \
     --anchor-checkout "${PMAX_ANCHOR_CHECKOUT:-}" --anchor-digest "${ANCHOR_DIGEST:-}" \
-    --checker "$RELEASE_PROOF_LIB/../../scripts/number_check.py" --exports "$exports" --plan "$PLAN" || \
+    --checker "$RELEASE_PROOF_LIB/../../scripts/number_check.py" --exports "$exports" || \
     die "phase 75 stopped: the population run of this launch did not pass its proof"
+  keep_published_run "$published"
   [[ "$PLAN" -eq 0 ]] || return 0
   [[ -s "$exports" ]] || die "phase 75 stopped: the population proof exported nothing"
   { IFS= read -r POPULATION_RUN_ID && IFS= read -r POPULATION_T && IFS= read -r POPULATION_TABLE_ROWS; } \
@@ -162,12 +160,23 @@ release_proof_after_lease_drill() {
   export POPULATION_RUN_ID POPULATION_T POPULATION_TABLE_ROWS
 }
 
+published_run_record_path() {
+  printf '%s' "$ROOT/deployments/$PROJECT/published-run-evidence-$(image_record_key "$IMAGE_REF").json"
+}
+
+keep_published_run() {
+  [[ "$PLAN" -eq 0 ]] || return 0
+  PUBLISHED_RUN_RECORD="$(published_run_record_path)"
+  PUBLISHED_RUN_RECORD_SHA256="$(cat "$1")" || die "phase 75 stopped: the published run was not recorded"
+  export PUBLISHED_RUN_RECORD PUBLISHED_RUN_RECORD_SHA256
+}
+
 # Phase 88, directly after its dry run on the live marts, on every launch.
 # Phase 88 started that execution with the tag TAG in its run id at
 # STARTED_AT (UTC). The dry run that carries the tag must be a SUCCESS of a
 # rebuild of the run day by the candidate's image: a dry run that finds the
 # lease held ends as SKIPPED and its execution still exits 0. Its full run id
-# goes to the re-check of phases 89 and 95 in the ladder's shell.
+# goes to the re-checks of this launch in the ladder's shell.
 release_proof_after_dry_run() {
   local tag="$1" started_at="$2" sql rows run_id
   sql="$(uv run python "$RELEASE_PROOF_LIB/release_proof.py" candidate-rebuild-sql \
@@ -243,7 +252,6 @@ release_proof_after_anchor_rebuild() {
   if uv run python "$RELEASE_PROOF_LIB/release_proof.py" anchor-twin --config "$CONFIG_LOCAL" \
       --twin-diff "$RELEASE_PROOF_LIB/../../scripts/twin_diff.py" --work "$WORK_DIR" \
       --record "$REHEARSAL_RECORD" --anchor-run-id "$anchor_run_id" --failure "$failure" --plan "$PLAN"; then
-    # The run the proof names, for the re-check of phases 89 and 95.
     ANCHOR_REBUILD_RUN_ID="$anchor_run_id"
     export ANCHOR_REBUILD_RUN_ID
     return 0
@@ -253,7 +261,7 @@ release_proof_after_anchor_rebuild() {
   return 1
 }
 
-# The arguments of the re-check before the two live actions. The values come
+# The arguments of every re-check. The values come
 # from this launch's shell, never from a record: the tags phase 88 gave its
 # three runs and the full run ids it proved for them.
 release_proof_live_args() {
@@ -287,6 +295,17 @@ release_proof_review_before_retention_apply() {
     die "phase 89 stopped before the retention apply: $review is not the signed review validation phase 85 of this launch wrote"
 }
 
+# Phase 85, before the stop is shown: the re-check phase 89 makes again, so
+# nobody is asked to approve a publication that is not this launch's any more.
+release_proof_before_stop() {
+  if release_proof_not_applicable; then
+    return 0
+  fi
+  release_proof_live_args
+  uv run python "$RELEASE_PROOF_LIB/release_proof.py" recheck --place 85 "${RELEASE_PROOF_LIVE_ARGS[@]}" || \
+    die "phase 85 stopped: the live publication is not the one phase 75 of this launch checked"
+}
+
 # Phase 89, directly before pmax-pack retention --apply. A refusal ends the
 # launch before any ALTER.
 release_proof_before_retention_apply() {
@@ -302,16 +321,25 @@ release_proof_before_retention_apply() {
 # the Scheduler resumes. A refusal ends the launch with the Scheduler paused
 # and its retry settings as phase 60 left them.
 release_proof_before_resume() {
+  local records="$ROOT/deployments/$PROJECT" key review
+  key="$(image_record_key "$IMAGE_REF")"
+  review="$records/signed-review-validation-$key.json"
   if release_proof_not_applicable; then
+    if [[ "$PLAN" -eq 1 ]]; then
+      echo "PLAN  phase 95 requires $review to name the run phase 75 of this launch recorded as the one that published"
+      return 0
+    fi
+    uv run python "$RELEASE_PROOF_LIB/release_proof.py" review-check --place 95 --review "$review" \
+      --image "$IMAGE_REF" --review-sha256 "${REVIEW_VALIDATION_SHA256:-}" \
+      --run-record "$(published_run_record_path)" --run-record-sha256 "${PUBLISHED_RUN_RECORD_SHA256:-}" || \
+      die "phase 95 stopped before the resume, the Scheduler stays paused: the review is not of the run that published"
     return 0
   fi
-  local records="$ROOT/deployments/$PROJECT" key
-  key="$(image_record_key "$IMAGE_REF")"
   release_proof_live_args
   uv run python "$RELEASE_PROOF_LIB/release_proof.py" resume-check --place 95 "${RELEASE_PROOF_LIVE_ARGS[@]}" \
-    --record "$records/rehearsal-evidence-$key.json" --review "$records/signed-review-validation-$key.json" \
-    --evidence "$records/population-evidence-$key.json" --run-record "$records/upgrade-rebuild-evidence-$key.json" \
-    --generation "${LADDER_GENERATION:-}" --verify-dataset "$DATASET_VERIFY" \
+    --record "$records/rehearsal-evidence-$key.json" --review "$review" \
+    --run-record "$(published_run_record_path)" \
+    --run-record-sha256 "${PUBLISHED_RUN_RECORD_SHA256:-}" --verify-dataset "$DATASET_VERIFY" \
     --confirmed "$(retention_expected)" --record-sha256 "${REHEARSAL_RECORD_SHA256:-}" \
     --review-sha256 "${REVIEW_VALIDATION_SHA256:-}" || \
     die "phase 95 stopped before the resume, the Scheduler stays paused: the proof, the review or the live publication is not this launch's"

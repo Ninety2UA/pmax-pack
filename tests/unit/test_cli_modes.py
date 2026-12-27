@@ -11,11 +11,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from fakes import FakeReport
+from fakes import FakeReport, block_on
 import yaml
 
 from pmax_pack import cli
 from pmax_pack.config import Buckets, Config, Datasets, Deployment, Tolerances
+from pmax_pack.labels import label_value
 from pmax_pack.ledger import Lease
 from pmax_pack.pipeline import (
     STAGES_BY_MODE,
@@ -2140,7 +2141,7 @@ def test_preflight_refuses_older_generation_and_records_decision(
         assert "WHERE date BETWEEN DATE '0001-01-01' AND DATE '9999-12-31'" in sql
         assert job_config.labels["env"] == deps.config.env
         assert job_config.labels["stage"] == "preflight"
-        assert job_config.labels["run_id"] == cli.label_value(stage_rows[0]["run_id"])
+        assert job_config.labels["run_id"] == label_value(stage_rows[0]["run_id"])
         assert job_config.maximum_bytes_billed > 0
         if not failed and published != "missing":
             transaction = render(next(s for s in manifest.steps if s.name == "publish_reporting"), deps.config, ctx)
@@ -2319,7 +2320,7 @@ def test_sigterm_mid_run_writes_failed_exit_and_drains_the_lease(
 
         def result(self, timeout=None):
             started.set()
-            release.wait(timeout=30)
+            block_on(release)
             return []
 
     original_query = bq_client.query

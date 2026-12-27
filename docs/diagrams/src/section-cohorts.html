@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cohorts</title>
+  <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;600;700&family=Geist+Mono:wght@500&display=swap" rel="stylesheet">
+  <style>
+    /* Mint is what the pack does, amber is what you do, the white bar is the check. */
+    :root { --ground: #07130f; --edge: #173229; --zone: #0c1f18; --ink: #f4fff9; --muted: #b0cabe; --mint: #8fe3bf; --deep: #3f8a6e; --you: #f0b64e; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: transparent; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    svg { width: 100%; min-width: 96px; display: block; font-family: 'Hanken Grotesk', system-ui, sans-serif; }
+    .mono { font-family: 'Geist Mono', ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <div class="diagram-container">
+    <svg viewBox="0 0 96 96" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="section-cohorts-title section-cohorts-desc">
+      <title id="section-cohorts-title">Cohorts</title>
+      <desc id="section-cohorts-desc">Bars that rise with the age of a click.</desc>
+      <rect x="0.75" y="0.75" width="94.5" height="94.5" rx="20" fill="var(--ground)" stroke="var(--edge)" stroke-width="1.5"/>
+      <rect x="16.0" y="62" width="10" height="14" rx="3" fill="var(--mint)" fill-opacity="0.3"/>
+      <rect x="29.4" y="50" width="10" height="26" rx="3" fill="var(--mint)" fill-opacity="0.42"/>
+      <rect x="42.8" y="39" width="10" height="37" rx="3" fill="var(--mint)" fill-opacity="0.6"/>
+      <rect x="56.2" y="29" width="10" height="47" rx="3" fill="var(--mint)" fill-opacity="0.8"/>
+      <rect x="69.6" y="20" width="10" height="56" rx="3" fill="var(--mint)" fill-opacity="1"/>
+    </svg>
+  </div>
+</body>
+</html>

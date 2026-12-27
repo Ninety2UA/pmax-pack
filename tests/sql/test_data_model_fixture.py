@@ -1698,17 +1698,17 @@ def test_data_model_documents_grains_current_bounds_and_mapping_honesty() -> Non
         "campaignbpscore_",
     ):
         assert ungrounded not in doc
-    fork_table = doc.split("## Current fork transformation mapping", 1)[1]
+    mapping_table = doc.split("## Mapping to the reference queries", 1)[1]
     assert "TODO-U4" not in doc
-    assert not re.search(r"\bU\d+\b", fork_table)
+    assert not re.search(r"\bU\d+\b", mapping_table)
     assert (
         "| `bq_queries/02-primary_conversion_action_pmax.sql` | Pinned parity "
         "intermediate; mapped without a separate output table |"
-    ) in fork_table
+    ) in mapping_table
     assert (
         "| `bq_queries/03-primary_conversion_action_search.sql` | Pinned parity "
         "intermediate; mapped without a separate output table |"
-    ) in fork_table
+    ) in mapping_table
     assert "primary-action" in doc
 
 
@@ -1725,19 +1725,19 @@ def test_upstream_placements_map_to_the_placements_table_on_pinned_files() -> No
     recorded hash, the pin records both, and the parity hash ignores them."""
     from pmax_pack import parity
 
-    reference = PRODUCT_ROOT / "src" / "pmax_pack" / "reference" / "pmaximizer"
+    reference = PRODUCT_ROOT / "src" / "pmax_pack" / "reference" / "best_practices"
     pin = (reference / "PIN.md").read_text(encoding="utf-8")
     for name, digest in MAPPING_ONLY.items():
         body = (reference / "mapping_only" / name).read_bytes()
         assert hashlib.sha256(body).hexdigest() == digest
         assert f"| `mapping_only/{name}` | `{digest}` |" in pin
-    fork_table = DOC_PATH.read_text(encoding="utf-8").split(
-        "## Current fork transformation mapping", 1)[1]
-    row = next(line for line in fork_table.splitlines()
+    mapping_table = DOC_PATH.read_text(encoding="utf-8").split(
+        "## Mapping to the reference queries", 1)[1]
+    row = next(line for line in mapping_table.splitlines()
                if "`bq_queries/20-placements_view.sql`" in line)
     assert "`google_ads_queries/pmax_placement_view.sql`" in row
     assert "`pmax_reporting.placements`" in row
-    assert "Upstream 20" not in fork_table
+    assert "Upstream 20" not in mapping_table
     assert "pmax_placement_view" not in parity.GOOGLE_GAQL_TABLES
     assert not any("placements" in name for name in parity.GOOGLE_BQ_CHAIN)
     parity.audit_reference_rewrites()

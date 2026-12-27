@@ -61,7 +61,7 @@ OBSERVATION_SQL="SELECT COUNT(*) AS row_count, COUNT(DISTINCT observed_date) AS 
 if [[ "$PLAN" -eq 1 ]]; then
   print_command bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
     --use_legacy_sql=false "$OBSERVATION_SQL"
-  echo "PLAN  refresh regular observation-before.json; preserve observation-before-<digest>-<generation>-pass${LADDER_PASS_NUMBER}.json"
+  echo "PLAN  refresh regular observation-before.json; preserve observation-before-<digest>-<generation>-pass1.json"
 else
   OBSERVATION_BEFORE="$(bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
     --use_legacy_sql=false "$OBSERVATION_SQL")"
@@ -69,7 +69,7 @@ else
     record_observation_baseline "$OBSERVATION_BEFORE"
   else
     record_active_observation "$OBSERVATION_BEFORE"
-    echo "continuation pass $LADDER_PASS_NUMBER: keeping the recorded observation baseline"
+    echo "continuation: keeping the recorded observation baseline"
   fi
   [[ "${PMAX_MIGRATION_REVIEWED:-0}" == 1 ]] || \
     die "upgrade requires PMAX_MIGRATION_REVIEWED=1 after reviewing phase 68 migration and phase 89 retention"

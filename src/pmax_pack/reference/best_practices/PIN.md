@@ -1,4 +1,4 @@
-# pMaximizer reference pin
+# Reference query pin
 
 ## Source
 

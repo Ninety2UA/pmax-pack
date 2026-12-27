@@ -11,7 +11,9 @@ each external command only records its argv, and the two argv lists must be
 equal. A block marked as printed in plan mode must also be printed, argv for
 argv, by the anchor's own ladder run with --plan against the anchor's own
 test fakes (deploy/tests/lib.sh at that commit), with the page's launch
-inputs. The prose cites are pinned to what the anchor's lines say.
+inputs. The prose cites are pinned to what the anchor's lines say. The page
+belongs to v2.3.0, so "This release's lines" are read from that release's
+commit.
 
 The inventory runs against a fake reader that answers its INFORMATION_SCHEMA
 and table reads; the anchor's retention guards run from the archive, in a
@@ -36,7 +38,7 @@ import pytest
 
 PRODUCT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy" / "tests"))
-from history_commits import V210_COMMIT, V220_COMMIT, archive, commit_present, show  # noqa: E402
+from history_commits import V210_COMMIT, V220_COMMIT, V230_COMMIT, archive, commit_present, show  # noqa: E402
 LIB = PRODUCT / "deploy/lib"
 sys.path.insert(0, str(LIB))
 import anchor_config  # noqa: E402
@@ -63,15 +65,14 @@ VALUES = {"PROJECT": "test-pmax-project", "REGION": "europe-west1", "BIGQUERY_LO
           "PMAX_ENV": "prod", "CONFIG_LOCAL": "/config/local.yaml", "CONFIG_URI": "gs://test-config-bucket/test.yaml",
           "PUBLISHED_DATE": "2026-12-01", "LAUNCH_DAY": "2026-12-01", "ANCHOR_IMAGE_REF": ANCHOR_IMAGE,
           "ROLLBACK_CLONE": "/rollback-clone"}
-# What a launch of this release can leave in the operator's shell, which the
-# anchor's ladder reads too, and where it reads each: a signature makes its
+# What the operator's shell can still hold from an earlier release's launch and
+# the anchor's ladder reads, and where it reads each: a signature makes its
 # phase 00 take the launch for a signed pass, a parity confirmation takes it
 # past phase 80, and either alert flag needs an alert proof the clone lacks.
 INHERITED = {"PMAX_SIGNED_REVIEW": ("deploy/phases/00-preflight.sh", 218, 228),
              "PMAX_PARITY_LOCAL_CONFIRMED": ("deploy/phases/80-parity.sh", 97, 98),
              "PMAX_ALERT_CONFIRMED": ("deploy/deploy.sh", 552, 561),
              "PMAX_SKIPPED_ALERT_SILENT": ("deploy/deploy.sh", 552, 561)}
-# The values those flags hold after this release's fifth launch.
 INHERITED_VALUES = {"PMAX_SIGNED_REVIEW": "/operator/signed-review.yaml", "PMAX_PARITY_LOCAL_CONFIRMED": "1",
                     "PMAX_ALERT_CONFIRMED": "1", "PMAX_SKIPPED_ALERT_SILENT": "1"}
 
@@ -79,19 +80,28 @@ INHERITED_VALUES = {"PMAX_SIGNED_REVIEW": "/operator/signed-review.yaml", "PMAX_
 # --- the anchor's source ----------------------------------------------------------
 
 
-@pytest.fixture(scope="module")
-def anchor(tmp_path_factory) -> Path:
-    """The anchor's product root, out of this clone with git archive."""
+def _checkout(commit: str, paths: list[str], folder: Path) -> Path:
+    """The product root at `commit`, out of this clone with git archive."""
     # Only a repository without the source repository's history may lack the
     # commit; in the source repository an absent commit or a git error fails.
-    if not commit_present(PRODUCT, ANCHOR_COMMIT):
-        pytest.skip("the anchor commit is not in this clone")
-    source = archive(PRODUCT, ANCHOR_COMMIT, ["deploy", "src", "config", "docs", "RUNBOOK.md", "README.md",
-                                              "LICENSE", "NOTICE", "pyproject.toml", "uv.lock"])
-    root = tmp_path_factory.mktemp("anchor") / "product"
-    with tarfile.open(fileobj=io.BytesIO(source)) as handle:
-        handle.extractall(root, filter="data")
-    return root
+    if not commit_present(PRODUCT, commit):
+        pytest.skip(f"commit {commit} is not in this clone")
+    with tarfile.open(fileobj=io.BytesIO(archive(PRODUCT, commit, paths))) as handle:
+        handle.extractall(folder / "product", filter="data")
+    return folder / "product"
+
+
+@pytest.fixture(scope="module")
+def anchor(tmp_path_factory) -> Path:
+    return _checkout(ANCHOR_COMMIT, ["deploy", "src", "config", "docs", "RUNBOOK.md", "README.md",
+                                     "LICENSE", "NOTICE", "pyproject.toml", "uv.lock"],
+                     tmp_path_factory.mktemp("anchor"))
+
+
+@pytest.fixture(scope="module")
+def v230(tmp_path_factory) -> Path:
+    """The release the page belongs to."""
+    return _checkout(V230_COMMIT, ["deploy"], tmp_path_factory.mktemp("v230"))
 
 
 def _lines(path: Path, first: int, last: int) -> str:
@@ -215,22 +225,22 @@ def _copied(argv: list[str], code: str) -> list[str]:
     return [word for word in argv if word not in added]
 
 
-def _source(block: dict, anchor: Path) -> str:
-    root = PRODUCT if block["marker"] == "This release's lines:" else anchor
+def _source(block: dict, anchor: Path, v230: Path) -> str:
+    root = v230 if block["marker"] == "This release's lines:" else anchor
     text = "\n".join(_lines(root / path, first, last) for path, first, last in block["cites"])
     for old, new in _LABEL_RENAMES.items():
         text = text.replace(old, new)
     return text
 
 
-def test_each_copied_command_runs_what_the_lines_it_cites_run(anchor, tmp_path):
+def test_each_copied_command_runs_what_the_lines_it_cites_run(anchor, v230, tmp_path):
     checked = 0
     for block in blocks():
         if block["marker"] not in ("Anchor lines:", "This release's lines:"):
             continue
         page = argvs(block["code"], tmp_path)
         assert page, block["code"]
-        assert [_copied(argv, block["code"]) for argv in page] == argvs(_source(block, anchor), tmp_path), block["code"]
+        assert [_copied(argv, block["code"]) for argv in page] == argvs(_source(block, anchor, v230), tmp_path), block["code"]
         checked += 1
     assert checked == 13
 
@@ -244,10 +254,10 @@ def test_the_retry_update_sets_every_value_this_releases_phase_95_sets(tmp_path)
     assert all(addition in flags for addition in _PAGE_ADDITIONS["--max-retry-attempts=3"])
 
 
-def test_a_changed_word_in_a_copied_command_is_noticed(anchor, tmp_path):
+def test_a_changed_word_in_a_copied_command_is_noticed(anchor, v230, tmp_path):
     block = next(block for block in blocks() if "--max-retry-attempts=3" in block["code"])
     changed = block["code"].replace("--max-retry-attempts=3", "--max-retry-attempts=4")
-    assert argvs(changed, tmp_path) != argvs(_source(block, anchor), tmp_path)
+    assert argvs(changed, tmp_path) != argvs(_source(block, anchor, v230), tmp_path)
 
 
 def test_the_twin_lease_read_is_this_releases_because_the_anchor_never_reads_it(anchor):
@@ -337,7 +347,7 @@ def plan_argvs(text: str) -> list[list[str]]:
     return found
 
 
-def test_each_command_marked_as_printed_is_what_the_anchors_ladder_prints(anchor_plan, anchor, tmp_path):
+def test_each_command_marked_as_printed_is_what_the_anchors_ladder_prints(anchor_plan, anchor, v230, tmp_path):
     printed = plan_argvs(anchor_plan)
     checked = 0
     for block in blocks():
@@ -348,7 +358,7 @@ def test_each_command_marked_as_printed_is_what_the_anchors_ladder_prints(anchor
             assert argv in printed, argv
             checked += 1
         if block["marker"].startswith("Anchor plan"):
-            source = _source(block, anchor)
+            source = _source(block, anchor, v230)
             assert "gcloud monitoring policies list" in source
     # Every command the anchor prints that the route runs; the failed-job
     # policy read is this release's, with its state and channels.
@@ -2009,7 +2019,7 @@ def test_the_line_the_record_of_a_rollback_prints_passes_the_pages_check(tmp_pat
     assert checked(unfinished).returncode == 1 and checked(unfinished).stdout == ""
     # The record as the ladder's own continuation code writes it: the Job on
     # the anchor's image, the Scheduler ENABLED.
-    argv = [sys.executable, "-", "record_rollback", str(folder), "your-project-id", "europe-west1", "", "", "0",
+    argv = [sys.executable, "-", "record_rollback", str(folder), "your-project-id", "europe-west1", "", "0",
             "0", ANCHOR_IMAGE, "", "ENABLED"]
     result = subprocess.run(argv, input=inventory.driver_continuation_code(), capture_output=True, text=True,
                             check=False)
@@ -2423,7 +2433,7 @@ def test_step_2_refuses_a_path_the_other_clone_would_read_elsewhere(anchor, tmp_
 
 def test_the_launch_runs_from_the_rollback_clone_and_hands_the_anchor_none_of_this_releases_flags(anchor, tmp_path):
     """The launch block as the operator runs it, in a shell that still holds
-    what this release's fifth launch left; a stand-in for bash records where
+    these flags; a stand-in for bash records where
     it runs and what it is given."""
     assignments, words, unset = launch_words()
     assert unset == list(INHERITED)

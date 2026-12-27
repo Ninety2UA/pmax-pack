@@ -1,6 +1,6 @@
 # Google Ads credentials
 
-<img src="diagrams/section-iam.png" width="72" height="72" alt="A keyhole granting access to one data layer">
+<img src="diagrams/section-iam.png" width="72" height="72" alt="">
 
 The pack reads Google Ads through one file, `google-ads.yaml`. This guide covers
 what goes into that file, which Google Ads API access level your Cloud project
@@ -15,12 +15,9 @@ may drive each day. The consent screen decides who may drive. The refresh token
 is one driver's signed permission, and it is valid only for the car it was
 signed for.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="diagrams/credential-pieces-dark.png">
-  <img src="diagrams/credential-pieces.png" width="960" alt="Three pieces meet in google-ads.yaml: the manager account ID, the access level and OAuth client in the pack's Cloud project, and the refresh token the manager account's user grants through that client. The ladder stores the file as a Secret Manager version that the Cloud Run Job reads.">
-</picture>
-
-[Editable credential diagram](diagrams/src/credential-pieces.html)
+<p align="center">
+<img src="diagrams/credential-pieces.png" width="960" alt="The pack's own Cloud project holds the access level and the Desktop OAuth client, which works at that level. The client, the refresh token of the person who manages the ads accounts and the manager ID go into google-ads.yaml. The install stores it as one Secret Manager version, and the Cloud Run Job reads that version.">
+</p>
 
 | Piece | Where it lives | What it does |
 |---|---|---|
@@ -51,12 +48,9 @@ with it, Google rejects the refresh token, and the nightly run fails.
 
 ## Choose an access level
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="diagrams/access-levels-dark.png">
-  <img src="diagrams/access-levels.png" width="960" alt="Every project starts at Test. Reporting on your own accounts leads to Explorer, more than 2,880 calls a day or a blocked service leads to Basic, and a product other people sign in to leads to Basic or Standard with a verified brand.">
-</picture>
-
-[Editable access-level diagram](diagrams/src/access-levels.html)
+<p align="center">
+<img src="diagrams/access-levels.png" width="960" alt="Every project starts at Test, which reaches test accounts only. Reporting on your own accounts needs Explorer with 2,880 operations a day, the pack's default. More operations or a service that Explorer blocks needs Basic with 15,000 a day and a verified brand. A product other people sign in to needs Basic or Standard, with an External consent screen and a verified brand.">
+</p>
 
 | Level | Accounts it can call | Operations per day | How to get it |
 |---|---|---|---|
@@ -83,10 +77,11 @@ operations per account and night = 18 + 2 * ceil((R + 1) / 7) + 3
 With the default `R = 90` that is 18 + 2 * 13 + 3 = 47 operations per account.
 Explorer's 2,880 operations a day then cover 61 accounts, or 30 when a night
 runs twice, as it does when a Scheduler retry starts a second complete run.
-An incremental history backfill adds its monthly chunks on top. An upgrade
-fetches once in each of its five ladder invocations (twice on an `incremental`
-deployment), so spread the invocations over more than one day when the
-accounts would otherwise pass the ceiling.
+An incremental history backfill adds its monthly chunks on top. Each upgrade
+launch runs a full fetch in phase 75; on an `incremental` deployment phase 70
+adds one to `PMAX_FIRST_RUN_MAX_EXECUTIONS` more (3 by default). The night, the
+parity run and a repeated launch count toward the same sliding 24 hours, so leave
+room for them under the ceiling.
 
 The consent screen comes in two kinds:
 
@@ -133,7 +128,7 @@ of a project that makes no calls for 90 days; it then falls back to Test.
 ## Create the credential file
 
 You need the deployment project from your config, billed and labelled as the
-[README](../README.md#deploy-and-upgrade) describes. Managing the access level
+[install guide](install.md#before-you-start) describes. Managing the access level
 needs Owner, Editor, Quota Administrator, or Service Usage Admin on the project.
 Keep every file below outside any repository.
 
@@ -146,7 +141,7 @@ Keep every file below outside any repository.
    gcloud services enable googleads.googleapis.com --project=your-gcp-project-id
    ```
 
-   Phase 10 enables it again on any ladder pass that finds it disabled.
+   Phase 10 enables it again in any later launch that finds it disabled.
 
 2. **Set up the Google Auth Platform.** Open **Menu > Google Auth platform >
    Branding**. If it says **Google Auth platform not configured yet**, click
@@ -246,7 +241,7 @@ Keep every file below outside any repository.
    again with `--force`.
 
 10. **Hand it to the ladder.** Pass the file to `deploy/deploy.sh` as
-    `--credential-file` (the README preview sets it through `CREDENTIAL_FILE`)
+    `--credential-file` (the [install guide](install.md#configure-and-preview) sets it through `CREDENTIAL_FILE`)
     and set `PMAX_OAUTH_PUBLISHING_STATUS` to `internal` or `production` to match step 2
     ([bootstrap inputs](../deploy/iam.md#bootstrap-inputs)).
 

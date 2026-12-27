@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -1278,6 +1279,43 @@ def test_the_twin_apply_under_phase88_keeps_working_as_before(
     ]
     assert operator.calls == []
     assert "operator_principal" not in record["attempts"][-1]
+
+
+def test_a_twin_record_takes_a_later_longer_list_and_a_live_record_does_not(
+    retention, config, manifest, bq_client, tmp_path, monkeypatch,
+):
+    """The inventory is the scope of a rollback of live tables. The twin is
+    rebuilt, and its tables expire after seven days and come back without an
+    expiry, so a later rehearsal of the same image can have more to set."""
+    monkeypatch.setattr(retention, "read_dataset_options", lambda *a, **k: {})
+    twin = config.datasets.marts_verify
+    expected = retention.expected_retention(config, manifest, target_dataset=twin)
+    first, second = (f"fixture-project.{twin}.{name}" for name in ("mart_cohort_campaign", "mart_performance_campaign"))
+
+    def rehearse(changed):
+        live = {**expected, **dict.fromkeys(changed)}
+        monkeypatch.setattr(retention, "read_table_options", lambda *a, **k: live)
+        return retention.apply_retention(
+            bq_client, config, manifest, confirmed="91", record_path=tmp_path / "twin-record.json",
+            digest="fixture", phase_88_record="rehearsal-evidence.json", run_id="gates-test", target_dataset=twin)
+
+    rehearse([first])
+    record = rehearse([first, second])
+    assert sorted(record["attempts"][-1]["tables_altered"]) == [first, second]
+    assert [entry["table"] for entry in record["original_inventory"]] == [first]
+
+    live = retention.expected_retention(config, manifest)
+    other = "fixture-project.pmax_marts.mart_cohort_campaign"
+    record_path = tmp_path / "live-record.json"
+    for changed, outcome in (
+            ([other], nullcontext()),
+            ([other, MART], pytest.raises(ValueError, match=f"changes outside original inventory: {MART}"))):
+        options = {**live, **dict.fromkeys(changed)}
+        monkeypatch.setattr(retention, "read_table_options", lambda *a, **k: options)
+        with outcome:
+            retention.apply_retention(
+                bq_client, config, manifest, confirmed="91", record_path=record_path, run_id="gates-test",
+                **_phase89(tmp_path, config))
 
 
 def test_the_cli_passes_every_gate_input_to_the_function(

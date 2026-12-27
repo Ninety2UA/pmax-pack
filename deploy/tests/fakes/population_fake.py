@@ -353,6 +353,8 @@ def answer(tool: str, args: list[str]) -> int | None:
     sql, params = args[-1], _params(args)
     if "success_runs" in sql:
         return _print([{"success_runs": "1", "skipped_runs": "1", "failed_runs": "0", "matched_runs": "2"}])
+    if "SELECT run_id, status FROM" in sql and "owner_run_id" in params:
+        return _print([{key: row[key] for key in ("run_id", "status")} for row in winner_rows(params, scenario)])
     if "publish_status" in sql and "owner_run_id" in params:
         return _print(winner_rows(params, scenario))
     if "CURRENT_TIMESTAMP()" in sql:

@@ -6,12 +6,11 @@ IMAGE_BASE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPOSITORY}/pmax-pack"
 [[ "${LADDER_PREPARED:-0}" == 1 ]] || prepare_ladder_continuation
 REQUESTED_IMAGE_REF="$(ladder_reuse_image)"
 if [[ -z "${PMAX_IMAGE_REF:-}" && -n "$REQUESTED_IMAGE_REF" ]]; then
-  echo "continuation pass $LADDER_PASS_NUMBER: reusing partial-pass image $REQUESTED_IMAGE_REF (PMAX_FORCE_BUILD=1 starts a new build)"
+  echo "continuation: reusing partial-pass image $REQUESTED_IMAGE_REF (PMAX_FORCE_BUILD=1 starts a new build)"
 fi
 # An upgrade builds and deploys only from the committed build inputs of this
 # checkout, and deploys no image this checkout did not build from them: a
-# named image, a signed continuation's and an unfinished generation's alike
-# need the build record of this checkout's product tree, in a generation at
+# named image and an unfinished generation's alike need the build record of this checkout's product tree, in a generation at
 # most seven days old. A first install may name any image, and builds from
 # any checkout; its build record says whether the inputs were the committed
 # ones, which a later upgrade's reuse of that image needs.
@@ -117,144 +116,12 @@ fi
 
 bind_ladder_image "$IMAGE_REF"
 
-# The settings the deploy sets, read by both the deploy and the comparison so
-# a changed value can never be taken for a match. JOB_TIMEOUT_SECONDS is
-# JOB_TASK_TIMEOUT as the describe reports it.
-JOB_TASKS=1
-JOB_MAX_RETRIES=0
-JOB_TASK_TIMEOUT=1h
-JOB_TIMEOUT_SECONDS=3600
-JOB_MEMORY=2Gi
-JOB_ENV_VARS="PMAX_CONFIG=$CONFIG_URI,PMAX_REPORT_BUCKET=$REPORT_BUCKET,PMAX_IMAGE_DIGEST=$IMAGE_REF,GOOGLE_ADS_CONFIGURATION_FILE_PATH=/secrets/google-ads.yaml,OTEL_SDK_DISABLED=true"
+job_settings
 
 # The deploy removes every environment variable, secret, volume, mount and
 # command before it sets its own, so it is left out only when one describe of
-# the job shows the whole state it would leave. A describe that fails or cannot
-# be read, and a field that is missing, null, of another type or ambiguous, is
-# a difference, and the deploy runs. The comparison prints the names of the
-# settings that differ and never their values.
-job_state_matches() {
-  uv run python - "$1" "$IMAGE_REF" "$RUNTIME_SA" "$PMAX_ENV" "$JOB_ENV_VARS" \
-    "$SECRET_NAME" "$SECRET_VERSION" "$PROJECT" "${PROJECT_NUMBER:-}" \
-    "$JOB_TASKS" "$JOB_MAX_RETRIES" "$JOB_TIMEOUT_SECONDS" "$JOB_MEMORY" <<'PY_JOB_STATE'
-from __future__ import annotations
-
-import json
-import re
-import sys
-
-(job_text, image, service_account, env, env_vars, secret_name, secret_version, project,
- project_number, tasks, max_retries, timeout_seconds, memory) = sys.argv[1:]
-# The --set-env-vars value: NAME=VALUE pairs joined by commas.
-wanted_env = dict(pair.split("=", 1) for pair in env_vars.split(","))
-secret_names = {secret_name, f"projects/{project}/secrets/{secret_name}"}
-if project_number:
-    secret_names.add(f"projects/{project_number}/secrets/{secret_name}")
-# Set by a deploy with --breakglass; every later deploy removes it.
-BREAKGLASS = "run.googleapis.com/binary-authorization-breakglass"
-
-
-def generation(value: object) -> int | None:
-    """A positive whole number, as a number or as its digits; anything else is None."""
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value if value > 0 else None
-    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*", value):
-        return int(value)
-    return None
-
-
-def default_mode(holder: dict, key: str) -> bool:
-    """Cloud Run's file mode default: the key left out, 0 or 0444."""
-    if key not in holder:
-        return True
-    value = holder[key]
-    return isinstance(value, int) and not isinstance(value, bool) and value in (0, 0o444)
-
-
-def string_map(value: object) -> bool:
-    """Labels and annotations: an object whose keys and values are all strings."""
-    return isinstance(value, dict) and all(isinstance(key, str) and isinstance(item, str)
-                                           for key, item in value.items())
-
-
-def differences(job: dict) -> list[str]:
-    execution = job["spec"]["template"]["spec"]
-    task = execution["template"]["spec"]
-    labels = job["metadata"]["labels"]
-    (container,) = task["containers"]
-    (volume,) = task["volumes"]
-    (mount,) = container["volumeMounts"]
-    env_list = container["env"]
-    source = volume["secret"]
-    found = []
-    # --labels adds to the labels a job holds and removes none, so the deploy
-    # sets app and env and the comparison asks for those two only.
-    if not string_map(labels) or labels.get("app") != "pmax" or labels.get("env") != env:
-        found.append("labels")
-    # A spec that matches proves nothing unless Cloud Run applied it: the job
-    # must report one Ready condition, True, for the generation it holds.
-    status = job["status"]
-    ready = [item for item in status["conditions"] if item["type"] == "Ready"]
-    observed = generation(status.get("observedGeneration"))
-    if (len(ready) != 1 or ready[0].get("status") != "True" or observed is None
-            or observed != generation(job["metadata"].get("generation"))):
-        found.append("readiness")
-    # Annotations, where present, are a map of strings; anything else is a
-    # difference, never read as "no breakglass" or "no alias".
-    annotations = job["metadata"].get("annotations", {})
-    if not string_map(annotations):
-        found.append("annotations")
-    elif BREAKGLASS in annotations:
-        found.append("breakglass")
-    # gcloud names a secret of another project through an alias in this
-    # annotation; the deploy sets none for its own secret and prunes unused ones.
-    template_metadata = job["spec"]["template"].get("metadata", {})
-    template_annotations = template_metadata.get("annotations", {})
-    if not string_map(template_annotations):
-        found.append("template annotations")
-    elif template_annotations.get("run.googleapis.com/secrets"):
-        found.append("secret alias")
-    if str(execution.get("taskCount")) != tasks:
-        found.append("task count")
-    if str(task.get("maxRetries")) != max_retries:
-        found.append("retries")
-    if str(task.get("timeoutSeconds")) != timeout_seconds:
-        found.append("timeout")
-    if task.get("serviceAccountName") != service_account:
-        found.append("service account")
-    if container.get("image") != image:
-        found.append("image")
-    # The command is left out, or the empty list a cleared override reads as.
-    elif container.get("command", []) != [] or container.get("args") != ["run"]:
-        found.append("command and arguments")
-    elif (container.get("resources") or {}).get("limits", {}).get("memory") != memory:
-        found.append("memory")
-    if (len(env_list) != len(wanted_env)
-            or any(set(item) != {"name", "value"} for item in env_list)
-            or {item["name"]: item["value"] for item in env_list} != wanted_env):
-        found.append("environment")
-    items = source.get("items")
-    if (not volume.get("name") or source.get("secretName") not in secret_names
-            or [(item.get("key"), item.get("path")) for item in items] != [(secret_version, "google-ads.yaml")]
-            or not default_mode(source, "defaultMode") or not all(default_mode(item, "mode") for item in items)):
-        found.append("secret volume")
-    elif ((mount.get("name"), mount.get("mountPath")) != (volume["name"], "/secrets")
-            or "subPath" in mount):
-        found.append("secret mount")
-    return found
-
-
-# Any field of the wrong type or shape fails a lookup here and is a difference.
-try:
-    found = differences(json.loads(job_text))
-except (ValueError, KeyError, TypeError, AttributeError):
-    found = ["shape"]
-if found:
-    print("job state differs (" + ", ".join(found) + "); deploying")
-    sys.exit(1)
-PY_JOB_STATE
-}
-
+# the job shows the whole state it would leave (job_state_matches). A describe
+# that fails or cannot be read is a difference, and the deploy runs.
 JOB_DEPLOY=1
 JOB_BEFORE_JSON=""
 if [[ "$PLAN" -eq 1 ]]; then
@@ -262,7 +129,7 @@ if [[ "$PLAN" -eq 1 ]]; then
     --project="$PROJECT" --region="$REGION" --format=json --quiet
 elif JOB_BEFORE_JSON="$(gcloud run jobs describe pmax-pack-daily \
     --project="$PROJECT" --region="$REGION" --format=json --quiet 2>/dev/null)" && \
-    job_state_matches "$JOB_BEFORE_JSON"; then
+    job_state_matches "$JOB_BEFORE_JSON" "; deploying"; then
   JOB_DEPLOY=0
   echo "job state matches, not written: run jobs deploy"
 fi

@@ -7,6 +7,7 @@ true run id; only the label copy is normalised.
 """
 from __future__ import annotations
 
+import os
 import re
 
 _INVALID = re.compile(r"[^a-z0-9_-]")
@@ -16,6 +17,14 @@ def label_value(value: str) -> str:
     """Return ``value`` normalised to a valid BigQuery label value."""
     lowered = _INVALID.sub("-", str(value).lower())
     return lowered[:63]
+
+
+def tagged_run_id(base: str) -> str:
+    """``base``, plus the supplied ``PMAX_RUN_ID`` cut so that the whole id fits a label value."""
+    supplied = os.environ.get("PMAX_RUN_ID")
+    if not supplied:
+        return base
+    return f"{base}-{label_value(supplied)[:63 - len(base) - 1]}"
 
 
 def job_labels(run_id: str, env: str, stage: str) -> dict[str, str]:

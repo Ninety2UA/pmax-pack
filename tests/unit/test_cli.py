@@ -280,6 +280,9 @@ def test_table_metrics_freshness_uses_each_grains_counting(
         run_id="fixture",
     )
     expected = {table: as_of for table, _ in cli._TABLE_FRESHNESS}
+    # The nightly run finds placement rows through the day before its run day;
+    # late is then two days behind the run day, which still warns.
+    expected["mart_placement"] = as_of - timedelta(days=1)
     expected["mart_cohort_asset"] = as_of - timedelta(days=asset_delay)
     for table in ("mart_cohort_campaign", "mart_cohort_asset_group"):
         expected[table] = as_of - timedelta(days=google_delay)

@@ -268,7 +268,7 @@ def ladder_state(records: Path, project: str, region: str) -> dict[str, Any] | N
     action), or None when the folder never held one. Raises RecordsUnknown
     when the driver refuses it, and when it is missing beside a record that
     only a prepared generation leaves."""
-    argv = [sys.executable, "-", "records", str(records), project, region, "", "", "0", "0", "", ""]
+    argv = [sys.executable, "-", "records", str(records), project, region, "", "0", "0", "", ""]
     result = subprocess.run(argv, input=driver_continuation_code(), capture_output=True, text=True, check=False)
     if result.returncode != 0:
         reason = result.stderr.strip().splitlines()

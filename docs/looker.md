@@ -1,6 +1,6 @@
 # Connect Looker Studio
 
-<img src="diagrams/section-looker.png" width="72" height="72" alt="A reporting window with a restricted reader boundary">
+<img src="diagrams/section-report.png" width="72" height="72" alt="">
 
 Connect the report to the materialized tables in `pmax_reporting` using
 the dedicated `pmax-looker` service account. The pack publishes a complete
@@ -30,8 +30,8 @@ Before the human-run phase 40:
    `looker_service_agents` as a `serviceAccount:` principal. Do this for the
    operator's organization now and the client's organization before hand-over.
    Do not construct an address from an organization number.
-3. Set the reviewed `PMAX_LOOKER_PROBE_EXPIRES_AT` UTC time to cover both
-   deployment passes. Reuse it on retries. An expired window requires the
+3. Set the reviewed `PMAX_LOOKER_PROBE_EXPIRES_AT` UTC time to cover the
+   whole launch, its wait at the stop included. Reuse it on retries. An expired window requires the
    human-run IAM phase again.
 4. Review the phase-40 plan and its grants below, then use the
    [deployment IAM procedure](../deploy/iam.md). Keep principal-bearing plan
@@ -454,7 +454,7 @@ so no link has a policy date before that night.
 ## Verify the connection before sharing
 
 Use the permission-specific probe sequence in [deploy/iam.md](../deploy/iam.md).
-The pass-1 pre-check runs as the last step of phase 75; a refusal stops that
+The pre-check runs as the last step of phase 75; a refusal stops that
 phase. Phase 88 records the full set against the published reader account:
 
 | Probe | Evidence required |

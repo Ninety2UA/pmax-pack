@@ -1070,3 +1070,72 @@ def test_the_live_google_load_reads_composite_fields_from_the_proto(monkeypatch)
     )
     assert derive_url_expansion_opt_out(cell) is True
     assert derive_url_expansion_opt_out("Not set") is False
+
+
+@pytest.mark.parametrize("supplied,expected", [
+    (None, "parity-1110001110-2026-08-25"),
+    ("p80-0123456789abcdef", "parity-1110001110-2026-08-25-p80-0123456789abcdef"),
+    ("Check/" + "X" * 100, "parity-1110001110-2026-08-25-check-" + "x" * 28),
+])
+def test_parity_jobs_lease_and_ledger_row_carry_one_tagged_run_id(monkeypatch, supplied, expected):
+    import google.cloud.bigquery as bigquery
+    import google.cloud.storage as storage
+
+    if supplied is None:
+        monkeypatch.delenv("PMAX_RUN_ID", raising=False)
+    else:
+        monkeypatch.setenv("PMAX_RUN_ID", supplied)
+    used: dict[str, str] = {}
+
+    class Accounting:
+        def __init__(self, *, run_id, env):
+            used["jobs"] = run_id
+
+        def set_stage(self, stage):
+            pass
+
+    class Lease:
+        generation = None
+        holder = crashed_run = None
+
+        def __init__(self, *args):
+            pass
+
+        def acquire(self, run_id, mode, now):
+            used["lease"] = run_id
+            return True
+
+    class Ledger:
+        def __init__(self, *args):
+            pass
+
+        def lease_event(self, *args, **kwargs):
+            pass
+
+        def stage_finished(self, run_id, *args, **kwargs):
+            used["ledger"] = run_id
+
+    config = SimpleNamespace(
+        accounts=["1110001110"], api_version="v25",
+        deployment=SimpleNamespace(project="fixture-project", bigquery_location="EU"),
+        datasets=SimpleNamespace(
+            ops="pmax_ops", marts="pmax_marts", parity_scratch="pmax_parity_scratch",
+            parity_scratch_bq="pmax_parity_scratch_bq",
+        ),
+        buckets=SimpleNamespace(report_bucket="report-bucket"),
+        tolerances=SimpleNamespace(parity=0.01),
+    )
+    monkeypatch.setattr("pmax_pack.config.load_config", lambda *a, **k: config)
+    monkeypatch.setattr("pmax_pack.runner.JobAccounting", Accounting)
+    monkeypatch.setattr("pmax_pack.runner.InstrumentedClient", lambda client, accounting: client)
+    monkeypatch.setattr("pmax_pack.ledger.Lease", Lease)
+    monkeypatch.setattr("pmax_pack.ledger.Ledger", Ledger)
+    monkeypatch.setattr(bigquery, "Client", lambda **k: SimpleNamespace(delete_table=lambda *a, **k: None))
+    monkeypatch.setattr(storage, "Client", lambda **k: None)
+    monkeypatch.setattr(parity, "_ensure_scratch_dataset", lambda *a, **k: None)
+    monkeypatch.setattr(parity, "load_google_inputs_live", lambda **k: None)
+    monkeypatch.setattr(parity, "execute_google_chain_live", lambda **k: None)
+    monkeypatch.setattr(parity, "_live_score_rows", lambda *a, **k: ([], [], 0))
+    assert parity.cli_main(source="live", account="1110001110", run_date="2026-08-25") == 1
+    assert used == {"jobs": expected, "lease": expected, "ledger": expected}
+    assert len(expected) <= 63

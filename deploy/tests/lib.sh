@@ -54,7 +54,6 @@ run_phase() {
   local run_cmd_mode="${3:-none}"
   local capture_cmd_mode="${4:-none}"
   local print_command_mode="${5:-none}"
-  local after_source_mode="${6:-none}"
   bash -c '
     set -euo pipefail
     phase_path="$1"
@@ -62,7 +61,6 @@ run_phase() {
     run_cmd_mode="$3"
     capture_cmd_mode="$4"
     print_command_mode="$5"
-    after_source_mode="$6"
     case "$die_mode" in
       deploy) die() { echo "deploy: $*" >&2; return 1; } ;;
       plain) die() { echo "$*" >&2; return 1; } ;;
@@ -101,16 +99,10 @@ run_phase() {
       printf "assert_ladder_idle %s\n" "$1" >>"${FAKE_GCLOUD_LOG:-/dev/null}"
       [[ "${FAKE_LADDER_BUSY:-0}" != 1 ]] || { echo "$1 refuses a running execution without a completion time" >&2; return 1; }
     }
+    image_record_key() { printf "%s\n" "${1##*@}" | tr ":" "-"; }
     source "$phase_path"
-    case "$after_source_mode" in
-      preserved)
-        printf "%s\n" "${RUN_RECORD_PRESERVED:-0}" >"$PRESERVED_OUT"
-        ;;
-      none) ;;
-      *) echo "unknown after-source mode: $after_source_mode" >&2; return 2 ;;
-    esac
   ' bash "$phase_path" "$die_mode" "$run_cmd_mode" "$capture_cmd_mode" \
-    "$print_command_mode" "$after_source_mode"
+    "$print_command_mode"
 }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/pmax-deploy-test.XXXXXX")"
@@ -417,7 +409,22 @@ elif [[ -n "${FAKE_BQ_RESPONSE:-}" ]]; then
 else
   exit 0
 fi
-if [[ "$*" == *"WITH latest AS"* ]]; then
+if [[ "$*" == *"stage = 'parity'"* ]]; then
+  # Phase 80's read of its own parity run, by run id. The stage ledger holds
+  # the answer's rows only once the parity command ran (the uv fake below); a
+  # run id written {parity} is the run it made.
+  uv run python - "$answer" "$FAKE_BQ_LOG.parity-run" "$*" <<'PYPARITYREAD'
+import json
+import re
+import sys
+from pathlib import Path
+
+answer, made, query = sys.argv[1:]
+rows = json.loads(answer.replace("{parity}", Path(made).read_text())) if Path(made).exists() else []
+asked = re.search(r"run_id = '([^']+)'", query)[1]
+print(json.dumps([row for row in rows if row.get("run_id") == asked]))
+PYPARITYREAD
+elif [[ "$*" == *"WITH latest AS"* ]]; then
   # Phase 70's run ledger read: the answer is the ledger since the execution started.
   uv run python "$FAKE_LEDGER_READ" "$answer" "$@"
 else
@@ -493,6 +500,22 @@ if [[ "$*" == "run pmax-pack probe "* ]]; then
   if [[ -n "${FAKE_PROBE_FAIL_ACCOUNT:-}" && "$account" == "$FAKE_PROBE_FAIL_ACCOUNT" ]]; then
     exit 9
   fi
+  exit 0
+fi
+if [[ "$*" == "run pmax-pack parity "* ]]; then
+  # Live parity names its run by the account, the day and PMAX_RUN_ID.
+  # FAKE_PARITY_EXIT: its exit status; FAKE_PARITY_NO_ROW=1: it wrote no row.
+  [[ "${FAKE_PARITY_NO_ROW:-0}" == 1 ]] || \
+    printf 'parity-%s-%s-%s' "$7" "$9" "$PMAX_RUN_ID" >"$FAKE_BQ_LOG.parity-run"
+  printf 'parity command: config=%s image=%s impersonation=%s\n' "$PMAX_CONFIG" "$PMAX_IMAGE_DIGEST" \
+    "${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT-unset}" >>"$FAKE_BQ_LOG.parity-calls"
+  exit "${FAKE_PARITY_EXIT:-0}"
+fi
+if [[ -n "${FAKE_PUBLISHED_RUN_LOG:-}" && "$*" == "run python "*"/release_proof.py published-run "* ]]; then
+  # The check of the drill's winner, answered by its record's hash alone.
+  printf '%s\n' "$*" >>"$FAKE_PUBLISHED_RUN_LOG"
+  while [[ "$1" != "--published" ]]; do shift; done
+  printf 'a%.0s' {1..64} >"$2"
   exit 0
 fi
 exec "$REAL_UV" "$@"

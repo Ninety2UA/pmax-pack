@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import re
+import sys
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -597,6 +600,15 @@ def test_cli_preview_apply_and_incremental_confirmation(
     output = capsys.readouterr().out
     assert "never-expire guard: PASS" in output and raw in output
     assert "partition_expiration_days = NULL" in output
+    # The stop of phase 85 (deploy/lib/operator_stop.py) reads the preview as printed here.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy/lib"))
+    import operator_stop
+
+    assert operator_stop.preview_changes(output) == [(raw, 91.0, None)]
+    deleting = output.replace(f"{raw}: 91.0 -> None", f"{raw}: None -> 91")
+    said = "\n".join(operator_stop.yes_lines(deleting, date(2026, 12, 19), storage="window", record={},
+                                              shown_at="2026-12-19T11:00:00Z"))
+    assert re.search(r"Deleted rows can be read back for \d+ hours after they go", said)
     # Dataset and table options exist only in BigQuery, so the fake client
     # keeps the text of each statement sent and its kind is read from it.
     assert not any(sql.startswith("ALTER") for sql in bq_client.queries)
@@ -2236,3 +2248,172 @@ def test_history_loss_is_its_own_check_and_not_applied_yet_stays_drift(
     # The options views exist only in BigQuery, so which dataset a read names
     # is read from the text the fake client kept.
     assert not any("SCHEMATA_OPTIONS" in sql for sql in bq_client.queries)
+
+
+CAMPAIGN = _table("marts", "mart_performance_campaign")
+VOLUME = _table("raw", "volume_campaign")
+
+
+def _shown_sha256(capsys, *flags):
+    """The sha256 the preview prints for its change list: its last line."""
+    assert cli.main(["retention", *flags]) == 0
+    name, _, value = capsys.readouterr().out.splitlines()[-1].partition(": ")
+    assert name == "retention changes sha256" and len(value) == 64
+    return value
+
+
+@pytest.mark.parametrize("shown,found", [
+    ({CAMPAIGN: 30}, {CAMPAIGN: 30, VOLUME: 30}),
+    ({CAMPAIGN: 30}, {CAMPAIGN: 45}),
+    ({}, {CAMPAIGN: 30}),
+    ({CAMPAIGN: 30}, {}),
+], ids=["table-added", "value-before-changed", "shown-empty", "found-empty"])
+def test_an_apply_refuses_another_change_list_than_the_one_shown(
+    retention, config, manifest, bq_client, monkeypatch, tmp_path, capsys, caplog, shown, found,
+):
+    _cli_dependencies(monkeypatch, config, bq_client)
+    expected = retention.expected_retention(config, manifest)
+    path = tmp_path / "retention-fixture.json"
+    # A record of an earlier apply holds both tables, so only the list differs.
+    _seed_options(bq_client, {**expected, CAMPAIGN: 30, VOLUME: 30})
+    assert cli.main(_apply_args(path)) == 0
+    prior = path.read_bytes()
+    _seed_options(bq_client, {**expected, **shown})
+    capsys.readouterr()
+    sha256 = _shown_sha256(capsys)
+    _seed_options(bq_client, {**expected, **found})
+    bq_client.queries.clear()
+    assert cli.main(_apply_args(path, shown_changes_sha256=sha256)) == 1
+    assert "the change list is not the one that was shown" in caplog.text
+    assert path.read_bytes() == prior
+    # The statement's kind is in the text the client was sent.
+    assert not [sql for sql in bq_client.queries if sql.startswith("ALTER")]
+
+
+def test_an_apply_of_the_list_shown_applies_and_the_next_preview_is_empty(
+    retention, config, manifest, bq_client, monkeypatch, tmp_path, capsys,
+):
+    _cli_dependencies(monkeypatch, config, bq_client)
+    expected = retention.expected_retention(config, manifest)
+    path = tmp_path / "retention-fixture.json"
+    _seed_options(bq_client, {**expected, CAMPAIGN: 30})
+    changed = _shown_sha256(capsys, "--record", str(path))
+    assert cli.main(_apply_args(path, shown_changes_sha256=changed)) == 0
+    assert json.loads(path.read_text())["attempts"][-1]["tables_altered"] == [CAMPAIGN]
+    _seed_options(bq_client, expected)
+    capsys.readouterr()
+    assert cli.main(["retention", "--record", str(path)]) == 0
+    output = capsys.readouterr().out
+    assert "ALTER TABLE" not in output
+    # An empty list has a sha256 of its own, and an apply can be bound to it.
+    empty = output.splitlines()[-1].partition(": ")[2]
+    assert empty != changed
+    assert cli.main(_apply_args(path, shown_changes_sha256=empty)) == 0
+    assert json.loads(path.read_text())["attempts"][-1]["tables_altered"] == []
+
+
+def test_an_apply_given_an_empty_sha256_refuses(
+    retention, config, manifest, bq_client, monkeypatch, tmp_path, caplog,
+):
+    _cli_dependencies(monkeypatch, config, bq_client)
+    _seed_options(bq_client, {**retention.expected_retention(config, manifest), CAMPAIGN: 30})
+    path = tmp_path / "retention-fixture.json"
+    assert cli.main(_apply_args(path, shown_changes_sha256="")) == 1
+    assert "the change list is not the one that was shown" in caplog.text
+    assert not path.exists()
+
+
+def test_the_shown_sha256_names_the_confirmed_value_the_target_and_the_undo_hours(retention):
+    values = {
+        retention.changes_sha256([], confirmed=confirmed, target_dataset=target, undo_hours=hours)
+        for confirmed in ("91", "never") for target in (None, "pmax_marts_verify") for hours in (48, 168)
+    }
+    assert len(values) == 8
+
+
+@pytest.mark.parametrize("other", [(VOLUME, 30, 91), (CAMPAIGN, 45, 91), (CAMPAIGN, None, 91), (CAMPAIGN, 30, 181)],
+                         ids=["table", "before", "never-before", "after"])
+def test_the_shown_sha256_names_the_table_and_both_values(retention, other):
+    first, second = (
+        retention.changes_sha256([retention.RetentionChange(table, "marts", "date", before, after)], confirmed="91",
+                                 target_dataset=None, undo_hours=48)
+        for table, before, after in ((CAMPAIGN, 30, 91), other)
+    )
+    assert first != second
+
+
+def test_an_apply_refuses_a_recovery_window_cut_after_the_list_was_shown(
+    retention, config, manifest, bq_client, monkeypatch, tmp_path, capsys, caplog,
+):
+    """The stop names the hours deleted rows can be read back; a shorter window is another promise."""
+    _cli_dependencies(monkeypatch, config, bq_client)
+    _seed_options(bq_client, {**retention.expected_retention(config, manifest), CAMPAIGN: None})
+    path = tmp_path / "retention-fixture.json"
+    shown = _shown_sha256(capsys, "--record", str(path))
+    bq_client.dataset_options = {"fixture-project.pmax_raw": {"max_time_travel_hours": 48}}
+    assert cli.main(_apply_args(path, shown_changes_sha256=shown)) == 1
+    assert "or its recovery window is not; nothing was changed" in caplog.text
+    assert not path.exists()
+    assert not [sql for sql in bq_client.queries if sql.startswith("ALTER")]
+
+
+def test_an_apply_on_another_utc_day_than_the_launchs_changes_nothing(
+    retention, config, manifest, bq_client, monkeypatch, tmp_path, caplog,
+):
+    """The day is compared once more under the record lock: a machine can sleep past midnight after the ladder's check."""
+    _cli_dependencies(monkeypatch, config, bq_client)
+    _seed_options(bq_client, {**retention.expected_retention(config, manifest), CAMPAIGN: 30})
+    path = tmp_path / "retention-fixture.json"
+    today = datetime.now(timezone.utc).date()
+    yesterday = today - timedelta(days=1)
+    assert cli.main(_apply_args(path, launch_day=yesterday)) == 1
+    assert f"belongs to the UTC day {yesterday}" in caplog.text
+    assert not path.exists()
+    assert not [sql for sql in bq_client.queries if sql.startswith("ALTER")]
+    assert cli.main(_apply_args(path, launch_day=today)) == 0
+    assert json.loads(path.read_text())["attempts"][-1]["tables_altered"] == [CAMPAIGN]
+
+
+def test_a_preview_with_a_record_refuses_what_the_apply_would(
+    retention, config, manifest, bq_client, monkeypatch, tmp_path, capsys, caplog,
+):
+    _cli_dependencies(monkeypatch, config, bq_client)
+    expected = retention.expected_retention(config, manifest)
+    path = tmp_path / "retention-fixture.json"
+    _seed_options(bq_client, {**expected, CAMPAIGN: 30})
+    assert cli.main(_apply_args(path)) == 0
+    prior = path.read_bytes()
+    _seed_options(bq_client, {**expected, VOLUME: 30})
+    # Without the record the preview knows no inventory and passes.
+    assert cli.main(["retention"]) == 0
+    assert cli.main(["retention", "--record", str(path)]) == 1
+    assert f"changes outside original inventory: {VOLUME}" in caplog.text
+    assert path.read_bytes() == prior
+
+
+@pytest.mark.parametrize("gate", ["scheduler", "quota project refused", "lease"])
+def test_a_preview_with_a_record_makes_the_live_gates_of_the_apply(
+    retention, config, manifest, bq_client, monkeypatch, tmp_path, caplog, operator, gate,
+):
+    """What the apply reads with the operator's own login is read before anyone is asked to approve."""
+    from fakes import FakeResponse, FakeStorageClient, scheduler_answer
+
+    storage = FakeStorageClient({})
+    said = "requires a PAUSED Scheduler"
+    if gate == "lease":
+        monkeypatch.setattr("pmax_pack.ledger.live_lease_holder", lambda *a, **k: "run-1")
+        said = "live lease held by run run-1"
+    elif gate == "scheduler":
+        operator.session.scheduler = scheduler_answer("ENABLED")
+    else:
+        operator.session.scheduler = FakeResponse(403, {"error": {"status": "PERMISSION_DENIED"}})
+        said = "the read answered HTTP 403"
+    _cli_dependencies(monkeypatch, config, bq_client, storage)
+    _seed_options(bq_client, {**retention.expected_retention(config, manifest), CAMPAIGN: 30})
+    path = tmp_path / "retention-fixture.json"
+    # A preview without a record looks at the options alone.
+    assert cli.main(["retention"]) == 0
+    assert cli.main(["retention", "--record", str(path)]) == 1
+    assert said in caplog.text
+    assert not path.exists()
+    assert not [sql for sql in bq_client.queries if sql.startswith("ALTER")]

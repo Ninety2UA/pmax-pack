@@ -1,4 +1,4 @@
-"""Pinned pMaximizer parity harness for the live source.
+"""Pinned reference parity harness for the live source.
 
 The module has no pandas or gaarf-bq import at import time. Google's BigQuery
 executor is loaded only by the live reference-chain path. The offline fixture
@@ -21,12 +21,12 @@ from pmax_pack.config import (
     SCRATCH_DATASET_SUFFIXES,
     require_configured_account,
 )
-from pmax_pack.labels import job_labels
+from pmax_pack.labels import job_labels, tagged_run_id
 
 REFERENCE_COMMIT = "9790e8a585b6e6f76851efed3e9b42ad87d8d97c"
 PARITY_API_VERSION = "v25"
 SCRATCH_TABLE_EXPIRATION_MS = 24 * 60 * 60 * 1000
-REFERENCE_ROOT = Path(__file__).parent / "reference" / "pmaximizer"
+REFERENCE_ROOT = Path(__file__).parent / "reference" / "best_practices"
 # SHA-256 over the pinned GAQL inputs, then the BigQuery chain, in table order.
 # tests/unit/test_parity.py recomputes it from the reference files.
 REFERENCE_QUERY_HASH = (
@@ -813,6 +813,11 @@ SELECT
     )
 
 
+def parity_run_id(account: str, run_date: date) -> str:
+    """The run id of one account and day, tagged with PMAX_RUN_ID when that is set."""
+    return tagged_run_id(f"parity-{account}-{run_date.isoformat()}")
+
+
 def run_live_parity(
     *,
     config: Any,
@@ -831,7 +836,7 @@ def run_live_parity(
     project = config.deployment.project
     input_dataset = config.datasets.parity_scratch
     output_dataset = config.datasets.parity_scratch_bq
-    run_id = f"parity-{account}-{run_date.isoformat()}"
+    run_id = parity_run_id(account, run_date)
     result: ParityResult | None = None
     primary_error: BaseException | None = None
     lease_acquired = False
@@ -983,7 +988,7 @@ def cli_main(*, source: str | None, account: str | None, run_date: str | None) -
 
     # Every parity job goes through the tracked client, so a SIGTERM cancels
     # it and the lease drains instead of being released under it.
-    accounting = JobAccounting(run_id=f"parity-{account}-{day.isoformat()}", env="parity")
+    accounting = JobAccounting(run_id=parity_run_id(account, day), env="parity")
     accounting.set_stage("parity")
     client = InstrumentedClient(
         bigquery.Client(project=config.deployment.project), accounting,
