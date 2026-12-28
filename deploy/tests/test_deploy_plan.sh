@@ -6425,7 +6425,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertFalse(path.exists(), 'phase68 must not claim unverified ADC as true')
 
-    def run_pty(self, command, env, answer=None, *, answers=(), timeout=20):
+    def run_pty(self, command, env, answer=None, *, answers=(), timeout=120):
         """COMMAND on a terminal. ANSWER answers the first "Type yes:"; ANSWERS
         is a list of (prompt, reply) taken in order, a reply a string or a
         function that returns one when its prompt appears."""
@@ -6459,7 +6459,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                         os.write(master, ((reply() if callable(reply) else reply) + '\n').encode())
                 if process.poll() is not None and not ready: break
             if process.poll() is None:
-                try: process.wait(timeout=2)
+                try: process.wait(timeout=60)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     self.fail('pty command timed out: '+output.decode(errors='replace'))
@@ -7083,13 +7083,18 @@ exec /bin/date "$@"
                                                    'day': day, 'history_start': history.isoformat(), 'marts': self.env['DATASET_MARTS'],
                                                    'verify': self.env['DATASET_VERIFY']})
 
+    # Seconds after which a launch counts as hung and is stopped. A whole launch
+    # takes about a minute on a workstation and has taken more than four on a CI machine.
+    LAUNCH_LIMIT = 900
+
     def start_route(self, route, **values):
         """A launch as a process, read up to its stop; (process, output)."""
         import threading
         self.set_route_day(route)
         process = subprocess.Popen(route.command, env={**route.env, **values}, text=True, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-        watchdog = threading.Timer(240, process.kill)
+        route.hung = hung = threading.Event()
+        watchdog = threading.Timer(self.LAUNCH_LIMIT, lambda: (hung.set(), process.kill()))
         watchdog.start()
         self.addCleanup(watchdog.cancel)
         self.addCleanup(process.stdout.close)
@@ -7126,7 +7131,9 @@ exec /bin/date "$@"
                 during(out)
             self.answer_stop(route, out, change)
         out += process.stdout.read()
-        return process.wait(timeout=60), out
+        code = process.wait(timeout=60)
+        self.assertFalse(route.hung.is_set(), f'stopped a launch that ran for {self.LAUNCH_LIMIT} s: {out[-3000:]}')
+        return code, out
 
     @staticmethod
     def failed_phase(out):
@@ -7836,7 +7843,7 @@ else:
             return str(path)
 
         result = self.run_pty(route.command, env, answers=[('enter the path to the signed YAML', sign),
-                                                          ('Type yes to resume:', 'yes')], timeout=240)
+                                                          ('Type yes to resume:', 'yes')], timeout=self.LAUNCH_LIMIT)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.route_effects(), self.ROUTE_EFFECTS)
         self.assertFalse(route.operator.exists())
@@ -8422,7 +8429,7 @@ sleep 5
         for over, end in (('1', '89-retention stopped: it is past 23:55 UTC of'), ('0', 'PHASE 95-resume')):
             with self.subTest(over=over):
                 result = self.run_pty(command, {**env, 'PMAX_CONFIRMED_PHASES': listed, 'U11_DAY_OVER': over},
-                                      answers=[(asked, 'yes'), ('Type yes to resume:', 'no')], timeout=90)
+                                      answers=[(asked, 'yes'), ('Type yes to resume:', 'no')], timeout=self.LAUNCH_LIMIT)
                 self.assertIn(asked, result.stdout)
                 self.assertIn(end, result.stdout)
                 self.assertEqual('RAN 89-retention' in result.stdout, over == '0', result.stdout)
