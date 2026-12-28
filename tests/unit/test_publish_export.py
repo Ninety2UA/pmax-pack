@@ -23,8 +23,11 @@ PRIVATE_TERMS = PRODUCT / "deployments" / "scrub-terms.txt"
 # the export and that nothing they write reaches the push.
 # The history-cases target stands in for the cases that need the source
 # repository's history and reports where it ran.
-PASSING_HISTORY = 'history-cases:\n\t@echo "HISTORY_RAN_IN=$$(pwd)"\n'
-FAILING_HISTORY = 'history-cases:\n\t@echo "HISTORY_RAN_IN=$$(pwd)"\n\t@exit 4\n'
+# The audit target stands in for the check of the locked versions.
+PASSING_AUDIT = 'audit:\n\t@echo "AUDIT_RAN_IN=$$(pwd)"\n'
+FAILING_AUDIT = 'audit:\n\t@echo "AUDIT_RAN_IN=$$(pwd)"\n\t@exit 1\n'
+PASSING_HISTORY = PASSING_AUDIT + 'history-cases:\n\t@echo "HISTORY_RAN_IN=$$(pwd)"\n'
+FAILING_HISTORY = PASSING_AUDIT + 'history-cases:\n\t@echo "HISTORY_RAN_IN=$$(pwd)"\n\t@exit 4\n'
 PASSING_GATES = (
     "gates:\n"
     '\t@echo "GATES_RAN_IN=$$(pwd)"\n'
@@ -715,6 +718,21 @@ def test_failing_gates_block_the_push(tmp_path: Path):
     assert _rev(bare, "refs/heads/release/v0.1.0").returncode != 0
 
 
+def test_a_failing_audit_blocks_the_push_before_the_long_checks(tmp_path: Path):
+    root = _mini_product(tmp_path)
+    (root / "Makefile").write_text(PASSING_GATES.replace(PASSING_AUDIT, FAILING_AUDIT), encoding="utf-8")
+    _commit_all(root, "audit fails")
+    terms = tmp_path / "terms.txt"
+    terms.write_text("UnrelatedDenylistTerm\n", encoding="utf-8")
+    bare = _seed_bare(tmp_path)
+    result = _run_publish(root, _push_args(bare, terms, "release"))
+    blob = result.stdout + result.stderr
+    assert result.returncode == 1, blob
+    assert "AUDIT_RAN_IN=" in blob and "HISTORY_RAN_IN=" not in blob and "GATES_RAN_IN=" not in blob
+    assert "the dependency audit failed" in blob
+    assert _rev(bare, "refs/heads/release/v0.1.0").returncode != 0
+
+
 def test_the_history_cases_run_in_the_source_tree_before_the_gates(tmp_path: Path):
     root = _mini_product(tmp_path)
     terms = tmp_path / "terms.txt"
@@ -785,7 +803,7 @@ def test_missing_gates_target_blocks_the_push(tmp_path: Path):
 
 
 # The same failing steps, run through $(UV), which an exported UV could replace.
-UV_HISTORY = 'UV ?= uv\nhistory-cases:\n\t@echo "HISTORY_RAN_IN=$$(pwd)"\n\t$(UV) fail\n'
+UV_HISTORY = PASSING_AUDIT + 'UV ?= uv\nhistory-cases:\n\t@echo "HISTORY_RAN_IN=$$(pwd)"\n\t$(UV) fail\n'
 UV_GATES = 'UV ?= uv\ngates:\n\t@echo "GATES_RAN_IN=$$(pwd)"\n\t$(UV) fail\n' + PASSING_HISTORY
 
 
@@ -795,10 +813,12 @@ UV_GATES = 'UV ?= uv\ngates:\n\t@echo "GATES_RAN_IN=$$(pwd)"\n\t$(UV) fail\n' + 
     ({"UV": "true"}, "uv history"), ({"UV": "true"}, "uv gates"),
     ("MAKEFLAGS += -n\n", "history"), ("MAKEFLAGS += -n\n", "gates"),
     (".IGNORE:\n", "history"), (".IGNORE:\n", "gates"),
+    ({"MAKEFLAGS": "n"}, "audit"), ({"MAKEFLAGS": "i"}, "audit"),
 ], ids=["dry run, failing history cases", "dry run, failing gates", "ignored errors, failing history cases",
         "ignored errors, failing gates", "UV=true, failing history cases", "UV=true, failing gates",
         "MAKEFILES dry run, failing history cases", "MAKEFILES dry run, failing gates",
-        "MAKEFILES .IGNORE, failing history cases", "MAKEFILES .IGNORE, failing gates"])
+        "MAKEFILES .IGNORE, failing history cases", "MAKEFILES .IGNORE, failing gates",
+        "dry run, failing audit", "ignored errors, failing audit"])
 def test_inherited_make_flags_cannot_pass_a_failing_step(tmp_path: Path, inherited, failing: str):
     # A dry run skips the recipes, ignored errors swallow their exit, and a
     # replaced uv or an extra makefile changes what runs; each would let a
@@ -806,7 +826,8 @@ def test_inherited_make_flags_cannot_pass_a_failing_step(tmp_path: Path, inherit
     root = _mini_product(tmp_path)
     makefile = {"gates": FAILING_GATES, "history": PASSING_GATES.replace(PASSING_HISTORY, FAILING_HISTORY),
                 "uv history": PASSING_GATES.replace(PASSING_HISTORY, "") + UV_HISTORY,
-                "uv gates": UV_GATES}[failing]
+                "uv gates": UV_GATES,
+                "audit": PASSING_GATES.replace(PASSING_AUDIT, FAILING_AUDIT)}[failing]
     (root / "Makefile").write_text(makefile, encoding="utf-8")
     _commit_all(root, f"failing {failing}")
     if isinstance(inherited, str):

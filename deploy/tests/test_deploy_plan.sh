@@ -2492,6 +2492,13 @@ start = float(os.environ['U11_LABEL_SPAWNED'])
 target = next(a for a in reversed(args) if not a.startswith('-'))
 rule = json.loads(os.environ['U11_LABEL_RULES']).get(target, {})
 time.sleep(max(0.0, start + rule.get('delay', 0.2) - time.time()))
+# `after` holds this answer until the read of another target has ended, however
+# long a busy machine takes to start it; half a minute bounds the wait.
+times, limit = os.environ['U11_LABEL_TIMES'], time.time() + 30
+while 'after' in rule and time.time() < limit:
+    if os.path.exists(times) and any(json.loads(x)['target'] == rule['after'] for x in open(times) if x.endswith('\n')):
+        break
+    time.sleep(0.02)
 env = os.environ['U11_LABEL_ENV']
 labels = {'app': 'pmax', 'env': 'other' if rule.get('answer') == 'mismatch' else env, 'keep': 'yes'}
 code = 1 if rule.get('answer') == 'fail' else 0
@@ -2573,14 +2580,14 @@ sys.exit(code)
         config = load_config(str(self.config))
         # The first read runs alone; the second dataset is the earliest of the ones read at once.
         first = f"{config.deployment.project}:{list(dict.fromkeys(vars(config.datasets).values()))[1]}"
-        rules = {first: {'answer': 'mismatch', 'delay': 1.0},
-                 f'gs://{config.buckets.report_bucket}': {'answer': 'fail', 'delay': 0}}
+        bucket = f'gs://{config.buckets.report_bucket}'
+        rules = {first: {'answer': 'mismatch', 'after': bucket}, bucket: {'answer': 'fail', 'delay': 0}}
         result, reads, _datasets, _config = self.label_capture(rules)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('resource labels do not match app=pmax and configured env', result.stdout)
         self.assertNotIn('resource label describe failed', result.stdout)
         ends = {r['target']: r['end'] for r in reads}
-        self.assertLess(ends[f'gs://{config.buckets.report_bucket}'], ends[first])
+        self.assertLess(ends[bucket], ends[first])
 
     def test_phase80_a_locked_credential_store_is_read_again_at_most_twice(self):
         config = load_config(str(self.config))
@@ -9299,6 +9306,14 @@ for rule in json.loads(os.environ.get('U4_RULES', '[]')):
     if (rule['leaf'], rule['reader']) == (leaf, reader) and re.search(
             '[:.]' + rule['dataset'] + '([.`]|$)', args[-1]):
         time.sleep(rule.get('delay', 0))
+        # `after` holds this answer until the same leaf of another dataset has
+        # ended, however long a busy machine takes to start it, for at most half a minute.
+        times, limit = os.environ['U4_TIMES'], time.monotonic() + 30
+        while 'after' in rule and time.monotonic() < limit:
+            ended = [json.loads(x) for x in open(times) if x.endswith('\n')] if os.path.exists(times) else []
+            if any(x['leaf'] == leaf and f":{rule['after']}." in x['target'] for x in ended):
+                break
+            time.sleep(0.02)
         answer = rule.get('answer')
 if answer == 'success':
     code, out, err = 0, '[]', ''
@@ -9396,7 +9411,7 @@ sys.stdout.write(out); sys.stderr.write(err); sys.exit(code)
     def test_the_earlier_dataset_failure_wins_when_a_later_one_returns_first(self):
         first, later = self.denied_datasets()[0], self.denied_datasets()[3]
         self.failed_probe_run(
-            [{'leaf': 'head', 'reader': True, 'dataset': first, 'delay': 1.0, 'answer': 'success'},
+            [{'leaf': 'head', 'reader': True, 'dataset': first, 'after': later, 'answer': 'success'},
              {'leaf': 'head', 'reader': True, 'dataset': later, 'answer': 'success'}],
             f'tables.getData {first}: expected denial, received success', 2)
         reads = {x['target'].split(':')[1].split('.')[0]: x for x in self.probe_times()

@@ -37,7 +37,7 @@ ifneq ($(filter gates deploy-test%,$(MAKECMDGOALS)),)
 $(foreach name,$(NARROWING),$(if $(value $(name)),$(error $(name) is set, and this target runs every case of this tree. Unset it, or run the harness file (deploy/tests/test_deploy_*.sh) or pytest directly for a narrowed run)))
 endif
 
-.PHONY: sync test deploy-test deploy-test-rehearsal deploy-test-plan deploy-test-review deploy-test-first-run deploy-test-live history-cases lint gates image scrub publish-dry-run
+.PHONY: sync test deploy-test deploy-test-rehearsal deploy-test-plan deploy-test-review deploy-test-first-run deploy-test-live history-cases lint gates audit image scrub publish-dry-run
 
 sync:
 	$(UV) sync --locked --python $(PYTHON)
@@ -86,6 +86,11 @@ lint:
 # this target, so a local run, a pull request and a release push check the same
 # things. Gitleaks stays a CI step because it is a downloaded binary.
 gates: test deploy-test lint scrub
+
+# The locked versions against the PyPI advisory feed. It needs the network, so it
+# is no part of the gates: CI and scripts/publish.sh run it before them.
+audit:
+	bash scripts/dependency_audit.sh
 
 image:
 	docker buildx build --platform linux/amd64 -t $(IMAGE) --load .

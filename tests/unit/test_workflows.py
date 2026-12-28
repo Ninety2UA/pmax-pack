@@ -74,7 +74,8 @@ def test_gates_run_after_dependency_sync() -> None:
     # The one gate target, with make running its parts side by side.
     assert runs.count("make -j4 gates") == 1
     names = [step["name"] for step in steps]
-    assert names.index("Sync locked dependencies") < runs.index("make -j4 gates")
+    # The audit takes seconds: a finding ends the run before the long gates.
+    assert names.index("Sync locked dependencies") < names.index(AUDIT_STEP) < runs.index("make -j4 gates")
 
 
 def test_no_workflow_federates_to_gcp() -> None:
@@ -188,12 +189,12 @@ def test_dependency_audit_step_audits_every_locked_group_with_hashes(tmp_path: P
 
 def test_dependency_audit_step_fails_when_the_audit_fails(tmp_path: Path) -> None:
     done = _run_audit(tmp_path, audit_exit=1)
-    assert done.returncode == 1, (done.returncode, done.stderr)
+    assert done.returncode == 2, (done.returncode, done.stderr)  # make's exit for a failed recipe
 
 
 def test_dependency_audit_step_fails_on_an_empty_export(tmp_path: Path) -> None:
     done = _run_audit(tmp_path, audit_exit=0, empty_export=True)
-    assert done.returncode == 1
+    assert done.returncode == 2
     assert "lockfile export is empty" in done.stderr
     assert not (tmp_path / "audited.txt").exists(), "nothing reaches the auditor"
 

@@ -149,6 +149,13 @@ if ! command -v make >/dev/null 2>&1; then
   echo "publish.sh: refusing: make is not installed, so the gates cannot run" >&2
   exit 1
 fi
+# A reported security hole in a locked version fails the public CI, so it
+# refuses the push here, in seconds and before the long checks.
+echo "publish: auditing the locked versions" >&2
+if ! (cd "$ROOT" && make UV=uv audit </dev/null); then
+  echo "publish.sh: refusing: the dependency audit failed; nothing was pushed" >&2
+  exit 1
+fi
 # The harness cases that check out an earlier release's source by its commit
 # skip in the export, which has no history, so they run first here in the
 # source tree, where they must run: a skip or a failure refuses the push.

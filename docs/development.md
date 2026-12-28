@@ -21,8 +21,9 @@ the same target. Its parts also run alone:
 | `make scrub` | No deployment identifier or secret pattern in a tracked file. |
 
 Pull-request CI uses sanitized fixtures and read-only repository permissions,
-without Google Ads or GCP credentials. It also audits the locked packages
-against published advisories. SQL checks render and parse the manifest,
+without Google Ads or GCP credentials. Before the gates it runs `make audit`,
+which checks the locked packages against published advisories and needs the
+network. SQL checks render and parse the manifest,
 audit dependencies, and pin known partition-filter warnings. The partition
 lint is advisory for documented warnings; an undocumented warning fails the
 pin. The lint covers the rendered manifest SQL and the SQL the Python modules
