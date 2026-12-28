@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Credentials and permissions</title>
+  <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;600;700&family=Geist+Mono:wght@500&display=swap" rel="stylesheet">
+  <style>
+    /* Mint is what the pack does, amber is what you do, the white bar is the check. */
+    :root { --ground: #07130f; --edge: #173229; --zone: #0c1f18; --ink: #f4fff9; --muted: #b0cabe; --mint: #8fe3bf; --deep: #3f8a6e; --you: #f0b64e; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: transparent; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+    svg { width: 100%; min-width: 96px; display: block; font-family: 'Hanken Grotesk', system-ui, sans-serif; }
+    .mono { font-family: 'Geist Mono', ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <div class="diagram-container">
+    <svg viewBox="0 0 96 96" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="section-iam-title section-iam-desc">
+      <title id="section-iam-title">Credentials and permissions</title>
+      <desc id="section-iam-desc">A key.</desc>
+      <rect x="0.75" y="0.75" width="94.5" height="94.5" rx="20" fill="var(--ground)" stroke="var(--edge)" stroke-width="1.5"/>
+      <circle cx="34" cy="48" r="13" fill="none" stroke="var(--you)" stroke-width="5"/>
+      <path d="M47 48 H80" fill="none" stroke="var(--you)" stroke-width="5"/>
+      <path d="M69 48 V60" fill="none" stroke="var(--you)" stroke-width="5"/>
+      <path d="M79 45.5 V60" fill="none" stroke="var(--you)" stroke-width="5"/>
+    </svg>
+  </div>
+</body>
+</html>

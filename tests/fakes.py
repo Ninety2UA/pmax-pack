@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +20,23 @@ import duckdb
 from google.api_core.exceptions import NotFound, PreconditionFailed
 
 from sql import harness
+
+# --- A blocked call -------------------------------------------------------
+
+
+def block_on(event: threading.Event, seconds: float = 30.0) -> bool:
+    """Block like a call that does not return, in short waits.
+
+    Python runs a signal handler between waits. A SIGTERM that arrives just
+    before a wait starts does not wake that wait, so one 30-second wait now and
+    then slept through the signal a test had sent (about 1 in 2,000 tries).
+    """
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if event.wait(timeout=0.05):
+            return True
+    return False
+
 
 # --- Cloud Storage --------------------------------------------------------
 

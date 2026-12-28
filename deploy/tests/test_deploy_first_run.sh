@@ -40,6 +40,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -57,7 +58,9 @@ helper_names = ("die", "print_command", "run_cmd", "capture_cmd", "resource_exis
                 "record_ladder_build", "check_ladder_build", "ladder_reuse_image", "check_ladder_sources",
                 "read_ladder_sources",
                 "ladder_chain_member", "mark_ladder_deploy", "check_ladder_resume", "mark_ladder_resume",
-                "reconcile_ladder_marks", "record_finished_rollback")
+                "reconcile_ladder_marks", "record_finished_rollback",
+                "job_settings", "job_state_matches", "read_config_generation",
+                "read_retention_preview", "read_observation_floor")
 helpers = "\n".join(match[0] for name in helper_names
                     if (match := re.search(r"^" + name + r"\(\) \{\n.*?^\}", source, re.M | re.S)))
 image_base = "europe-west1-docker.pkg.dev/test-pmax-project/pmax-pack/pmax-pack"
@@ -66,6 +69,7 @@ image_base = "europe-west1-docker.pkg.dev/test-pmax-project/pmax-pack/pmax-pack"
 build_inputs = [*ast.literal_eval(found[1])] if (
     found := re.search(r"^BUILD_INPUTS = (\(.*?\))$", source, re.M | re.S)) else None
 real_git = shutil.which("git")
+real_uv = shutil.which("uv")
 
 
 def sha256(path):
@@ -138,7 +142,8 @@ class BaselineDigestContracts(unittest.TestCase):
         self.log = self.root / "calls.log"
         self.log.touch()
         self.helpers = self.root / "helpers.sh"
-        self.helpers.write_text(helpers + "\nassert_ladder_idle() { :; }\ncapture_retention_operator() { :; }\n"
+        self.helpers.write_text(helpers + "\nassert_ladder_idle() { :; }\nassert_launch_state() { :; }\n"
+                                + "capture_retention_operator() { :; }\n"
                                 + RESUME_EVIDENCE_FIXTURE)
         self.config = self.root / "config.yaml"
         self.config.write_text("fixture: first-run\n")
@@ -146,7 +151,7 @@ class BaselineDigestContracts(unittest.TestCase):
                     "REGION": "europe-west1", "PLAN": "0", "UPGRADE": "1",
                     "DATASET_RAW": "pmax_raw", "DATASET_MARTS": "pmax_marts",
                     "PMAX_MIGRATION_REVIEWED": "1", "PMAX_IMAGE_REF": "",
-                    "PMAX_SIGNED_REVIEW": "", "PMAX_FORCE_BUILD": "0", "PMAX_ENV": "prod",
+                    "PMAX_FORCE_BUILD": "0", "PMAX_ENV": "prod",
                     "CONFIG_URI": "gs://test-config-bucket/config.yaml", "REPORT_BUCKET": "test-report-bucket",
                     "RUNTIME_SA": "runtime@example.test", "BUILD_SA": "build@example.test",
                     "SECRET_NAME": "test-secret", "SECRET_VERSION": "1",
@@ -181,6 +186,11 @@ case "$4" in
   HEAD:./) printf '%s\\n' "$FAKE_PRODUCT_TREE" ;;
   *) exit 97 ;;
 esac''')
+        # Phase 95's retention preview: nothing to change.
+        self.shim("uv", '''if [[ "$*" == "run pmax-pack retention" ]]; then
+  printf 'retention changes sha256: %064d\\n' 0; exit 0
+fi
+exec ''' + shlex.quote(real_uv) + ''' "$@"''')
         self.shim("gcloud", '''printf 'gcloud %s\\n' "$*" >>"$FAKE_CALL_LOG"
 # The image the Job runs: the last deploy's, or the image from before the upgrade.
 job_image="europe-west1-docker.pkg.dev/test-pmax-project/pmax-pack/pmax-pack@sha256:previous"
@@ -209,8 +219,6 @@ case "$*" in
     [[ "${FAKE_SCHEDULER_READ:-}" != fail ]] || { echo "ERROR: (gcloud.scheduler.jobs.describe) unavailable" >&2; exit 1; }
     if [[ -s "$FAKE_SCHEDULER_FILE" ]]; then cat "$FAKE_SCHEDULER_FILE"; else printf '%s\\n' PAUSED; fi ;;
   "scheduler jobs update http "*) ;;
-  # value(name,enabled) answers as gcloud prints it: the name, a tab, True.
-  "monitoring policies list "*"value(name,enabled)"*) printf 'projects/test-pmax-project/alertPolicies/1\\tTrue\\n' ;;
   "monitoring policies list "*) printf '%s\\n' projects/test-pmax-project/alertPolicies/1 ;;
   "run jobs execute "*)
     printf '%s\\n' first-execution
@@ -336,7 +344,7 @@ esac''')
         (resume / "release-proof.sh").write_text(
             'release_proof_before_resume() { printf "gcloud release proof step\\n" >>"$FAKE_CALL_LOG"; }\n')
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh",
-                                       PMAX_IMAGE_REF=requested, PMAX_SIGNED_REVIEW="signed", FAKE_ROWS="22",
+                                       PMAX_IMAGE_REF=requested, FAKE_ROWS="22",
                                        extra='validate_alert_proof() { :; }; '
                                              'assert_ladder_idle() { printf "gcloud idle check %s\\n" "$1" >>"$FAKE_CALL_LOG"; }; '
                                              'resume_evidence_fixture; source "$PHASE95"',
@@ -359,7 +367,7 @@ esac''')
                         log.index("gcloud scheduler jobs resume "))
         self.assertIn(" --max-doublings=5 ", log)
 
-    def test_first_deploy_interrupted_after_config_resumes_initial_run_and_keeps_evidence(self):
+    def test_first_deploy_interrupted_after_config_resumes_initial_run_and_writes_its_own_evidence(self):
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", "65-config.sh", UPGRADE="0"))
         self.assertTrue((self.records / "deployment.yaml").exists())
         self.log.write_text("")
@@ -376,13 +384,13 @@ esac''')
         original = evidence.read_bytes()
         self.assertRegex(json.loads(original)["run_id"], r"^run-2026-08-20-20260820-080000000001-p70-[0-9a-f]{16}$")
         self.assertFalse((self.records / "upgrade-rebuild-evidence-sha256-built.json").exists())
-        (self.records / "signed-review-validation-sha256-built.json").write_text(
-            json.dumps({"validated": True, "run_id": json.loads(original)["run_id"]}))
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", "68-migration.sh", "70-first-run.sh",
                                        UPGRADE="1", PMAX_IMAGE_REF=image_base + "@sha256:built",
                                        FAKE_RUN_EVIDENCE=self.run_evidence(2), FAKE_JOB_FOLLOWS_DEPLOY="1",
                                        before="resolve_ladder_image; detect_first_deploy_continuation;"))
-        self.assertEqual(evidence.read_bytes(), original)
+        # The next launch records the run it made, in the same record.
+        self.assertRegex(json.loads(evidence.read_text())["run_id"],
+                         r"^run-2026-08-20-20260820-080000000002-p70-[0-9a-f]{16}$")
 
     def test_incremental_first_deploy_continuation_drains_before_history(self):
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", "65-config.sh", UPGRADE="0"))
@@ -554,98 +562,32 @@ esac''')
         self.assertIn("it ran the image", result.stderr)
         self.assertNotIn("bq ", self.log.read_text())
 
-    def test_a_new_generation_binds_a_new_review_target_and_a_lost_record_is_restored(self):
-        # An upgrade: the generation's first rebuild is its review target, kept
-        # in the ladder continuation. A lost record of it is restored there,
-        # never replaced by a later rebuild. A new generation of the same image
-        # starts with a new target, whatever record the earlier one left.
-        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh"))
+    def test_every_launch_records_the_run_it_made(self):
+        # Whatever an earlier launch left, a record of another run, a validated
+        # review of it or no record at all: phase 70 records the run of its own
+        # execution and hands its report on, and the continuation keeps no run.
         built = image_base + "@sha256:built"
-        record = self.records / "upgrade-rebuild-evidence-sha256-built.json"
-        def rebuild(number):
-            row = {**json.loads(self.run_evidence(number, mode="rebuild"))[0], "publish_status": "SUCCESS"}
-            return self.run_phases("70-first-run.sh", IMAGE_REF=built, FAKE_RUN_EVIDENCE=json.dumps([row]),
-                                   extra='echo "preserved=$RUN_RECORD_PRESERVED"')
-        self.successful(rebuild(1))
-        first = json.loads(record.read_text())
-        state = json.loads((self.records / "ladder-continuation.json").read_text())
-        self.assertEqual([target["run"] for target in state["review_binding"]["targets"]], [first])
-        record.unlink()
-        result = rebuild(2)
-        self.successful(result)
-        self.assertIn(f"restored the review target {first['run_id']}", result.stderr)
-        self.assertIn("preserved=1", result.stdout)
-        self.assertEqual(json.loads(record.read_text()), first)
-        # A new generation, as phase 25 prepares one: a new state without the
-        # binding, whose baselines carry its own generation in their names, as
-        # every launch's read of the continuation requires.
-        state = json.loads((self.records / "ladder-continuation.json").read_text())
-        del state["review_binding"]
-        old_generation, state["generation"] = state["generation"], "b" * 32
-        for number, name in state["baselines"].items():
-            renamed = name.replace(old_generation, state["generation"])
-            shutil.copyfile(self.records / name, self.records / renamed)
-            state["baselines"][number] = renamed
-        (self.records / "ladder-continuation.json").write_text(json.dumps(state))
-        result = rebuild(3)
-        self.successful(result)
-        self.assertIn("preserved=0", result.stdout)
-        third = json.loads(record.read_text())
-        self.assertNotEqual(third["run_id"], first["run_id"])
-        self.assertRegex(third["run_id"], r"^rebuild-2026-08-20-20260820-080000000003-p70-[0-9a-f]{16}$")
-
-    def test_a_cut_copy_of_the_validation_is_restored_from_the_recorded_review(self):
-        # Phase 85's copy of its validation was cut before it ended. The review
-        # the driver recorded in the ladder continuation restores it, and the
-        # retry goes on instead of refusing the malformed file on every launch.
-        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", UPGRADE="0"))
-        built = image_base + "@sha256:built"
-        self.successful(self.run_phases("70-first-run.sh", UPGRADE="0", IMAGE_REF=built,
-                                        FAKE_RUN_EVIDENCE=self.run_evidence()))
-        evidence = json.loads((self.records / "first-run-evidence-sha256-built.json").read_text())
-        private = self.root / "private-validation.json"
-        private.write_text(json.dumps({"validated": True, "run_id": evidence["run_id"]}, indent=2) + "\n")
-        generation = json.loads((self.records / "ladder-continuation.json").read_text())["generation"]
-        recorded = subprocess.run(["uv", "run", "python", str(deploy.parent / "lib/review_binding.py"),
-                                   "record-review", "--records", str(self.records), "--image", built,
-                                   "--generation", generation, "--validation", str(private)],
-                                  capture_output=True, text=True, cwd=source_root)
-        self.successful(recorded)
-        validation = self.records / "signed-review-validation-sha256-built.json"
-        validation.write_bytes(private.read_bytes()[:17])
-        result = self.run_phases("70-first-run.sh", UPGRADE="0", IMAGE_REF=built, FIRST_DEPLOY_CONTINUATION="1",
-                                 FAKE_RUN_EVIDENCE=self.run_evidence(2))
-        self.successful(result)
-        self.assertIn("a copy cut before it ended", result.stderr)
-        self.assertEqual(validation.read_bytes(), private.read_bytes())
-
-    def test_an_untagged_kept_review_target_gives_way_to_the_run_of_a_new_generation(self):
-        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", UPGRADE="0"))
-        built = image_base + "@sha256:built"
-        evidence = self.records / "first-run-evidence-sha256-built.json"
-        for run_id in ("first-run-by-hand", "run-2026-08-19-20260819-080000000001",
-                       "run-2026-08-19-20260819-080000000001-p70-short"):
-            with self.subTest(run_id=run_id):
-                # Kept from before: a first install continuation keeps its
-                # record for the review, unless it names no tagged run.
-                evidence.write_text(json.dumps({
-                    "run_id": run_id, "report_uri": "gs://test-report-bucket/reports/old.md", "status": "SUCCESS",
-                    "credential_fingerprint": "abc123def456", "image_digest": built, "mode": "run",
-                    "started_at": "2026-08-19T08:00:00Z", "finished_at": "2026-08-19T08:04:00Z"}))
-                result = self.run_phases("70-first-run.sh", UPGRADE="0", IMAGE_REF=built, FIRST_DEPLOY_CONTINUATION="1",
-                                         FAKE_RUN_EVIDENCE=self.run_evidence(),
-                                         extra='echo "preserved=$RUN_RECORD_PRESERVED"')
-                self.successful(result)
-                self.assertIn("preserved=0", result.stdout)
-                record = json.loads(evidence.read_text())
-                self.assertRegex(record["run_id"], r"^run-2026-08-20-20260820-080000000001-p70-[0-9a-f]{16}$")
-        # A tagged record is the review target and stays.
-        kept = evidence.read_bytes()
-        result = self.run_phases("70-first-run.sh", UPGRADE="0", IMAGE_REF=built, FIRST_DEPLOY_CONTINUATION="1",
-                                 FAKE_RUN_EVIDENCE=self.run_evidence(2), extra='echo "preserved=$RUN_RECORD_PRESERVED"')
-        self.successful(result)
-        self.assertIn("preserved=1", result.stdout)
-        self.assertEqual(evidence.read_bytes(), kept)
+        for upgrade, mode, name in (("1", "rebuild", "upgrade-rebuild-evidence"), ("0", "run", "first-run-evidence")):
+            with self.subTest(upgrade=upgrade):
+                self.setUp()
+                self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", UPGRADE=upgrade))
+                record = self.records / f"{name}-sha256-built.json"
+                for number in (1, 2, 3):
+                    row = {**json.loads(self.run_evidence(number, mode=mode))[0], "publish_status": "SUCCESS",
+                           "report_uri": f"gs://test-report-bucket/reports/{number}.md"}
+                    result = self.run_phases("70-first-run.sh", UPGRADE=upgrade, IMAGE_REF=built,
+                                             FIRST_DEPLOY_CONTINUATION="0" if upgrade == "1" else "1",
+                                             FAKE_RUN_EVIDENCE=json.dumps([row]), extra='echo "report=$RUN_REPORT_URI"')
+                    self.successful(result)
+                    made = json.loads(record.read_text())
+                    self.assertRegex(made["run_id"],
+                                     rf"^{mode}-2026-08-20-20260820-08000000000{number}-p70-[0-9a-f]{{16}}$")
+                    self.assertIn(f"report={made['report_uri']}\n", result.stdout)
+                    self.assertTrue(made["report_uri"].endswith(f"/{number}.md"))
+                    (self.records / "signed-review-validation-sha256-built.json").write_text(
+                        json.dumps({"validated": True, "run_id": made["run_id"]}))
+                    if number == 2:
+                        record.unlink()
 
     def test_phase_record_rewrites_fsync_and_replace_private_complete_bytes(self):
         for phase, delimiter in (("68-migration.sh", "PY_MIGRATION_RECORD"),
@@ -678,7 +620,7 @@ esac''')
                 self.assertTrue(record["retention_operator_adc_verified"])
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
-    def test_first_pass_survives_signed_pass_and_retry(self):
+    def test_the_first_baseline_survives_a_launch_that_names_the_image_and_a_retry(self):
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh"))
         first = self.baseline()
         self.assertTrue(first.exists(), "phase25/50 did not preserve a digest/pass baseline")
@@ -695,18 +637,17 @@ esac''')
         self.assertEqual(json.loads(pointer.read_text())[0]["row_count"], "12")
         self.assertEqual(first.read_bytes(), original)
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh",
-                                       PMAX_IMAGE_REF=image_base + "@sha256:built", PMAX_SIGNED_REVIEW="signed", FAKE_ROWS="14"))
-        second = self.baseline(number=2)
-        self.assertEqual(json.loads(second.read_text())[0]["row_count"], "14")
+                                       PMAX_IMAGE_REF=image_base + "@sha256:built", FAKE_ROWS="14"))
+        # One baseline a generation: the active reading moves, the first floor stays.
+        self.assertFalse(self.baseline(number=2).exists())
         self.assertFalse(pointer.is_symlink())
         self.assertEqual(json.loads(pointer.read_text())[0]["row_count"], "14")
         self.assertEqual(first.read_bytes(), original)
-        for path in (first, second, self.records / "ladder-continuation.json"):
+        for path in (first, self.records / "ladder-continuation.json"):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.log.write_text("")
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh",
-                                       PMAX_IMAGE_REF=image_base + "@sha256:built", PMAX_SIGNED_REVIEW="signed", FAKE_ROWS="2"))
-        self.assertEqual(json.loads(second.read_text())[0]["row_count"], "14")
+                                       PMAX_IMAGE_REF=image_base + "@sha256:built", FAKE_ROWS="2"))
         self.assertEqual(self.log.read_text().count(" query --use_legacy_sql"), 1)
         self.assertEqual(json.loads(pointer.read_text())[0]["row_count"], "2")
         self.assertEqual(first.read_bytes(), original)
@@ -754,17 +695,17 @@ esac''')
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", FAKE_ROWS="2"))
         self.assertEqual(self.baseline().read_bytes(), original)
 
-    def test_signed_pass_takes_a_pass1_baseline_left_by_a_stop(self):
+    def test_a_launch_that_names_the_image_takes_a_baseline_left_by_a_stop(self):
         self.built_here()
         self.stop_after_capture_write(PMAX_IMAGE_REF=image_base + "@sha256:built")
         first = self.baseline()
         original = first.read_bytes()
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh",
-                                       PMAX_IMAGE_REF=image_base + "@sha256:built", PMAX_SIGNED_REVIEW="signed",
+                                       PMAX_IMAGE_REF=image_base + "@sha256:built",
                                        FAKE_ROWS="2"))
         state = json.loads((self.records / "ladder-continuation.json").read_text())
-        self.assertEqual(state["pass_number"], 2)
-        self.assertEqual(state["baselines"]["1"], first.name)
+        self.assertEqual(state["pass_number"], 1)
+        self.assertEqual(state["baselines"], {"1": first.name})
         self.assertEqual(first.read_bytes(), original)
 
     def test_retry_after_stop_between_bind_link_and_state_save(self):
@@ -814,21 +755,19 @@ esac''')
         self.assertIn("--image=" + named, log)
         self.assertNotIn("builds submit", log)
 
-    def test_a_signed_pass_deploys_its_image_only_from_the_tree_that_built_it(self):
+    def test_a_launch_that_names_an_image_deploys_it_only_from_the_tree_that_built_it(self):
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh"))
         built = image_base + "@sha256:built"
         record = json.loads((self.records / "image-build-sha256-built.json").read_text())
         self.assertEqual((record["image"], record["product_tree"], record["repository_head_commit"]),
                          (built, "d" * 40, "a" * 40))
         self.log.write_text("")
-        # The product folder changed after pass 1: the reviewed image is not this checkout's.
-        result = self.run_phases("25-dry-run.sh", "50-build-deploy.sh", PMAX_IMAGE_REF=built,
-                                 PMAX_SIGNED_REVIEW="signed", FAKE_ROWS="2", FAKE_PRODUCT_TREE="e" * 40)
+        # The product folder changed after that build: the named image is not this checkout's.
+        result = self.run_phases("25-dry-run.sh", "50-build-deploy.sh", PMAX_IMAGE_REF=built, FAKE_ROWS="2", FAKE_PRODUCT_TREE="e" * 40)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("records a build from the product tree " + "d" * 40, result.stdout + result.stderr)
         self.assertNotIn("run jobs deploy", self.log.read_text())
-        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", PMAX_IMAGE_REF=built,
-                                       PMAX_SIGNED_REVIEW="signed", FAKE_ROWS="2"))
+        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", PMAX_IMAGE_REF=built, FAKE_ROWS="2"))
         self.assertIn("--image=" + built, self.log.read_text())
 
     def prepared_without_an_image(self):
@@ -884,9 +823,6 @@ esac''')
         refused("stale or from a different product tree")
         path.write_text(json.dumps({**state, "product_tree": "e" * 40}))
         refused("stale or from a different product tree")
-        # A signed pass never binds: it needs the generation's own image.
-        path.write_text(json.dumps(state))
-        refused("signed pass requires the continuation image", PMAX_SIGNED_REVIEW="signed")
 
     def test_a_first_install_may_name_an_image_without_a_build_record(self):
         named = image_base + "@sha256:named"
@@ -1082,8 +1018,7 @@ esac''')
         first = self.baseline()
         before = first.read_bytes()
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", FAKE_ROWS="12"))
-        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", PMAX_IMAGE_REF=requested,
-                                       PMAX_SIGNED_REVIEW="signed", FAKE_ROWS="14"))
+        self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", PMAX_IMAGE_REF=requested, FAKE_ROWS="14"))
         self.assertEqual(first.read_bytes(), before)
         self.assertEqual(json.loads(state_path.read_text())["generation"], upgraded["generation"])
         self.assertEqual(completion.read_bytes(), completed_bytes)
@@ -1196,7 +1131,7 @@ esac''')
         self.assertNotEqual(fresh["generation"], state["generation"])
         self.assertLess(datetime.now(timezone.utc) - datetime.fromisoformat(fresh["started_at"]), timedelta(minutes=1))
 
-    def check_explicit_matching_reuse(self, *, signed, changed_head=False, old_generation=False, upgrade=True):
+    def check_explicit_matching_reuse(self, *, changed_head=False, old_generation=False, upgrade=True):
         # A first install (UPGRADE=0, no Job) keeps no observation baseline.
         origin = {} if upgrade else {"UPGRADE": "0"}
         self.successful(self.run_phases("25-dry-run.sh", "50-build-deploy.sh", **origin))
@@ -1210,14 +1145,13 @@ esac''')
         self.log.write_text("")
         result = self.run_phases(
             "25-dry-run.sh", "50-build-deploy.sh", PMAX_IMAGE_REF=image_base + "@sha256:built",
-            PMAX_SIGNED_REVIEW="signed" if signed else "",
             FAKE_SOURCE_COMMIT=("b" if changed_head else "a") * 40, **origin)
         state = json.loads(state_path.read_text())
         self.assertEqual(state["generation"], original["generation"])
         if upgrade:
             self.assertEqual(first.read_bytes(), baseline)
         if upgrade and old_generation:
-            # On an upgrade a named or signed image of the generation is held
+            # On an upgrade a named image of the generation is held
             # to its seven days: the launch stops before the Scheduler is paused.
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn("stale or from a different product tree", result.stdout + result.stderr)
@@ -1227,28 +1161,19 @@ esac''')
             self.assertNotIn("builds submit", log)
             return
         self.successful(result)
-        self.assertEqual(state["pass_number"], 2 if signed else 1)
+        self.assertEqual(state["pass_number"], 1)
         self.assertNotIn("\ndocker ", "\n" + self.log.read_text())
         self.assertNotIn("builds submit", self.log.read_text())
         self.assertIn("--image=" + image_base + "@sha256:built", self.log.read_text())
 
     def test_explicit_matching_digest_after_seven_days_refuses_on_an_upgrade(self):
-        self.check_explicit_matching_reuse(signed=False, old_generation=True)
+        self.check_explicit_matching_reuse(old_generation=True)
 
     def test_explicit_matching_digest_after_seven_days_skips_age_guard_on_a_first_install(self):
-        self.check_explicit_matching_reuse(signed=False, old_generation=True, upgrade=False)
+        self.check_explicit_matching_reuse(old_generation=True, upgrade=False)
 
     def test_explicit_matching_digest_with_changed_head_skips_source_guard(self):
-        self.check_explicit_matching_reuse(signed=False, changed_head=True)
-
-    def test_signed_explicit_matching_digest_after_seven_days_refuses_on_an_upgrade(self):
-        self.check_explicit_matching_reuse(signed=True, old_generation=True)
-
-    def test_signed_explicit_matching_digest_after_seven_days_skips_age_guard_on_a_first_install(self):
-        self.check_explicit_matching_reuse(signed=True, old_generation=True, upgrade=False)
-
-    def test_signed_explicit_matching_digest_with_changed_head_skips_source_guard(self):
-        self.check_explicit_matching_reuse(signed=True, changed_head=True)
+        self.check_explicit_matching_reuse(changed_head=True)
 
     # --- the build inputs of an upgrade -------------------------------------
 
@@ -1471,7 +1396,7 @@ esac''')
 
     def candidate_launch(self, *names, digest=None, **env):
         """One launch's phases, with the Job as the deploy leaves it. A digest
-        starts a replacement candidate: unsigned, PMAX_FORCE_BUILD=1 once."""
+        starts a replacement candidate: PMAX_FORCE_BUILD=1 once."""
         if digest:
             env = {"PMAX_FORCE_BUILD": "1", "FAKE_BUILD_DIGEST": digest, **env}
         return self.run_phases(*(names or ("25-dry-run.sh", "50-build-deploy.sh")),
@@ -1618,7 +1543,7 @@ esac''')
         shutil.copy2(phases / "95-resume.sh", resume / "95-resume.sh")
         (resume / "release-proof.sh").write_text("release_proof_before_resume() { :; }\n")
         result = self.run_phases("25-dry-run.sh", "50-build-deploy.sh",
-                                 PMAX_IMAGE_REF=requested, PMAX_SIGNED_REVIEW="signed", FAKE_ROWS="12",
+                                 PMAX_IMAGE_REF=requested, FAKE_ROWS="12",
                                  extra='validate_alert_proof() { :; }; resume_evidence_fixture; source "$PHASE95"',
                                  PHASE95=str(resume / "95-resume.sh"), **env)
         self.assertEqual(result.returncode, 1 if env else 0, result.stdout + result.stderr)
@@ -1816,7 +1741,7 @@ esac''')
                 self.log.write_text("")
                 before = state_path.read_bytes()
                 result = self.run_phases("25-dry-run.sh", "50-build-deploy.sh",
-                                         PMAX_IMAGE_REF=requested, PMAX_SIGNED_REVIEW="signed", FAKE_ROWS="12",
+                                         PMAX_IMAGE_REF=requested, FAKE_ROWS="12",
                                          extra='validate_alert_proof() { :; }; resume_evidence_fixture; '
                                                + step + '; source "$PHASE95"',
                                          PHASE95=str(resume / "95-resume.sh"))
@@ -1897,7 +1822,7 @@ esac''')
                 result = self.run_phases(extra="mark_ladder_resume", **values)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertEqual(state_path.read_bytes(), before)
-        # Phase 95 of the signed launch, its continuation gone before the
+        # Phase 95 of a launch, its continuation gone before the
         # resume: the Scheduler is not resumed.
         resume = self.root / "phase95"
         resume.mkdir()
@@ -1905,7 +1830,7 @@ esac''')
         (resume / "release-proof.sh").write_text("release_proof_before_resume() { :; }\n")
         self.log.write_text("")
         result = self.run_phases("25-dry-run.sh", "50-build-deploy.sh",
-                                 PMAX_IMAGE_REF=requested, PMAX_SIGNED_REVIEW="signed", FAKE_ROWS="12",
+                                 PMAX_IMAGE_REF=requested, FAKE_ROWS="12",
                                  extra='validate_alert_proof() { :; }; resume_evidence_fixture; '
                                        'rm "$ROOT/deployments/$PROJECT/ladder-continuation.json"; '
                                        'source "$PHASE95"',
@@ -2211,7 +2136,7 @@ esac''')
         self.assertEqual(state["generation"], cut["generation"])
         self.assertEqual(state["abandoned"]["anchor"], image_base + "@sha256:previous")
         self.assertIn("already recorded as abandoned", self.record_rollback().stdout)
-        # The next upgrade, unsigned and unforced, starts a new generation with
+        # The next upgrade, unforced, starts a new generation with
         # a baseline of its own, and builds: no reuse and no stale-generation stop.
         result = self.candidate_launch()
         self.successful(result)
@@ -2413,7 +2338,7 @@ run_first_run_case() {
   FAKE_EXECUTION_STATUS_COUNT_FILE="$TMP/$label-execution-status-count" \
   FAKE_DESCRIBE_PENDING_CALLS="$describe_pending_calls" \
   FAKE_DESCRIBE_FAIL_CALLS="$describe_fail_calls" \
-  PRESERVED_OUT="$TMP/$label-preserved" FAKE_EXECUTIONS_DIR="$record_root/fake-executions" \
+  FAKE_EXECUTIONS_DIR="$record_root/fake-executions" \
   PLAN=0 ROOT="$record_root" PROJECT=test-pmax-project REGION=europe-west1 DATASET_OPS=pmax_ops \
   DATASET_MARTS=pmax_marts START_DATE="$start_date" RUN_DAY="$run_day" \
   STORAGE="$storage" REPORTING_WINDOW_DAYS=90 DATASET_RAW=pmax_raw \
@@ -2423,7 +2348,7 @@ run_first_run_case() {
   PINNED_CREDENTIAL_FINGERPRINT=abc123def456 UPGRADE="$upgrade" \
   PMAX_FIRST_RUN_MAX_EXECUTIONS="$maximum" \
   PMAX_EXECUTION_POLL_SECONDS=0 PMAX_EXECUTION_MAX_POLLS="$execution_max_polls" \
-  run_phase "$PHASES/70-first-run.sh" plain none capture none preserved
+  run_phase "$PHASES/70-first-run.sh" plain none capture none
 }
 
 # These fixtures model the persisted request, independently of the phase parser.
@@ -2637,16 +2562,16 @@ PYASSERTBIND
   echo "PASS: phase70 $scenario request refusal"
 }
 
-# Exercise the real phase-80 consumer of phase 70's preservation signal.
+# The real phase 80 of a launch, for its own day.
 phase70_retry_parity() {
-  local label="$1" root="$2" day="$3" preserved="$4"
-  uv run python - "$TMP/$label-parity.jsonl" "$day" <<'PYPARITY'
+  local label="$1" root="$2" day="$3"
+  uv run python - "$TMP/$label-parity.jsonl" <<'PYPARITY'
 import json
 import sys
 from pathlib import Path
 from pmax_pack.parity import PARITY_API_VERSION, REFERENCE_COMMIT, reference_query_hash
 
-row = {"run_id": f"parity-1234567890-{sys.argv[2]}", "status": "SUCCESS",
+row = {"run_id": "{parity}", "status": "SUCCESS",
        "detail": json.dumps({"image_digest": "europe-west1-docker.pkg.dev/test/repo/image@sha256:current",
                              "query_hash": reference_query_hash(),
                              "reference_commit": REFERENCE_COMMIT, "api_version": PARITY_API_VERSION,
@@ -2657,13 +2582,11 @@ PYPARITY
   PATH="$TMP/bin:$PATH" FAKE_GCLOUD_LOG="$TMP/$label-gcloud.log" \
   FAKE_BQ_LOG="$TMP/$label-bq.log" FAKE_BQ_SEQUENCE="$TMP/$label-parity.jsonl" \
   FAKE_BQ_COUNT_FILE="$TMP/$label-parity-count" PLAN=0 ROOT="$root" \
-  PROJECT=test-pmax-project DATASET_OPS=pmax_ops CONFIG_LOCAL="$TMP/config.yaml" \
+  PROJECT=test-pmax-project DATASET_OPS=pmax_ops CONFIG_LOCAL="$TMP/config.yaml" RUN_DAY=2026-08-20 \
   CONFIG_URI=gs://test-config-bucket/config.yaml CREDENTIAL_FILE="$TMP/credential.yaml" \
   ACCOUNTS_CSV=1234567890 RUN_DAY="$day" PMAX_PARITY_DATE="$day" \
-  PMAX_PARITY_LOCAL_CONFIRMED=1 OPERATOR_IDENTITY=operator@example.test \
-  RUN_RECORD_PRESERVED="$preserved" \
   IMAGE_REF=europe-west1-docker.pkg.dev/test/repo/image@sha256:current \
-  run_phase "$PHASES/80-parity.sh" plain none capture none none
+  run_phase "$PHASES/80-parity.sh" plain none capture none
 }
 
 phase70_post_review_retry_case() {
@@ -2687,9 +2610,10 @@ Path(sys.argv[2]).write_text(json.dumps([row]) + "\n")
 PYROWS
   run_first_run_case 0 "$TMP/post-review-seed.jsonl" 1 post-review-seed \
     2026-06-01 2026-08-20 "$root"
-  phase70_retry_parity post-review-seed "$root" 2026-08-20 0 >"$TMP/post-review-seed-parity.out"
+  phase70_retry_parity post-review-seed "$root" 2026-08-20 >"$TMP/post-review-seed-parity.out"
   cp "$first" "$original"
-  # Phase 85 has validated the original signature, but 95 has not completed.
+  # Phase 85 took a review of the original run, but 95 has not completed. Each
+  # later launch records the run and the parity it made itself.
   uv run python -c 'import json, sys; print(json.dumps({"validated": True, "run_id": json.load(open(sys.argv[1]))["run_id"]}))' \
     "$first" >"$records/signed-review-validation-sha256-current.json"
   for phase in 88 90 completed; do
@@ -2697,29 +2621,23 @@ PYROWS
     [[ "$phase" != 90 ]] || day=2026-08-22
     if [[ "$phase" == completed ]]; then
       day=2026-08-23; continued=0
-      # Isolate release of the first-run binding from an independently pending
-      # upgrade review record, which has its own preservation rule.
-      rm -f "$records/upgrade-rebuild-evidence-sha256-current.json"
     fi
     run_first_run_case 1 "$TMP/post-review-retry.jsonl" 1 "post-review-$phase" \
       2026-06-01 "$day" "$root" "" 3 "" "" window "$TMP/config.yaml" "$continued"
-    cmp "$first" "$original" || fail "post-review retry overwrote original first-run identity"
-    if [[ "$continued" == 1 ]]; then
-      [[ "$(<"$TMP/post-review-$phase-preserved")" == 1 ]] || \
-        fail "retry after phase $phase lost first-deploy parity preservation after validation"
-    fi
-    phase70_retry_parity "post-review-$phase" "$root" "$day" \
-      "$(<"$TMP/post-review-$phase-preserved")" >"$TMP/post-review-$phase-parity.out"
-    uv run python - "$parity" "$day" "$continued" <<'PYIDENTITY'
+    cmp "$first" "$original" || fail "an upgrade rebuild overwrote the first install's record"
+    phase70_retry_parity "post-review-$phase" "$root" "$day" >"$TMP/post-review-$phase-parity.out"
+    uv run python - "$records/upgrade-rebuild-evidence-sha256-current.json" "$parity" "$day" <<'PYIDENTITY'
 import json
+import re
 import sys
 from pathlib import Path
-record = json.loads(Path(sys.argv[1]).read_text())
-expected = "2026-08-20" if sys.argv[3] == "1" else sys.argv[2]
-assert record["date"] == expected, record
-assert record["parity_run_id"] == f"parity-1234567890-{expected}", record
+run, parity = (json.loads(Path(path).read_text()) for path in sys.argv[1:3])
+day = sys.argv[3]
+assert re.fullmatch(f"rebuild-{day}-20260820-080000000034-p70-[0-9a-f]{{16}}", run["run_id"]), run
+assert parity["date"] == day, parity
+assert re.fullmatch(f"parity-1234567890-{day}-p80-[0-9a-f]{{16}}", parity["parity_run_id"]), parity
 PYIDENTITY
-    echo "PASS: phase70 post-review retry after $phase"
+    echo "PASS: phase70 launch after a review that stopped at $phase"
   done
 }
 
@@ -2910,7 +2828,7 @@ for scenario in post-review-retry bq-cells incremental-plan labels cap changed-s
 done
 
 # The history rebuild can outlive one ladder invocation. Adopt it before any
-# new upgrade rebuild or run, then preserve its pass-1 signing identity.
+# new upgrade rebuild or run.
 history_root="$TMP/history-adopt-root"
 history_execution="$history_root/deployments/test-pmax-project/first-run-execution-history-sha256-current.json"
 mkdir -p "$(dirname "$history_execution")"
@@ -2950,11 +2868,10 @@ sed 's/rebuild-u11/rebuild-pass2/g; s/run-u11/run-pass2/g' \
   "$TMP/u11-upgrade.jsonl" >"$TMP/incremental-pass2.jsonl"
 run_first_run_case 1 "$TMP/incremental-pass2.jsonl" 2 incremental-pass2 \
   2026-06-01 2026-08-20 "$TMP/u11-upgrade-root" "" 3 "" "" incremental
-cmp "$TMP/incremental-pass1.json" "$incremental_record" || \
-  fail "incremental repeat overwrote its unvalidated pass-1 rebuild identity"
-[[ "$(<"$TMP/incremental-pass2-preserved")" == 1 ]] || \
-  fail "incremental repeat did not preserve the parity binding"
-echo "PASS: history adoption and incremental pass-1 identity"
+if cmp -s "$TMP/incremental-pass1.json" "$incremental_record"; then
+  fail "the second incremental launch kept the rebuild record of the first"
+fi
+echo "PASS: history adoption and the second incremental launch's own rebuild record"
 
 cat >"$TMP/run-sequence.jsonl" <<'JSON'
 [{"run_id":"run-{day}-20260820-080000000013-{tag}","status":"SUCCESS","credential_fingerprint":"abc123def456","pending_after":"0","report_uri":"gs://test-report-bucket/reports/test-pmax-project/run-2.md","image_digest":"europe-west1-docker.pkg.dev/test/repo/image@sha256:current","mode":"run","started_at":"2026-08-20 08:05:00","finished_at":"2026-08-20 08:09:00"}]
@@ -3197,8 +3114,6 @@ fi
 
 run_first_run_case 1 "$TMP/upgrade-sequence.jsonl" 3 upgrade \
   2026-06-01 2026-08-20 "$shared_record_root"
-[[ "$(<"$TMP/upgrade-preserved")" == 1 ]] || \
-  fail "upgrade retry did not preserve first-run parity binding"
 assert_contains "$TMP/upgrade-gcloud.log" "--args=rebuild,--as-of,2026-08-20,--target-dataset,pmax_marts"
 if grep -Fq -- 'PMAX_LEASE_MODE=first_run' \
   "$TMP/upgrade-gcloud.log"; then
@@ -3218,15 +3133,14 @@ assert_contains "$TMP/upgrade-bq.log" \
   "started.event_ts >= TIMESTAMP_SUB(TIMESTAMP(@started_at), INTERVAL 1 HOUR)"
 assert_contains "$TMP/upgrade-bq.log" \
   "--parameter=started_at:TIMESTAMP:"
-cp "$upgrade_record" "$TMP/upgrade-evidence.before-rerun.json"
 
 cat >"$TMP/upgrade-rerun-sequence.jsonl" <<'JSON'
 [{"run_id":"rebuild-{day}-20260820-080000000020-{tag}","status":"SUCCESS","credential_fingerprint":"abc123def456","pending_after":"0","report_uri":"gs://test-report-bucket/reports/test-pmax-project/rebuild-2.md","image_digest":"europe-west1-docker.pkg.dev/test/repo/image@sha256:current","publish_status":"SUCCESS","mode":"rebuild","started_at":"2026-08-20 10:00:00","finished_at":"2026-08-20 10:04:00"}]
 JSON
 run_first_run_case 1 "$TMP/upgrade-rerun-sequence.jsonl" 3 upgrade-rerun \
   2026-06-01 2026-08-20 "$shared_record_root"
-cmp "$TMP/upgrade-evidence.before-rerun.json" "$upgrade_record" || \
-  fail "same-digest upgrade rerun overwrote unvalidated evidence"
+grep -Eq '"run_id": "rebuild-2026-08-20-20260820-080000000020-p70-[0-9a-f]{16}"' "$upgrade_record" || \
+  fail "a later launch of the same image did not record the rebuild it made"
 
 cat >"$TMP/failed-sequence.jsonl" <<'JSON'
 [{"run_id":"run-{day}-20260820-080000000021-{tag}","status":"FAILED","credential_fingerprint":"abc123def456","pending_after":"0"}]
@@ -3390,62 +3304,8 @@ if grep -Fq 'run jobs execute ' "$TMP/untagged-gcloud.log"; then
 fi
 echo "PASS: phase70 settles an execution without a run tag"
 
-# Phase 85 builds its expected review from the record of the tagged run: the
-# same seven fields, the run id ending with the tag, and a signed file with an
-# added field is still refused.
-review_root="$TMP/review-tag-root"
-run_first_run_case 0 "$TMP/run-sequence.jsonl" 1 review-tag 2026-06-01 2026-08-20 "$review_root"
-phase70_retry_parity review-tag "$review_root" 2026-08-20 0 >"$TMP/review-tag-parity.out"
-review_records="$review_root/deployments/test-pmax-project"
-review_run_id="$(uv run python -c 'import json, sys; print(json.load(open(sys.argv[1]))["run_id"])' \
-  "$review_records/first-run-evidence-sha256-current.json")"
-[[ "$review_run_id" =~ ^run-2026-08-20-20260820-080000000013-p70-[0-9a-f]{16}$ ]] || fail "the reviewed run id does not end with its tag: $review_run_id"
-review_signed_case() {
-  local label="$1" extra="${2:-}"
-  mkdir -p "$TMP/$label-work"
-  uv run python - "$TMP/$label.yaml" "$review_run_id" "$extra" <<'PYSIGN'
-import sys
-from datetime import datetime, timezone
-from pathlib import Path
-import yaml
-path, run_id, extra = sys.argv[1:]
-review = {"run_id": run_id,
-          "image_digest": "europe-west1-docker.pkg.dev/test/repo/image@sha256:current",
-          "report_uri": "gs://test-report-bucket/reports/test-pmax-project/run-2.md",
-          "parity_run_id": "parity-1234567890-2026-08-20", "reviewer": "operator@example.test",
-          "reviewed_at": datetime.now(timezone.utc).isoformat(), "decision": "GO"}
-if extra:
-    review[extra] = "added"
-Path(path).write_text(yaml.safe_dump(review))
-PYSIGN
-  PATH="$TMP/bin:$PATH" FAKE_BQ_LOG="$TMP/$label-bq.log" \
-  FAKE_BQ_RESPONSE='[{"report_uri":"gs://test-report-bucket/reports/test-pmax-project/run-2.md","status":"SUCCESS","mode":"run","image_digest":"europe-west1-docker.pkg.dev/test/repo/image@sha256:current"}]' \
-  PLAN=0 ROOT="$review_root" WORK_DIR="$TMP/$label-work" PROJECT=test-pmax-project DATASET_OPS=pmax_ops \
-  IMAGE_REF=europe-west1-docker.pkg.dev/test/repo/image@sha256:current \
-  OPERATOR_IDENTITY=operator@example.test PMAX_SIGNED_REVIEW="$TMP/$label.yaml" \
-  run_phase "$PHASES/85-review.sh" deploy none none none </dev/null
-}
-review_signed_case review-tag-signed >"$TMP/review-tag-signed.out" 2>&1 || \
-  fail "phase 85 refused the signed review of a tagged run: $(cat "$TMP/review-tag-signed.out")"
-uv run python - "$TMP/review-tag-signed.out" "$review_run_id" <<'PYFIELDS'
-import sys
-from pathlib import Path
-lines = [line for line in Path(sys.argv[1]).read_text().splitlines() if line.startswith("review expected ")]
-fields = [line.removeprefix("review expected ").split(":", 1)[0] for line in lines]
-assert fields == ["run_id", "image_digest", "report_uri", "parity_run_id", "reviewer", "reviewed_at", "decision"], fields
-assert lines[0] == "review expected run_id: " + sys.argv[2], lines[0]
-PYFIELDS
-assert_contains "$TMP/review-tag-signed-bq.log" "--parameter=run_id::$review_run_id"
-assert_contains "$review_records/signed-review-validation-sha256-current.json" "\"run_id\": \"$review_run_id\""
-if review_signed_case review-tag-extra run_tag >"$TMP/review-tag-extra.out" 2>&1; then
-  fail "phase 85 accepted a signed review with an added field"
-fi
-assert_contains "$TMP/review-tag-extra.out" "signed review YAML has unexpected fields: run_tag"
-echo "PASS: phase 85 reviews a tagged run with the same seven fields"
-
-
-# The drill of a first install: the proof of an upgrade's population run after
-# it returns at once (its cases are in deploy/tests/test_deploy_plan.sh).
+# The drill of a first install. The check of its winner, which follows it, only
+# logs its call here: its cases are in deploy/tests/test_deploy_plan.sh.
 run_lease_case() {
   local response="$1"
   local label="$2"
@@ -3453,8 +3313,10 @@ run_lease_case() {
   local execution_max_polls="${4:-5}"
   : >"$TMP/$label-gcloud.log"
   : >"$TMP/$label-bq.log"
+  : >"$TMP/$label-published.log"
   : >"$TMP/$label-execution-name-count"
   : >"$TMP/$label-execution-status-count"
+  mkdir -p "$TMP/$label-work"
   printf '%s\n' pmax-pack-daily-owner pmax-pack-daily-contender \
     >"$TMP/$label-execution-names"
   printf '2026-08-20T08:04:00Z\t1\t0\n%.0s' {1..2} \
@@ -3468,8 +3330,10 @@ run_lease_case() {
   FAKE_EXECUTION_STATUS_SEQUENCE="$TMP/$label-execution-statuses" \
   FAKE_EXECUTION_STATUS_COUNT_FILE="$TMP/$label-execution-status-count" \
   FAKE_DESCRIBE_FAIL_CALLS="$describe_fail_calls" \
+  FAKE_PUBLISHED_RUN_LOG="$TMP/$label-published.log" \
   PLAN=0 PROJECT=test-pmax-project REGION=europe-west1 DATASET_OPS=pmax_ops \
-  UPGRADE=0 ANCHOR_REHEARSAL_REQUIRED=0 \
+  UPGRADE=0 ANCHOR_REHEARSAL_REQUIRED=0 WORK_DIR="$TMP/$label-work" CONFIG_LOCAL="$TMP/config.yaml" \
+  RUN_DAY=2026-08-20 IMAGE_REF="example.com/pmax-pack@sha256:$(printf "c%.0s" {1..64})" \
   PMAX_LEASE_DRILL_PAUSE_SECONDS=0 PMAX_EXECUTION_POLL_SECONDS=0 \
   PMAX_EXECUTION_MAX_POLLS="$execution_max_polls" \
   run_phase "$PHASES/75-lease-drill.sh" deploy execute capture none
@@ -3509,6 +3373,9 @@ run_lease_case \
   lease-good >"$TMP/lease-good.out"
 [[ "$(grep -Fc 'run jobs execute pmax-pack-daily' "$TMP/lease-good-gcloud.log")" -eq 2 ]] || \
   fail "lease drill did not launch exactly two executions"
+[[ "$(grep -Fc 'release_proof.py published-run ' "$TMP/lease-good-published.log")" -eq 1 && \
+   ! -s "$TMP/lease-failed-owner-published.log" ]] || \
+  fail "the winner is checked once, after a drill with one SUCCESS and one SKIPPED run"
 [[ "$(grep -Fc 'run jobs executions describe' "$TMP/lease-good-gcloud.log")" -eq 2 ]] || \
   fail "lease drill did not wait for both executions"
 if grep -Fq -- 'PMAX_LEASE_MODE=first_run' \

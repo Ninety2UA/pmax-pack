@@ -122,5 +122,5 @@ fi
 
 release_proof_after_lease_drill
 
-# Pass 1: positive control only, with no durable probe evidence.
+# Positive control only, with no durable probe evidence.
 looker_probes precheck

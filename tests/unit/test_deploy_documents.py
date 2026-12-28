@@ -21,8 +21,7 @@ REVIEWED_GO_NO_GO_SOURCES = {'Step 0 operator role / UTC time / rollback pair': 
                                                     'in `rollback-anchor.txt`, written at step 0 '
                                                     'with `anchor_source_commit`; image-only '
                                                     'readback below, no principal addresses',
- 'CLI and ADC same-operator check before each pass': 'Identity recipe below: match/mismatch only, '
-                                                     'user ADC, impersonation unset',
+ 'CLI and ADC same-operator check before each launch': 'Identity recipe below: match/mismatch only, user ADC, impersonation unset',
  'Paused state and settled executions': '`gcloud scheduler jobs describe pmax-pack-daily '
                                         '--project="$PROJECT" --location="$REGION" '
                                         "--format='value(state)'`; `gcloud run jobs executions "
@@ -44,63 +43,14 @@ REVIEWED_GO_NO_GO_SOURCES = {'Step 0 operator role / UTC time / rollback pair': 
                                                                    "below; verify every editor's "
                                                                    'organization privately, never '
                                                                    'paste addresses',
- 'Raw loss planning value / pass-2 accepted value: click days / rows / bytes / boundary-day rows': 'Repeat '
-                                                                                                   'migration '
-                                                                                                   'Q1 '
-                                                                                                   'on '
-                                                                                                   'pass-2 '
-                                                                                                   'ALTER_DAY '
-                                                                                                   'before '
-                                                                                                   'phase '
-                                                                                                   '89, '
-                                                                                                   'joined '
-                                                                                                   'to '
-                                                                                                   'the '
-                                                                                                   'derived '
-                                                                                                   'ALTER '
-                                                                                                   'list; '
-                                                                                                   're-accept '
-                                                                                                   'after '
-                                                                                                   'any '
-                                                                                                   'day '
-                                                                                                   'change',
- 'Mart loss planning value / pass-2 accepted value: click days / rows / bytes / boundary-day rows': 'Repeat '
-                                                                                                    'migration '
-                                                                                                    'Q1 '
-                                                                                                    'on '
-                                                                                                    'pass-2 '
-                                                                                                    'ALTER_DAY '
-                                                                                                    'before '
-                                                                                                    'phase '
-                                                                                                    '89; '
-                                                                                                    'keep '
-                                                                                                    'both '
-                                                                                                    'planning '
-                                                                                                    'and '
-                                                                                                    'accepted '
-                                                                                                    'values',
+ 'Raw loss planning value / accepted value: click days / rows / bytes / boundary-day rows': "Repeat migration Q1 on the launch's UTC day (ALTER_DAY) at the stop of phase 85, joined to the list the stop shows; a launch on another day is accepted anew",
+ 'Mart loss planning value / accepted value: click days / rows / bytes / boundary-day rows': "Repeat migration Q1 on the launch's UTC day at the stop of phase 85; keep both planning and accepted values",
  'Raw and marts max_time_travel_hours / planned deadline': 'Migration Q2 and metadata recipe '
                                                            'below: recorded hours and '
                                                            'metadata/default provenance for both '
                                                            'datasets; planned ALTER time plus '
                                                            'smaller recorded hours',
- 'Every ALTER table: minimum day / row count / additive sums, planning and pass-2 affected range': 'Repeat '
-                                                                                                   'migration '
-                                                                                                   'Q4 '
-                                                                                                   'on '
-                                                                                                   'pass-2 '
-                                                                                                   'ALTER_DAY '
-                                                                                                   'immediately '
-                                                                                                   'before '
-                                                                                                   'launch; '
-                                                                                                   'enumerate '
-                                                                                                   'actual '
-                                                                                                   'additive '
-                                                                                                   'columns '
-                                                                                                   'and '
-                                                                                                   'bind '
-                                                                                                   'accepted '
-                                                                                                   'cutoff',
+ 'Every ALTER table: minimum day / row count / additive sums, planning and accepted affected range': "Repeat migration Q4 on the launch's UTC day; enumerate actual additive columns and bind accepted cutoff",
  'Live option map all NULL / live dataset defaults unset': 'Migration Q3 plus Q2 on '
                                                            'raw/marts/ops/reporting; missing row '
                                                            'means NULL only after confirming table '
@@ -112,7 +62,7 @@ REVIEWED_GO_NO_GO_SOURCES = {'Step 0 operator role / UTC time / rollback pair': 
                                                                         'actual Data Access '
                                                                         'log-bucket coverage, 30 '
                                                                         'days by default',
- 'Observation triples: pass 1 preserved / pass 2 active': 'Separate regular files: immutable `observation-before-<digest>-<generation>-pass1.json`, preserved `observation-before-<digest>-<generation>-pass2.json`, and mutable `observation-before.json`; record preserved pass 1 and active pass 2 in `observation-gate-<digest>.json` beside the after reading',
+ 'Observation triples: first preserved / active': 'Separate regular files: immutable `observation-before-<digest>-<generation>-pass1.json` and mutable `observation-before.json`; record the preserved first reading and the active reading in `observation-gate-<digest>.json` beside the after reading',
  'Phase 40 Looker account / agents / editor actAs / iamcredentials enabled': 'IAM readback '
                                                                              'summaries below, '
                                                                              'compared with '
@@ -121,26 +71,14 @@ REVIEWED_GO_NO_GO_SOURCES = {'Step 0 operator role / UTC time / rollback pair': 
                                                                              'counts, roles and '
                                                                              'config generation '
                                                                              'only',
- 'Conditional operator Token Creator binding count / expiry reuse / stale binding removal': 'Count-only '
-                                                                                            'IAM '
-                                                                                            'summary '
-                                                                                            'and '
-                                                                                            'phase-40 '
-                                                                                            'evidence; '
-                                                                                            'same '
-                                                                                            'PMAX_LOOKER_PROBE_EXPIRES_AT '
-                                                                                            'on '
-                                                                                            'both '
-                                                                                            'passes',
+ 'Conditional operator Token Creator binding count / expiry reuse / stale binding removal': 'Count-only IAM summary and phase-40 evidence; same PMAX_LOOKER_PROBE_EXPIRES_AT on a repeated launch',
  'Phase 75 Looker positive pre-check green': 'Inside phase 75 after its two executions; operator '
                                              'identity through the time-bound grant; a refusal '
                                              'stops phase 75',
- 'Optional twin column drop-and-re-add probe': 'Advisory one-column probe on one disposable twin '
-                                               'table before pass 2, recorded if run',
+ 'Optional twin column drop-and-re-add probe': 'Advisory one-column probe on one disposable twin table before the launch, recorded if run',
  'Labels on datasets / both buckets / Job': 'Phase-80 `resource_labels` in parity evidence: app, '
                                             'env and other_label_count',
- 'Phase-70 run / parity run / one signature': 'Bound digest-keyed evidence and operator-authored '
-                                              'review; report and parity verified at 85',
+ 'Published run / phase-70 run / parity run / one signature': '`launches/<start>/`: the stop as shown, both operator files and the validation; digest-keyed evidence of phases 70, 75 and 80',
  'Phase-88 twin/anchor rehearsal / probes corroborated': '`rehearsal-evidence-<digest>.json` with '
                                                          '`anchor_rebuild_passed`, '
                                                          '`anchor_hard_failures` 0, '
@@ -150,16 +88,9 @@ REVIEWED_GO_NO_GO_SOURCES = {'Step 0 operator role / UTC time / rollback pair': 
                                                          '`image_ref`, route per dataset, all '
                                                          'audit slots filled; execute its recorded '
                                                          'command with `--freshness`',
- 'Phase-89 original_inventory / pass-2 confirmed value / actual deadline': 'First ALTER timestamp '
-                                                                           'plus smaller recorded '
-                                                                           'raw/marts hours and '
-                                                                           'metadata/default '
-                                                                           'provenance; compare '
-                                                                           'retention-<digest>.json '
-                                                                           'and retain the earlier '
-                                                                           'verified deadline',
- 'Phase-90 failure notification / SKIPPED silence': '`alert-proof-<digest>.json`, `alert-submission-<digest>.json` and `lease-drill-evidence-<digest>-pass1.json` all validated against the active ladder generation, with execution and timestamp provenance matched; operator verified this generation\'s pass-2 email and pass-1 SKIPPED silence before TTY yes or before setting both flags and listing 95 on re-entry',
- 'Phase-95 observation triple after / resume': '`observation-after.json`, `observation-gate-<digest>.json` with preserved pass 1, active pass 2 and after readings, signed review, valid alert proof, and `resume-evidence-<digest>.json` bound to the active ladder generation',
+ 'Phase-89 original_inventory / confirmed value / actual deadline': 'First ALTER timestamp plus smaller recorded raw/marts hours and metadata/default provenance; compare retention-<digest>.json and retain the earlier verified deadline',
+ 'Phase-90 failure notification / SKIPPED silence': "`alert-proof-<digest>.json`, `alert-submission-<digest>.json` and `lease-drill-evidence-<digest>-pass1.json` all of this launch, with execution and timestamp provenance matched; the operator's word about this launch's failed-job email and the silence for its SKIPPED execution, in `alert-confirmation.txt` or at phase 95's prompt",
+ 'Phase-95 observation triple after / resume': '`observation-after.json`, `observation-gate-<digest>.json` with the preserved first, the active and the after reading, signed review, valid alert proof, and `resume-evidence-<digest>.json` bound to the active ladder generation',
  'Immediate reporting reconciliation / eight views absent / six columns present': 'Migration '
                                                                                   'labelled and '
                                                                                   'capped '
@@ -538,7 +469,7 @@ class MigrationDocumentTests(unittest.TestCase):
                      "`v_asset_performance.asset_primary_status_reasons` (ARRAY<STRING>) becomes `pmax_reporting.asset_performance.asset_primary_status_reasons_text` (STRING joined with ', '), so UNNEST filters become string matches.")
         for path in ('AGENTS.md', 'RUNBOOK.md'):
             doc = self.document(path, private=True)
-            for needle in ('Never run `--apply` by hand', 'never author `PMAX_RETENTION_CONFIRMED`',
+            for needle in ('Never run `--apply` by hand',
                            '`--phase-88-record`', '`PMAX_IMAGE_DIGEST`',
                            # No executed test can stop an agent from passing
                            # this flag; the written boundary is the control.
@@ -546,15 +477,29 @@ class MigrationDocumentTests(unittest.TestCase):
                            'reporting-date rollback; on an older-as-of refusal, stop and report.'):
                 self.pin('agent_boundary.' + needle, doc, needle)
 
-    def test_signed_review_is_operator_authored(self):
-        # A script cannot tell a review file typed by the operator from one an
-        # agent wrote, so these sentences are the only control.
+    def test_the_operator_approves_and_only_his_session_writes_the_files(self):
+        # A script cannot tell who wrote an operator file, or after which words,
+        # so these sentences are the only control: the approval is the
+        # operator's, for the stop shown, and the session he is typing into
+        # writes the files after it. Nobody else ever does.
         book = self.document('RUNBOOK.md', private=True)
-        self.pin('signed_review.runbook', book,
-                 'authors it personally; agents and automation may never create or supply it.')
         agents = self.document('AGENTS.md', private=True)
-        self.pin('signed_review.agents', agents,
-                 '`PMAX_SIGNED_REVIEW` is operator-authored; agents and automation may never create or supply it.')
+        self.pin('approval.runbook.who', book, 'Dominik approves an upgrade in the chat, once for each stop he was shown.')
+        self.pin('approval.agents.who', agents, 'Dominik approves in the chat, once for each stop he was shown')
+        for name, doc in (('runbook', book), ('agents', agents)):
+            self.pin(f'approval.{name}.start_is_no_yes', doc, 'and his go to start is not his yes')
+            self.pin(f'approval.{name}.repeated', doc, 'a repeated launch or other values need a new one')
+            self.pin(f'approval.{name}.email', doc, 'writes the alert confirmation only once he has said which email came.')
+        self.pin('approval.runbook.never', book,
+                 'A subagent, a delegate, a scheduled run or any session working without him never creates, edits or '
+                 'moves these files. The ladder writes neither.')
+        self.pin('approval.agents.after_yes', agents,
+                 'Only after his yes to that stop it writes the signed review.')
+        self.pin('approval.agents.never', agents,
+                 'A subagent, a delegate, a scheduled run or any session working without him never creates, edits or '
+                 'moves these files and never sets `PMAX_RETENTION_CONFIRMED`.')
+        # The public page keeps the general rule.
+        self.pin('approval.install', self.document('docs/install.md'), 'Only the operator signs, after reading the stop.')
 
     def test_v220_rollback_stands_on_its_own_and_matches_the_runbook(self):
         # The migration page is public and the RUNBOOK is not exported, so
@@ -740,7 +685,7 @@ class MigrationDocumentTests(unittest.TestCase):
         self.pin('observation.raw_metadata', recovery, 'Record its actual time-travel hours and `time_travel_hours_source` from the metadata recipe above, plus the pre-incident UTC timestamp, in observation-recovery evidence before the read.')
         self.pin('observation.ops_only_ops', recovery, 'The ops time-travel window applies only to tables stored in ops, never to `raw_observations`.')
         record = self.scope(doc, '### v2.1.0 reference Go/No-Go (pending)')
-        self.pin('observation.preserve_pass1', record, 'record preserved pass 1 and active pass 2 in `observation-gate-<digest>.json` beside the after reading')
+        self.pin('observation.preserve_first', record, 'record the preserved first reading and the active reading in `observation-gate-<digest>.json` beside the after reading')
 
     def test_incremental_cost_and_config_edges(self):
         doc = self.document('docs/migrations/v2.1.0.md')
@@ -766,9 +711,9 @@ class MigrationDocumentTests(unittest.TestCase):
         record = self.scope(doc, '### v2.1.0 reference Go/No-Go (pending)')
         self.pin('record.fixed_ruling', record, 'operator ruling is `storage: window`')
         self.pin('record.probe_expiry', record, 'PMAX_LOOKER_PROBE_EXPIRES_AT')
-        self.pin('record.sources', record, 'Repeat migration Q1 on pass-2 ALTER_DAY before phase 89, joined to the derived ALTER list; re-accept after any day change')
+        self.pin('record.sources', record, "Repeat migration Q1 on the launch's UTC day (ALTER_DAY) at the stop of phase 85, joined to the list the stop shows; a launch on another day is accepted anew")
         self.pin('record.metadata', record, "Migration Q2 and metadata recipe below: recorded hours and metadata/default provenance for both datasets; planned ALTER time plus smaller recorded hours")
-        self.pin('record.additive', record, 'Repeat migration Q4 on pass-2 ALTER_DAY immediately before launch; enumerate actual additive columns and bind accepted cutoff')
+        self.pin('record.additive', record, "Repeat migration Q4 on the launch's UTC day; enumerate actual additive columns and bind accepted cutoff")
         self.pin('record.saved_config', record, 'config-pre-v2.1.0.generation.txt')
         lines = record.splitlines()
         start = next((i for i, line in enumerate(lines) if line.startswith('| Stage / record field | Value |')), None)
@@ -801,25 +746,27 @@ class MigrationDocumentTests(unittest.TestCase):
                  'Ladder-written records such as `deployment.yaml` and '
                  '`retention_operator_account` can carry principal addresses and are private '
                  'by contract; do not copy those addresses into operator-written evidence.')
-        self.pin('private.listed_95_requires_proof', doc,
-                 'Whenever `95-resume` is listed, phase 00 requires valid existing proof and both flags, '
-                 'on a TTY as well as off one. Setting either flag before proof exists refuses.')
-        self.pin('private.flags_after_proof', doc,
-                 'For the pass-2 run that first produces proof for the active ladder generation, leave both alert flags unset and leave `95-resume` out of that list, even if the same image digest has proof from an older generation.')
+        self.pin('private.proof_only', doc,
+                 'Off a TTY, `89-retention` and `95-resume` both belong in `PMAX_CONFIRMED_PHASES`: with one of them '
+                 'missing the launch makes every proof, shows its stop and ends there (a proof-only launch): neither the retention '
+                 'apply nor the resume runs.')
+        self.pin('private.no_flag_in_the_environment', doc,
+                 '`PMAX_SIGNED_REVIEW`, `PMAX_ALERT_CONFIRMED` and `PMAX_SKIPPED_ALERT_SILENT` in the environment are '
+                 'refused before any phase.')
         self.pin('private.generation_bound_alert_records', doc,
                  'The current `alert-proof-<digest>.json`, `alert-submission-<digest>.json` and `lease-drill-evidence-<digest>-pass1.json` each carry a `generation` field.')
         self.pin('private.explicit_ref_wins', doc,
-                 'An explicit `PMAX_IMAGE_REF` always wins over a build on unsigned and signed invocations: '
+                 'An explicit `PMAX_IMAGE_REF` always wins over a build: '
                  'phase 50 uses that reference without a build, and on a first install without an '
                  'age/source-commit check')
         self.pin('private.upgrade_image_built_here', doc,
-                 'On an upgrade, phase 50 deploys an image it does not build (a named one, a signed '
-                 "continuation's or an unfinished generation's) only when `image-build-<digest>.json`, which "
+                 'On an upgrade, phase 50 deploys an image it does not build (a named one or an unfinished '
+                 "generation's) only when `image-build-<digest>.json`, which "
                  "phase 50 writes after each of its own builds, names that image and this checkout's product "
                  'tree; otherwise it stops before the deploy.')
-        self.pin('pass1.private_digest_source', record,
-                 "from `deployment.yaml`'s `image:` field written by phase 65 or the "
-                 "`PMAX_IMAGE_DIGEST=` value in phase 80's printed LOCAL line, for the signed pass.")
+        self.pin('image.private_digest_source', record,
+                 "from `deployment.yaml`'s `image:` field written by phase 65 or from phase 85's printed "
+                 "`review expected image_digest` line.")
         metadata = self.scope(doc, '### Config save and observation recipes')
         self.pin('metadata.private_default', metadata,
                  'If a successful dataset metadata response omits `maxTimeTravelHours`, '
@@ -1047,12 +994,15 @@ class MigrationDocumentTests(unittest.TestCase):
 OPERATOR_FACT_PINS = (
     ('RUNBOOK.md', 'previous-image.txt'),
     ('RUNBOOK.md', 'No `docker build`, `gcloud builds submit`'),
-    ('RUNBOOK.md', 'For phase 80, run the `LOCAL` command printed by the live phase'),
+    ('RUNBOOK.md', 'Only the SUCCESS ledger row of that exact run counts'),
+    ('RUNBOOK.md', '`phase 80 stopped: the parity run <id> did not pass`'),
     ('RUNBOOK.md', '`sha256:PLAN_DIGEST` placeholder'),
-    ('RUNBOOK.md', '`image_digest mismatch` refusal'),
     ('RUNBOOK.md', 'signed-review-validation-<digest>.json'),
-    ('RUNBOOK.md', 'reviewed_at predates phase 70'),
-    ('RUNBOOK.md', 'PMAX_IMAGE_REF=<printed-recorded-image-digest>'),
+    ('RUNBOOK.md', '`signed-review.yaml`'),
+    ('RUNBOOK.md', '`alert-confirmation.txt`'),
+    ('RUNBOOK.md', 'deployments/<project>/operator/'),
+    ('RUNBOOK.md', '`PMAX_OPERATOR_WAIT_MINUTES` (240)'),
+    ('RUNBOOK.md', '`retention: changes outside original inventory: <tables>`'),
     ('RUNBOOK.md', 'First invocation: leave PMAX_PARITY_LOCAL_CONFIRMED and PMAX_SIGNED_REVIEW unset'),
     ('RUNBOOK.md', 'Re-run with both PMAX_PARITY_LOCAL_CONFIRMED and PMAX_SIGNED_REVIEW set'),
     ('RUNBOOK.md', 'PMAX_MIGRATION_REVIEWED=1 \\'),
@@ -1060,6 +1010,19 @@ OPERATOR_FACT_PINS = (
     ('RUNBOOK.md', 'PMAX_SIGNED_REVIEW="$SIGNED_REVIEW" \\'),
     ('RUNBOOK.md', 'PMAX_ALERT_CONFIRMED=1 \\'),
     ('RUNBOOK.md', 'PMAX_SKIPPED_ALERT_SILENT=1 \\'),
+    ('RUNBOOK.md', '`another launch is working on deployments/<project>`'),
+    ('RUNBOOK.md', '`deployments/<project>/launch.lock is a link`'),
+    ('RUNBOOK.md', '`the active gcloud account is not the operator this launch started with`'),
+    ('RUNBOOK.md', '`the gcloud login of the operator gives no token`'),
+    ('RUNBOOK.md', "`the application default credentials are not the operator's`"),
+    ('RUNBOOK.md', '`the Job is not as phase 50 left it`'),
+    ('RUNBOOK.md', '`the config object has another generation than phase 65 recorded`'),
+    ('RUNBOOK.md', '`the Scheduler job is not as phase 60 left it`'),
+    ('RUNBOOK.md', '`the failed-job alert policy is not as phase 90 left it`'),
+    ('RUNBOOK.md', '`the product folder at HEAD is not the one this launch started from`'),
+    ('RUNBOOK.md', '`files of the product folder changed since this launch started`'),
+    ('RUNBOOK.md', '`the change list is not the one that was shown, or its recovery window is not; nothing was changed`'),
+    ('RUNBOOK.md', '`the retention is not as phase 89 left it`'),
     ('docs/operations.md', 'sets `PMAX_IMAGE_REF` to the prior digest'),
 )
 PRIVATE_DOCUMENTS = {'RUNBOOK.md', 'AGENTS.md'}
@@ -1073,6 +1036,20 @@ class OperatorFactPinTests(unittest.TestCase):
                 if path in PRIVATE_DOCUMENTS and not target.exists() and not (root / 'deployments').is_dir():
                     self.skipTest('private document absent from public export')
                 self.assertIn(needle, target.read_text(), f'{path} lost an operator fact')
+
+    def test_the_stop_messages_the_runbook_quotes_are_the_ladders(self):
+        source = '\n'.join(path.read_text() for folder in ('deploy/lib', 'deploy/phases', 'src/pmax_pack')
+                           for path in sorted((root / folder).iterdir()) if path.suffix in ('.py', '.sh'))
+        source += (root / 'deploy/deploy.sh').read_text()
+        pins = [needle for _path, needle in OPERATOR_FACT_PINS]
+        quoted = [needle.strip('`') for needle in pins[pins.index('`another launch is working on deployments/<project>`'):
+                                                       pins.index('sets `PMAX_IMAGE_REF` to the prior digest')]]
+        self.assertEqual(len(quoted), 13)
+        for message in quoted:
+            # A part the ladder fills in splits the message: the project, the policy's name.
+            for part in re.split(r'deployments/<project>|failed-job', message):
+                with self.subTest(message=message, part=part):
+                    self.assertIn(part.strip('`/ '), source)
 
     def test_recorded_rollback_anchor_is_read_from_its_file(self):
         """The anchor record names a digest and a source commit; the RUNBOOK reads

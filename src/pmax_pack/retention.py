@@ -446,6 +446,21 @@ def alter_statements(changes: Sequence[RetentionChange]) -> list[str]:
     ]
 
 
+def changes_sha256(
+    changes: Sequence[RetentionChange], *, confirmed: str, target_dataset: str | None, undo_hours: int,
+) -> str:
+    """The sha256 of a change list as it would be applied: each table with its
+    value before and after, in apply order, with the confirmed value, the
+    target and the hours deleted rows can be read back. An empty list has one
+    too."""
+    listed = [
+        [change.table, change.before, change.after]
+        for change in sorted(changes, key=_marts_before_raw)
+    ]
+    text = json.dumps([confirmed, target_dataset, undo_hours, listed])
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def dataset_default_drift(
     config: Any,
     options: Mapping[str, Mapping[str, Any]],
@@ -619,6 +634,30 @@ def _read_record(path: Path) -> dict[str, Any]:
     if not isinstance(record.get("attempts"), list):
         raise ValueError("retention: record has no attempts list")
     return record
+
+
+def _assert_in_inventory(
+    record: Mapping[str, Any], changes: Sequence[RetentionChange],
+) -> None:
+    """Refuse a change of a table that the first apply's inventory, the only
+    scope of a rollback, does not hold."""
+    original_tables = {entry["table"] for entry in record["original_inventory"]}
+    outside = sorted(
+        change.table for change in changes if change.table not in original_tables
+    )
+    if original_tables and outside:
+        raise ValueError(
+            "retention: changes outside original inventory: " + ", ".join(outside)
+        )
+
+
+def assert_record_holds(
+    record_path: str | Path, changes: Sequence[RetentionChange],
+) -> None:
+    """The preview's look at an existing record: what the apply would refuse."""
+    path = Path(record_path)
+    if path.exists():
+        _assert_in_inventory(_read_record(path), changes)
 
 
 def rollback_statements(record_path: str | Path) -> list[str]:
@@ -1443,6 +1482,8 @@ def apply_retention(
     population_t: str | None = None,
     phase_88_record_sha256: str | None = None,
     review_record_sha256: str | None = None,
+    shown_changes_sha256: str | None = None,
+    launch_day: str | None = None,
 ) -> dict[str, Any]:
     """Apply an operator-confirmed list, retaining the first per-digest inventory.
 
@@ -1481,15 +1522,19 @@ def apply_retention(
     replace the credential check and the HTTP session in tests.
 
     What stays a record check: phase 85's review validation. The signed
-    review is not a cryptographic signature but a YAML file whose fields
-    phase 85 compares with the ladder's phase-70 and phase-80 records, with
-    the preflight's gcloud operator identity (shell state) and with the run's
-    EXITED row in the ops ledger, which it reads through ``bq``. That check is
-    inline Python in ``deploy/phases/85-review.sh``, not a package function,
-    and its validation record does not name the signed file, so this function
-    cannot repeat it; it checks the validation record instead. The twin apply
+    review is not a cryptographic signature but a YAML file phase 85 compares
+    with this launch's records, its operator and the ops ledger; this function
+    checks the validation record that comparison left. The twin apply
     under phase 88 (``target_dataset``, the verify dataset) keeps its own
     checks and calls none of the live gates.
+
+    ``shown_changes_sha256`` binds the apply to the list a preview showed
+    (``changes_sha256``, the line the preview prints): the list computed here,
+    inside the record lock, must have that sha256, or nothing is written and
+    no statement runs. Phase 89 passes the one of the list phase 85 showed at
+    the stop. ``launch_day``, the UTC day the launch started, is compared under
+    the same lock: on a later day each expiry would delete a day more than the
+    stop named.
 
     The record is stored before the first ALTER, so even a process interruption
     leaves a conservative rollback inventory. The first mutating attempt seeds
@@ -1554,6 +1599,16 @@ def apply_retention(
         )
         if show_plan is not None:
             show_plan(live, dataset_options, changes)
+        hours, sources = time_travel_evidence(
+            config, dataset_options, target_dataset=target_dataset
+        )
+        undo_hours = min(hours.values())
+        if shown_changes_sha256 is not None and shown_changes_sha256 != changes_sha256(
+            changes, confirmed=confirmed, target_dataset=target_dataset, undo_hours=undo_hours,
+        ):
+            raise ValueError(
+                "retention: the change list is not the one that was shown, or its recovery window is not; nothing was changed"
+            )
         statements = alter_statements(changes)
         setting = sorted(change.table for change in changes if change.after is not None)
         if clearing and setting:
@@ -1567,14 +1622,16 @@ def apply_retention(
         )
         if defaults:
             raise ValueError("retention dataset default guard: " + "; ".join(defaults))
-        hours, sources = time_travel_evidence(
-            config, dataset_options, target_dataset=target_dataset
-        )
 
         def deadline(stamp: datetime) -> str:
-            return (stamp + timedelta(hours=min(hours.values()))).isoformat()
+            return (stamp + timedelta(hours=undo_hours)).isoformat()
 
         stamp = now_fn().astimezone(timezone.utc)
+        if launch_day is not None and launch_day != stamp.date().isoformat():
+            raise ValueError(
+                f"retention: the launch belongs to the UTC day {launch_day} and today is "
+                f"{stamp.date()}; nothing was changed"
+            )
         path.parent.mkdir(parents=True, exist_ok=True)
         first_apply = not path.exists()
         if not first_apply:
@@ -1585,17 +1642,9 @@ def apply_retention(
                 raise ValueError(
                     "retention: record target dataset mismatch; use a separate twin record"
                 )
-            original_tables = {entry["table"] for entry in record["original_inventory"]}
-            outside = sorted(
-                change.table
-                for change in changes
-                if change.table not in original_tables
-            )
-            if original_tables and outside:
-                raise ValueError(
-                    "retention: changes outside original inventory: "
-                    + ", ".join(outside)
-                )
+            # The twin is rebuilt and has no rollback the inventory would bound.
+            if target_dataset is None:
+                _assert_in_inventory(record, changes)
         else:
             record = {
                 "digest": digest,

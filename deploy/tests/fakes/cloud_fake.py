@@ -148,6 +148,19 @@ def scheduler_retry_flags(job: dict[str, Any], args: list[str]) -> None:
         job["attemptDeadline"] = flag(args, "--attempt-deadline")
 
 
+def scheduler_target_flags(job: dict[str, Any], args: list[str]) -> None:
+    """The schedule and target flags of a create or an update, under the names
+    a describe shows them by; a flag that is not given keeps its value."""
+    target = job.setdefault("httpTarget", {})
+    for holder, field, name in ((job, "schedule", "--schedule"), (job, "timeZone", "--time-zone"),
+                                (target, "uri", "--uri"), (target, "httpMethod", "--http-method")):
+        if flag(args, name) is not None:
+            holder[field] = flag(args, name)
+    caller = flag(args, "--oauth-service-account-email")
+    if caller is not None:
+        target["oauthToken"] = {"serviceAccountEmail": caller}
+
+
 def flag(args: list[str], name: str, default: str | None = None) -> str | None:
     for index, arg in enumerate(args):
         if arg.startswith(name + "="):
@@ -459,11 +472,13 @@ class Cloud:
                    "attemptDeadline": "180s", "retryConfig": dict(SCHEDULER_RETRY_DEFAULTS)}
             self.resources("scheduler")[words[4]] = job
             scheduler_retry_flags(job, args)
+            scheduler_target_flags(job, args)
             return ""
         if has("scheduler jobs update http"):
             job = self.get("scheduler", words[4], f"Scheduler job {words[4]}")
             job["args"] = args
             scheduler_retry_flags(job, args)
+            scheduler_target_flags(job, args)
             return ""
         if has("scheduler jobs pause"):
             self.get("scheduler", words[3], f"Scheduler job {words[3]}")["state"] = "PAUSED"

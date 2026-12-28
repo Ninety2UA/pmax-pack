@@ -1,6 +1,6 @@
 # Operations
 
-<img src="diagrams/section-operations.png" width="72" height="72" alt="A run dial enclosing a checkpoint">
+<img src="diagrams/section-operations.png" width="72" height="72" alt="">
 
 The operator's daily job is to confirm that the published reporting date
 advanced, investigate failures, and preserve the next observation. The pack
@@ -11,16 +11,16 @@ timezone (`timezone_override`). Configuration comes from a private GCS YAML
 object; the existing Google Ads credential comes from one pinned Secret
 Manager version mounted as a file.
 
-Use the [migration guide](migrations/v2.1.0.md) for the ordered upgrade and
-rollback procedure, [storage guide](storage.md) for retention choices, and
-[Looker Studio guide](looker.md) for report setup. The private `RUNBOOK.md`
+[Run and monitor](run-and-monitor.md) covers the morning check, a run by hand
+and the alerts. Use the [upgrade guide](upgrade.md) for the ordered upgrade and
+rollback procedure, the [storage guide](storage.md) for retention choices, and
+the [Looker Studio guide](looker.md) for report setup. The private `RUNBOOK.md`
 contains deployment-specific evidence and is
 excluded from the public export.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="diagrams/daily-run-dark.png">
-  <img src="diagrams/daily-run.png" width="960" alt="Daily stages from extraction through validation, atomic publication and reporting.">
-</picture>
+<p align="center">
+<img src="diagrams/daily-run.png" width="960" alt="One night. Cloud Scheduler starts one Cloud Run Job, and only one run can write at a time. The job goes through eight steps: extract, load, observe, backfill with incremental storage only, build, validate, publish and report. All fourteen tables switch at once. When a hard check fails nothing is published, you keep the last good tables and an alert goes out.">
+</p>
 
 ## Daily execution and failure handling
 
@@ -320,7 +320,7 @@ Record in `deployments/<project>/paused-mornings-v2.1.0.md`:
 |---|---|---|---|---|---|---|
 | | | | | | | |
 
-This evidence continues during any multi-day signature delay. Handle a missed
+This evidence continues on every day without an approved launch. Handle a missed
 observation with the [failure-handling steps](#daily-execution-and-failure-handling).
 Stop ladder work around the scheduled morning so the manual run can finish
 without overlapping schema or retention changes.
@@ -919,15 +919,15 @@ the retention map alone does not enumerate copied data.
 An incident never edits or lowers a preserved per-generation pass baseline.
 After deletion, re-record the active `observation-before.json` using the
 phase-25 query against the raw dataset and record the deletion and new triple
-in the incident record. If an unfinished generation's preserved pass-1 baseline
+in the incident record. If an unfinished generation's preserved first baseline
 predates the deletion, abandon that generation and never resume it. A fresh generation may reuse the same reviewed image digest; phase 25 captures
-its own generation-bound pass-1 baseline and the phase-95 observation gate
+its own generation-bound first baseline and the phase-95 observation gate
 reads that path from the validated continuation record. `PMAX_FORCE_BUILD=1` with `PMAX_IMAGE_REF` unset starts a build and a
 generation; it does not guarantee a new digest. If the same generation already has a conflicting preserved pass baseline,
 stop; never delete or lower prior evidence, including baselines from earlier
 generations. Keep all previous pass baselines as evidence of the
 abandoned generation. Re-recording the active file alone cannot authorize
-resume against an older preserved pass-1 baseline.
+resume against an older preserved first baseline.
 
 For the older-history repair case, the scoped reset is:
 
@@ -991,18 +991,20 @@ Scheduler job paused with no retries; phase 95 sets its three retries after
 it has read back phase 90's missed-night policy as enabled, found the ladder
 idle and, on an upgrade, passed the release proof, then resumes it.
 
-The [migration guide](migrations/v2.1.0.md) binds config, image, signature and
-ladder generation across two passes. An explicit `PMAX_IMAGE_REF` takes
+One launch makes every proof, stops once in phase 85 for the signed review and
+the alert confirmation, and applies the retention and resumes the Scheduler
+after it. An explicit `PMAX_IMAGE_REF` takes
 precedence; automatic unfinished-generation reuse requires that the tree of the
 product folder at HEAD is the one the generation recorded and that the
 generation is no more than seven days old. On an upgrade, either image must be one this checkout
 built: phase 50 stops unless `image-build-<digest>.json`, written after each of its builds, names the
 image and the product tree at HEAD and says the build inputs were committed. On an upgrade the age and
-tree check also holds for a named or signed image of the unfinished generation, and a changed, staged,
+tree check also holds for a named image of the unfinished generation, and a changed, staged,
 untracked or ignored build input (the Dockerfile and its ignore files, `pyproject.toml`, `uv.lock`,
 `README.md`, `LICENSE`, `NOTICE`, `src/`, `deploy/` and the two checkers in `scripts/`) stops the launch
 before phase 25 pauses the Scheduler and again in phase 50. A rollback sets `PMAX_IMAGE_REF` to the prior digest
-only after the schema/config/retention preparation described there. It runs
+only after the schema/config/retention preparation of the
+[migration guide](migrations/v2.1.0.md). It runs
 the recorded anchor checkout's own ladder without building. The anchor is the
 release live before the upgrade, named in `rollback-anchor.txt`; phase 88
 rehearses its rollback on the twins. A v2.1.0 anchor republishes

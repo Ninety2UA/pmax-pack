@@ -1,4 +1,4 @@
-"""Proof that the installed wheel carries the pinned pMaximizer reference."""
+"""Proof that the installed wheel carries the pinned reference queries."""
 from __future__ import annotations
 
 import os
@@ -15,7 +15,7 @@ import pmax_pack.parity as parity
 
 
 PRODUCT_ROOT = Path(__file__).parents[2]
-WHEEL_REFERENCE_ROOT = "pmax_pack/reference/pmaximizer"
+WHEEL_REFERENCE_ROOT = "pmax_pack/reference/best_practices"
 REFERENCE_FILES = (
     {
         f"{WHEEL_REFERENCE_ROOT}/PIN.md",

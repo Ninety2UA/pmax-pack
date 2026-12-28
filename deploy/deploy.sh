@@ -173,8 +173,12 @@ done
 [[ "$CONFIG_URI" == gs://*/* ]] || die "--config-uri must name a gs:// bucket object"
 [[ -f "$CREDENTIAL_FILE" ]] || die "credential file is missing"
 [[ -z "$CONFIG_FILE" || -f "$CONFIG_FILE" ]] || die "--config-file is missing"
-[[ -z "${PMAX_SIGNED_REVIEW:-}" || -n "${PMAX_IMAGE_REF:-}" ]] || \
-  die "PMAX_SIGNED_REVIEW requires PMAX_IMAGE_REF; a signed pass must never build"
+# A signature or a confirmation in the environment would be older than the
+# stop it has to answer.
+for input in PMAX_SIGNED_REVIEW PMAX_ALERT_CONFIRMED PMAX_SKIPPED_ALERT_SILENT; do
+  [[ -z "${!input:-}" ]] || \
+    die "$input is no input of a launch: the signed review and the alert confirmation answer the stop this launch shows in phase 85; unset it"
+done
 # The signed review (85) is interactive or file-bound by nature: refuse a pre-confirmation
 # before any phase runs, not at phase 85's turn.
 case ",${PMAX_CONFIRMED_PHASES:-}," in
@@ -200,6 +204,31 @@ export WORK_DIR PHASE_STATE CONFIG_LOCAL
 # without user interaction (bq --help). Neither is documented to cover bq's
 # reauthentication prompt, so the operator signs in fresh before a pass.
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+
+# One live launch at a time works on the records of a project. The lock is the
+# operating system's, on descriptor 9 of this shell: it ends with the launch,
+# also with a killed one, and the file stays. A command that a killed launch
+# left running holds it until that command ends. A plan takes no lock.
+take_launch_lock() {
+  [[ "$PLAN" -eq 0 ]] || return 0
+  local folder="$ROOT/deployments/$PROJECT" status=0
+  mkdir -p "$folder"
+  [[ ! -L "$folder/launch.lock" ]] || die "deployments/$PROJECT/launch.lock is a link; remove it and launch again"
+  exec 9>>"$folder/launch.lock"
+  uv run python -c '
+import fcntl
+
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit(3) from None
+' || status=$?
+  case "$status" in
+    0) ;;
+    3) die "another launch is working on deployments/$PROJECT; this one read and changed nothing. Wait until the other has ended, then launch again" ;;
+    *) die "could not take the launch lock deployments/$PROJECT/launch.lock" ;;
+  esac
+}
 
 print_command() {
   printf 'PLAN  '
@@ -378,7 +407,7 @@ confirm_human_phase() {
       *",85-review,"*) \
         die "PMAX_CONFIRMED_PHASES must not list 85-review; signed review is interactive or file-bound" ;;
     esac
-    # Phase 85 owns its TTY pause and validates a signed artifact itself.
+    # Phase 85 owns its stop and validates the signed artifact itself.
     return 0
   fi
   [[ "$PLAN" -eq 1 ]] && return 0
@@ -394,7 +423,7 @@ confirm_human_phase() {
   local answer
   if [[ "$phase" == 95-resume ]]; then
     validate_alert_proof
-    read -r -p "Observe the recorded failed-job email and pass-1 SKIPPED silence, then resume? Type yes: " answer
+    read -r -p "Did the failed-job email of the drill arrive, and none for its skipped execution? Type yes to resume: " answer
     [[ "$answer" == yes ]] || die "operator declined $phase"
     PMAX_ALERT_CONFIRMED=1
     PMAX_SKIPPED_ALERT_SILENT=1
@@ -614,7 +643,7 @@ PY_ANCHOR_IDENTITY
 # until phase 50 deploys the candidate, and the image phase 25 recorded in
 # previous-image.txt once the Job runs the candidate or an earlier candidate of
 # this upgrade that never resumed. The candidate is the launch's own image as
-# the ladder reads it: an unsigned launch that reuses the continuation's image
+# the ladder reads it: a launch that reuses the continuation's image
 # names no PMAX_IMAGE_REF, and before phase 50 it has no IMAGE_REF either. The
 # earlier candidates are read from the continuation file itself: phase 00 runs
 # this before phase 25 prepares, and a launch that names another image or
@@ -646,6 +675,123 @@ verify_anchor_digest() {
     die "rollback-anchor.txt anchor_digest is not the image the Job ran before the upgrade ($pre_upgrade)"
 }
 
+operator_wait_now() {
+  date -u +%s
+}
+
+operator_wait_sleep() {
+  sleep "$1"
+}
+
+# Refuse links again at open time in case either name changed since the poll began.
+operator_wait_sha256() {
+  uv run python - "$1" <<'PY_OPERATOR_FILE'
+import hashlib
+import os
+from pathlib import Path
+import stat
+import sys
+
+path = Path(sys.argv[1])
+try:
+    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=folder)
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        with os.fdopen(fd, "rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256")
+            if digest.digest() != hashlib.sha256().digest():
+                print(digest.hexdigest())
+except FileNotFoundError:
+    pass
+except OSError:
+    sys.exit(f"deploy: cannot safely read {path}")
+PY_OPERATOR_FILE
+}
+
+# wait_for_operator_files DEADLINE_EPOCH READY_COMMAND PATH...
+# On success the caller checks the files it takes against OPERATOR_WAIT_SHA256
+# in argument order. Never carry a sample across a failed readiness check.
+wait_for_operator_files() {
+  (( $# >= 3 )) || return 1
+  local deadline="$1" ready="$2" interval="${PMAX_TEST_OPERATOR_WAIT_SECONDS:-5}"
+  shift 2
+  local utc now progress path index digest error="" seen=$'\n' checked=0
+  local -a previous=() missing=("$@")
+  OPERATOR_WAIT_SHA256=()
+  if [[ "${PLAN:-0}" == 1 ]]; then
+    printf 'PLAN  wait for %s\n' "$@"
+    return
+  fi
+
+  utc="$(utc_times "$deadline")" || return 1
+  for path in "$@"; do
+    printf 'WAIT  %s until %s\n' "$path" "$utc" || return 1
+  done
+  now="$(operator_wait_now)" || return 1
+  progress=$((now + 300))
+  while (( now < deadline )); do
+    if (( now >= progress )); then
+      printf '%d minutes left until %s\n' "$(((deadline - now + 59) / 60))" "$utc" || return 1
+      progress=$((now + 300))
+    fi
+
+    # Check every name before reading even the first file.
+    for path in "$@"; do
+      if [[ -L "${path%/*}" || -L "$path" ]]; then
+        printf 'deploy: refusing link in operator path %s\n' "$path" >&2
+        return 1
+      fi
+    done
+    missing=()
+    index=0
+    for path in "$@"; do
+      digest=""
+      if [[ -f "$path" && -s "$path" ]]; then
+        digest="$(operator_wait_sha256 "$path")" || return 1
+      fi
+      if [[ -z "$digest" || "$digest" != "${previous[index]-}" ]]; then
+        missing+=("$path")
+      fi
+      previous[index]="$digest"
+      index=$((index + 1))
+    done
+    if (( ${#missing[@]} == 0 )); then
+      # Command substitution isolates a check that calls die. Capture only
+      # stderr. In this condition a failing command does not end READY_COMMAND,
+      # so it must return or die on each failure itself.
+      checked=1
+      if error="$("$ready" 2>&1 >/dev/null)"; then
+        now="$(operator_wait_now)" || return 1
+        (( now < deadline )) || break
+        # shellcheck disable=SC2034 # Read by the caller.
+        OPERATOR_WAIT_SHA256=("${previous[@]}")
+        return 0
+      fi
+      error="${error%%$'\n'*}"
+      if [[ -n "$error" && "$seen" != *$'\n'"$error"$'\n'* ]]; then
+        printf '%s\n' "$error" >&2 || return 1
+        seen+="$error"$'\n'
+      fi
+      previous=()
+      now="$(operator_wait_now)" || return 1
+      (( now < deadline )) || break
+    fi
+    operator_wait_sleep "$interval" || return 1
+    now="$(operator_wait_now)" || return 1
+  done
+
+  if (( ${#missing[@]} )); then
+    for path in "${missing[@]}"; do
+      printf 'deploy: deadline %s reached waiting for stable file %s\n' "$utc" "$path" >&2
+    done
+  fi
+  if (( checked )); then
+    printf 'deploy: deadline %s reached; the check of the files that came: %s\n' "$utc" \
+      "${error:-it ended too late}" >&2
+  fi
+  return 1
+}
+
 capture_retention_operator() {
   local cli_account
   capture_cmd cli_account env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= \
@@ -653,6 +799,7 @@ capture_retention_operator() {
   RETENTION_OPERATOR_IMPERSONATION=""
   RETENTION_OPERATOR_ADC_VERIFIED=false
   if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  refuse unless the CLI account is the operator phase 00 read and its login gives a token within 15 seconds; the token is discarded"
     echo "PLAN  verify user ADC with oauth2.googleapis.com/tokeninfo; refuse unless its principal matches the CLI account"
     RETENTION_OPERATOR_ACCOUNT=PLAN_OPERATOR
   else
@@ -660,8 +807,24 @@ capture_retention_operator() {
        "$cli_account" != "$RUNTIME_SA" ]] || \
       die "retention operator account must be set and differ from the runtime service account"
     [[ ! "$cli_account" =~ [[:space:]] ]] || die "retention operator account is invalid"
+    [[ "$cli_account" == "${OPERATOR_IDENTITY:-}" ]] || \
+      die "the active gcloud account is not the operator this launch started with; activate that account again (gcloud config set account) and launch again"
+    # The account can be active with a login that has run out. The token goes
+    # nowhere: neither this shell nor Python reads it.
+    env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= uv run python -c '
+import subprocess
+import sys
+
+try:
+    answer = subprocess.run(["gcloud", "auth", "print-access-token", sys.argv[1], "--quiet"], timeout=15,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+except subprocess.TimeoutExpired:
+    raise SystemExit("gcloud gave no token within 15 seconds") from None
+sys.exit(1 if answer.returncode else 0)
+' "$cli_account" || \
+      die "the gcloud login of the operator gives no token; run gcloud auth login and launch again"
     env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_RETENTION_CLI_ACCOUNT="$cli_account" \
-      uv run python - <<'PY_ADC'
+      uv run python - <<'PY_ADC' || die "the application default credentials are not the operator's; run gcloud auth application-default login and launch again"
 # RETENTION_ADC_PRINCIPAL
 # The one copy of the user-credential check lives in the package; a live
 # pmax-pack retention --apply runs it again. The ladder adds the comparison
@@ -681,6 +844,362 @@ PY_ADC
     RETENTION_OPERATOR_ADC_VERIFIED=true
   fi
   export RETENTION_OPERATOR_ACCOUNT RETENTION_OPERATOR_IMPERSONATION RETENTION_OPERATOR_ADC_VERIFIED
+}
+
+# The settings phase 50 deploys the Job with, read by the deploy and by the
+# comparison so a changed value can never be taken for a match.
+# JOB_TIMEOUT_SECONDS is JOB_TASK_TIMEOUT as the describe reports it.
+job_settings() {
+  JOB_TASKS=1
+  JOB_MAX_RETRIES=0
+  JOB_TASK_TIMEOUT=1h
+  JOB_TIMEOUT_SECONDS=3600
+  JOB_MEMORY=2Gi
+  JOB_ENV_VARS="PMAX_CONFIG=$CONFIG_URI,PMAX_REPORT_BUCKET=$REPORT_BUCKET,PMAX_IMAGE_DIGEST=$IMAGE_REF,GOOGLE_ADS_CONFIGURATION_FILE_PATH=/secrets/google-ads.yaml,OTEL_SDK_DISABLED=true"
+}
+
+# job_state_matches JSON [ENDING]: whether one describe of the Job shows the
+# whole state phase 50's deploy leaves. A field that is missing, null, of
+# another type or ambiguous is a difference. The line it prints names the
+# settings that differ, never their values, and ends with ENDING.
+job_state_matches() {
+  uv run python - "$1" "$IMAGE_REF" "$RUNTIME_SA" "$PMAX_ENV" "$JOB_ENV_VARS" \
+    "$SECRET_NAME" "$SECRET_VERSION" "$PROJECT" "${PROJECT_NUMBER:-}" \
+    "$JOB_TASKS" "$JOB_MAX_RETRIES" "$JOB_TIMEOUT_SECONDS" "$JOB_MEMORY" "${2:-}" <<'PY_JOB_STATE'
+from __future__ import annotations
+
+import json
+import re
+import sys
+
+(job_text, image, service_account, env, env_vars, secret_name, secret_version, project,
+ project_number, tasks, max_retries, timeout_seconds, memory, ending) = sys.argv[1:]
+# The --set-env-vars value: NAME=VALUE pairs joined by commas.
+wanted_env = dict(pair.split("=", 1) for pair in env_vars.split(","))
+secret_names = {secret_name, f"projects/{project}/secrets/{secret_name}"}
+if project_number:
+    secret_names.add(f"projects/{project_number}/secrets/{secret_name}")
+# Set by a deploy with --breakglass; every later deploy removes it.
+BREAKGLASS = "run.googleapis.com/binary-authorization-breakglass"
+
+
+def generation(value: object) -> int | None:
+    """A positive whole number, as a number or as its digits; anything else is None."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value > 0 else None
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*", value):
+        return int(value)
+    return None
+
+
+def default_mode(holder: dict, key: str) -> bool:
+    """Cloud Run's file mode default: the key left out, 0 or 0444."""
+    if key not in holder:
+        return True
+    value = holder[key]
+    return isinstance(value, int) and not isinstance(value, bool) and value in (0, 0o444)
+
+
+def string_map(value: object) -> bool:
+    """Labels and annotations: an object whose keys and values are all strings."""
+    return isinstance(value, dict) and all(isinstance(key, str) and isinstance(item, str)
+                                           for key, item in value.items())
+
+
+def differences(job: dict) -> list[str]:
+    execution = job["spec"]["template"]["spec"]
+    task = execution["template"]["spec"]
+    labels = job["metadata"]["labels"]
+    (container,) = task["containers"]
+    (volume,) = task["volumes"]
+    (mount,) = container["volumeMounts"]
+    env_list = container["env"]
+    source = volume["secret"]
+    found = []
+    # --labels adds to the labels a job holds and removes none, so the deploy
+    # sets app and env and the comparison asks for those two only.
+    if not string_map(labels) or labels.get("app") != "pmax" or labels.get("env") != env:
+        found.append("labels")
+    # A spec that matches proves nothing unless Cloud Run applied it: the job
+    # must report one Ready condition, True, for the generation it holds.
+    status = job["status"]
+    ready = [item for item in status["conditions"] if item["type"] == "Ready"]
+    observed = generation(status.get("observedGeneration"))
+    if (len(ready) != 1 or ready[0].get("status") != "True" or observed is None
+            or observed != generation(job["metadata"].get("generation"))):
+        found.append("readiness")
+    # Annotations, where present, are a map of strings; anything else is a
+    # difference, never read as "no breakglass" or "no alias".
+    annotations = job["metadata"].get("annotations", {})
+    if not string_map(annotations):
+        found.append("annotations")
+    elif BREAKGLASS in annotations:
+        found.append("breakglass")
+    # gcloud names a secret of another project through an alias in this
+    # annotation; the deploy sets none for its own secret and prunes unused ones.
+    template_metadata = job["spec"]["template"].get("metadata", {})
+    template_annotations = template_metadata.get("annotations", {})
+    if not string_map(template_annotations):
+        found.append("template annotations")
+    elif template_annotations.get("run.googleapis.com/secrets"):
+        found.append("secret alias")
+    if str(execution.get("taskCount")) != tasks:
+        found.append("task count")
+    if str(task.get("maxRetries")) != max_retries:
+        found.append("retries")
+    if str(task.get("timeoutSeconds")) != timeout_seconds:
+        found.append("timeout")
+    if task.get("serviceAccountName") != service_account:
+        found.append("service account")
+    if container.get("image") != image:
+        found.append("image")
+    # The command is left out, or the empty list a cleared override reads as.
+    elif container.get("command", []) != [] or container.get("args") != ["run"]:
+        found.append("command and arguments")
+    elif (container.get("resources") or {}).get("limits", {}).get("memory") != memory:
+        found.append("memory")
+    if (len(env_list) != len(wanted_env)
+            or any(set(item) != {"name", "value"} for item in env_list)
+            or {item["name"]: item["value"] for item in env_list} != wanted_env):
+        found.append("environment")
+    items = source.get("items")
+    if (not volume.get("name") or source.get("secretName") not in secret_names
+            or [(item.get("key"), item.get("path")) for item in items] != [(secret_version, "google-ads.yaml")]
+            or not default_mode(source, "defaultMode") or not all(default_mode(item, "mode") for item in items)):
+        found.append("secret volume")
+    elif ((mount.get("name"), mount.get("mountPath")) != (volume["name"], "/secrets")
+            or "subPath" in mount):
+        found.append("secret mount")
+    return found
+
+
+# Any field of the wrong type or shape fails a lookup here and is a difference.
+try:
+    found = differences(json.loads(job_text))
+except (ValueError, KeyError, TypeError, AttributeError):
+    found = ["shape"]
+if found:
+    print("job state differs (" + ", ".join(found) + ")" + ending)
+    sys.exit(1)
+PY_JOB_STATE
+}
+
+# Whether the config object holds the bytes of this launch's local copy, read
+# between two describes that show one generation, kept in
+# CONFIG_GENERATION_READ. Anything else ends the launch.
+read_config_generation() {
+  local object_before object_after
+  capture_cmd object_before gcloud storage objects describe "$CONFIG_URI" --project="$PROJECT" \
+    --format="json(name,bucket,generation,updateTime)" --quiet
+  if [[ "$PLAN" -eq 1 ]]; then
+    print_command gcloud storage cat "$CONFIG_URI" --project="$PROJECT" --quiet
+  else
+    run_cmd gcloud storage cat "$CONFIG_URI" --project="$PROJECT" --quiet \
+      >"$WORK_DIR/config-confirmed.yaml"
+  fi
+  capture_cmd object_after gcloud storage objects describe "$CONFIG_URI" --project="$PROJECT" \
+    --format="json(name,bucket,generation,updateTime)" --quiet
+  [[ "$PLAN" -eq 0 ]] || return 0
+  CONFIG_GENERATION_READ="$(uv run python - "$object_before" "$object_after" \
+    "$CONFIG_LOCAL" "$WORK_DIR/config-confirmed.yaml" <<'PY_CONFIG_OBJECT'
+import json
+import sys
+from pathlib import Path
+
+try:
+    generation = str(json.loads(sys.argv[1])["generation"])
+    generation_after = str(json.loads(sys.argv[2])["generation"])
+except (ValueError, KeyError, TypeError):
+    raise SystemExit("config object generation is missing or invalid") from None
+if not generation.isdigit() or int(generation) < 1:
+    raise SystemExit("config object generation is missing or invalid")
+if generation != generation_after:
+    raise SystemExit("config object generation changed during verification; restart preflight")
+if Path(sys.argv[3]).read_bytes() != Path(sys.argv[4]).read_bytes():
+    raise SystemExit("config object content changed since preflight; restart with the current config")
+print(generation)
+PY_CONFIG_OBJECT
+)" || die "could not record the config object generation"
+}
+
+# The preview of the live retention apply, in RETENTION_PREVIEW, and the sha256
+# of its change list in RETENTION_SHOWN_SHA256. RECORD, when given, is the
+# apply's record: what the apply would refuse about the operator, the idle
+# ladder, the lease or a change outside its inventory refuses here too.
+read_retention_preview() {
+  local phase="$1" record="${2:-}"
+  local -a command=(env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= "PMAX_CONFIG=$CONFIG_LOCAL"
+    uv run pmax-pack retention)
+  [[ -z "$record" ]] || command+=(--record "$record")
+  if [[ "$PLAN" -eq 1 ]]; then
+    print_command "${command[@]}"
+    RETENTION_PREVIEW=""
+    RETENTION_SHOWN_SHA256='<sha256 the preview prints for its change list>'
+    return 0
+  fi
+  RETENTION_PREVIEW="$("${command[@]}")" || die "$phase stopped: the retention preview was refused; its own line says why"
+  RETENTION_SHOWN_SHA256="$(sed -n 's/^retention changes sha256: //p' <<<"$RETENTION_PREVIEW")"
+  [[ "$RETENTION_SHOWN_SHA256" =~ ^[0-9a-f]{64}$ ]] || \
+    die "$phase stopped: the retention preview printed no sha256 of its change list"
+}
+
+# Whether the observation log still holds what it held before the upgrade: its
+# reading now, in OBSERVATION_AFTER, against the first reading of the
+# generation. Only an upgrade has one.
+read_observation_floor() {
+  local phase="$1"
+  if [[ "$PLAN" -eq 1 ]]; then
+    print_command bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" --format=json query \
+      --use_legacy_sql=false "$OBSERVATION_SQL"
+    return 0
+  fi
+  [[ -n "${OBSERVATION_PASS1_RECORD:-}" && -f "$OBSERVATION_PASS1_RECORD" && ! -L "$OBSERVATION_PASS1_RECORD" ]] || \
+    die "first-pass observation baseline is missing"
+  capture_cmd OBSERVATION_AFTER bq --headless=true --project_id="$PROJECT" --location="$BIGQUERY_LOCATION" \
+    --format=json query --use_legacy_sql=false "$OBSERVATION_SQL"
+  uv run python - "$OBSERVATION_PASS1_RECORD" "$OBSERVATION_AFTER" <<'PY_OBSERVATION_FLOOR' || \
+    die "$phase stopped: the observation log holds less than before the upgrade"
+import json
+import sys
+from pathlib import Path
+
+before = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))[0]
+after = json.loads(sys.argv[2])[0]
+for key in ("row_count", "observed_days"):
+    if int(after[key]) < int(before[key]):
+        raise SystemExit(f"observation log regressed: {key}")
+if str(after.get("latest_observed_day") or "") < str(before.get("latest_observed_day") or ""):
+    raise SystemExit("observation log regressed: latest_observed_day")
+PY_OBSERVATION_FLOOR
+}
+
+# The READY_COMMAND of the wait: whether the operator's two logins work now.
+# Its one line on standard error is for the person who signs in again.
+operator_login_works() {
+  local reason
+  reason="$(capture_retention_operator 2>&1 >/dev/null)" && return 0
+  reason="${reason%%$'\n'*}"
+  reason="${reason#deploy: }"
+  echo "the files are there and the launch waits for a working login of $OPERATOR_IDENTITY (${reason%%;*}): run gcloud auth login and gcloud auth application-default login as that account, and make it the active one; the launch then goes on by itself" >&2
+  return 1
+}
+
+# The operator folder goes into the launch's folder in one rename, before
+# either file is judged, so no later launch can meet it.
+take_operator_folder() {
+  mv "$ROOT/deployments/$PROJECT/operator" "$LAUNCH_FOLDER/operator"
+}
+
+# The exit cleanup of phase 85, by how far it came.
+operator_stop_on_exit() {
+  case "${OPERATOR_STOP:-}" in
+    checks) echo "deploy: the launch ended before its stop: neither the retention apply nor the resume ran, no approval was asked for and no signature was used" >&2 ;;
+    shown | waiting)
+      [[ "$OPERATOR_STOP" == shown ]] || take_operator_folder
+      echo "deploy: the launch ended at its stop: neither the retention apply nor the resume ran, no signature was used and the Scheduler stays paused; launch again for a new stop" >&2 ;;
+  esac
+}
+
+# The tree of the product folder at HEAD, empty when git cannot say.
+product_tree_at_head() {
+  git -C "$ROOT" rev-parse HEAD:./ 2>/dev/null || true
+}
+
+# assert_launch_code PHASE: the files this launch runs are still the ones it
+# started with: the product folder at HEAD and, where phase 25 or 50 found the
+# build inputs committed, those inputs. Asked with the state check, after the
+# wait or the prompt of the stop, and before each later phase file is read.
+assert_launch_code() {
+  [[ "$PLAN" -eq 0 ]] || return 0
+  [[ -n "${LAUNCH_PRODUCT_TREE:-}" && "$(product_tree_at_head)" == "$LAUNCH_PRODUCT_TREE" ]] || \
+    die "$1 stopped: the product folder at HEAD is not the one this launch started from; check that commit out or launch again"
+  [[ -z "${LADDER_SOURCE_TREE:-}" ]] || _ladder_continuation check_inputs >/dev/null || \
+    die "$1 stopped: files of the product folder changed since this launch started; put them back or launch again"
+}
+
+# check_alert_policy PHASE DISPLAY_NAME LABEL: the alert policy of that name is
+# enabled and notifies this launch's channel, as phase 90 wrote it. The API
+# leaves enabled unset on some reads; only a true counts.
+check_alert_policy() {
+  local phase="$1" name="$2" label="$3" policy_json
+  capture_cmd policy_json gcloud monitoring policies list \
+    --project="$PROJECT" --filter="displayName='$name'" \
+    --limit=1 --format="json(name,enabled,notificationChannels)" --quiet
+  [[ "$PLAN" -eq 0 ]] || return 0
+  uv run python - "$policy_json" "${PMAX_NOTIFICATION_CHANNEL:-}" "$PROJECT" "${PROJECT_NUMBER:-}" "$label" <<'PY_POLICY_STATE' || \
+    die "$phase stopped: the $label alert policy is not as phase 90 left it; something outside this launch changed it; find out what, then launch again"
+import json
+import sys
+
+policy_text, channel, project, number, label = sys.argv[1:]
+
+
+def named(value):
+    """A channel with the project's number read as its id: the API takes both."""
+    prefix = f"projects/{number}/"
+    return f"projects/{project}/" + value[len(prefix):] if number and value.startswith(prefix) else value
+
+
+try:
+    (policy,) = json.loads(policy_text)
+    found = {"enabled": policy.get("enabled") is True,
+             "notification channel": bool(channel)
+             and named(channel) in [named(item) for item in policy.get("notificationChannels", [])]}
+except (ValueError, TypeError, AttributeError):
+    found = {"missing": False}
+different = [name for name, same in found.items() if not same]
+if different:
+    raise SystemExit(f"{label} alert policy differs (" + ", ".join(different) + ")")
+PY_POLICY_STATE
+}
+
+# assert_launch_state PHASE: before the stop is shown, directly before the
+# retention apply and before the resume, what this launch checked and set up
+# earlier is still in place: its UTC day, the operator and both logins, the Job
+# as phase 50 left it, the config object as phase 65 recorded it, the Scheduler
+# paused and as phase 60 set it, both alert policies as phase 90 left them, and
+# the launch's own code. It repairs nothing and names what differs, never
+# a value.
+assert_launch_state() {
+  local phase="$1" job_json scheduler_json
+  local after="something outside this launch changed it; find out what, then launch again"
+  assert_launch_day "$phase"
+  capture_retention_operator
+  capture_cmd job_json gcloud run jobs describe pmax-pack-daily \
+    --project="$PROJECT" --region="$REGION" --format=json --quiet
+  read_config_generation
+  capture_cmd scheduler_json gcloud scheduler jobs describe pmax-pack-daily \
+    --project="$PROJECT" --location="$REGION" --format=json --quiet
+  check_alert_policy "$phase" 'pMax pack failed job' failed-job
+  check_alert_policy "$phase" 'pMax pack missed daily run' missed-night
+  if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  $phase refuses unless the Job, the config object, the Scheduler, both alert policies and the product folder at HEAD are as this launch left them, on the UTC day it started"
+    return 0
+  fi
+  job_settings
+  job_state_matches "$job_json" || die "$phase stopped: the Job is not as phase 50 left it; $after"
+  [[ "$CONFIG_GENERATION_READ" == "${CONFIG_GENERATION:-}" ]] || \
+    die "$phase stopped: the config object has another generation than phase 65 recorded; $after"
+  uv run python - "$scheduler_json" "$JOB_SCHEDULE" "$ACCOUNT_TIMEZONE" "$JOB_URI" "$INVOKER_SA" <<'PY_SCHEDULER_STATE' || \
+    die "$phase stopped: the Scheduler job is not as phase 60 left it; $after"
+import json
+import sys
+
+job_text, schedule, time_zone, uri, caller = sys.argv[1:]
+try:
+    job = json.loads(job_text)
+    target = job.get("httpTarget") or {}
+    found = {"state": job.get("state") == "PAUSED", "schedule": job.get("schedule") == schedule,
+             "time zone": job.get("timeZone") == time_zone, "target": target.get("uri") == uri,
+             "method": target.get("httpMethod") == "POST",
+             "caller": (target.get("oauthToken") or {}).get("serviceAccountEmail") == caller}
+except (ValueError, AttributeError):
+    found = {"shape": False}
+different = [name for name, same in found.items() if not same]
+if different:
+    raise SystemExit("Scheduler job differs (" + ", ".join(different) + ")")
+PY_SCHEDULER_STATE
+  assert_launch_code "$phase"
 }
 
 retention_expected() {
@@ -758,16 +1277,21 @@ Path(sys.argv[1]).replace(sys.argv[2])
 PY_ALERT_REPLACE
 }
 
+# validate_alert_proof [RECORD]: phase 90 names the record it prepared and
+# keeps the sha256 of its bytes in ALERT_PROOF_SHA256. Every later call reads
+# the recorded proof and refuses a link or other bytes than those.
 validate_alert_proof() {
-  local record image
+  local record image kept="${ALERT_PROOF_SHA256:-}"
   require_alert_generation
+  [[ -z "${1:-}" ]] || kept=any
+  [[ -n "$kept" ]] || die "phase 90 of this launch recorded no alert-proof"
   record="${1:-$(alert_proof_path)}"
-  [[ -f "$record" ]] || die "alert-proof is missing; run phase 90 before confirming its observations"
+  [[ -f "$record" && ! -L "$record" ]] || die "alert-proof is missing or a link"
   image="$(ladder_image_ref)"
   # The sha256 of the bytes checked here, which the resume mark and the
   # completion record of phase 95 bind (_ladder_continuation, resume_evidence).
   ALERT_PROOF_SHA256="$(uv run python - "$record" "$image" "$LADDER_GENERATION" \
-    "$(image_record_key "$image")" <<'PY_ALERT_VALIDATE'
+    "$(image_record_key "$image")" "$kept" <<'PY_ALERT_VALIDATE'
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -776,6 +1300,9 @@ import sys
 
 try:
     data = Path(sys.argv[1]).read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if sys.argv[5] not in ("any", digest):
+        raise SystemExit("alert-proof holds other bytes than the proof phase 90 of this launch recorded")
     value = json.loads(data)
     if (not isinstance(value, dict) or value.get("image_digest") != sys.argv[2]
             or value.get("generation") != sys.argv[3]):
@@ -804,43 +1331,142 @@ try:
             raise ValueError("provenance mismatch")
 except (OSError, ValueError, TypeError, KeyError, AttributeError):
     raise SystemExit("alert-proof is invalid for this digest, generation or its timestamps") from None
-print(hashlib.sha256(data).hexdigest())
+print(digest)
 PY_ALERT_VALIDATE
 )" || return 1
   export ALERT_PROOF_SHA256
 }
 
-validate_alert_preflight() {
-  local record check_proof=1 validated=0
-  if [[ "$PLAN" -eq 1 && "${LADDER_GENERATION:-NONE}" == NONE ]]; then
-    echo "plan: no active ladder generation; alert-proof validation runs on the live pass"
-    check_proof=0
+# How this launch takes its approval: "terminal" asks for the review in phase
+# 85 and for the confirmation in phase 95, "wait" waits at the stop for the two
+# operator files, and "proof" ends there, because a live action is not listed.
+launch_stop_mode() {
+  if [[ -t 0 ]]; then
+    echo terminal
+    return 0
   fi
-  if [[ "$check_proof" -eq 1 && ( "${PMAX_ALERT_CONFIRMED:-0}" == 1 || "${PMAX_SKIPPED_ALERT_SILENT:-0}" == 1 ) ]]; then
-    record="$(alert_proof_path)"
-    [[ -f "$record" ]] || die "alert confirmation flags require an existing alert-proof; unset them until phase 90 records the drill"
-    validate_alert_proof || exit 1
-    validated=1
-  fi
-  case ",${PMAX_CONFIRMED_PHASES:-}," in
-    *",95-resume,"*)
-      [[ "${PMAX_ALERT_CONFIRMED:-0}" == 1 ]] || die "signed pass requires PMAX_ALERT_CONFIRMED=1 to authorize 95-resume"
-      [[ "${PMAX_SKIPPED_ALERT_SILENT:-0}" == 1 ]] || die "signed pass requires PMAX_SKIPPED_ALERT_SILENT=1 to authorize 95-resume"
-      if [[ "$check_proof" -eq 1 && "$validated" -eq 0 ]]; then validate_alert_proof; fi ;;
-  esac
+  case ",${PMAX_CONFIRMED_PHASES:-}," in *",89-retention,"*) ;; *) echo proof; return 0 ;; esac
+  case ",${PMAX_CONFIRMED_PHASES:-}," in *",95-resume,"*) echo wait ;; *) echo proof ;; esac
 }
 
-record_pass1_skipped_execution() {
+# utc_times EPOCH...: each time as UTC text, on one line.
+utc_times() {
+  uv run python -c '
+from datetime import datetime, timezone
+import sys
+print(*(datetime.fromtimestamp(int(value), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") for value in sys.argv[1:]))' "$@"
+}
+
+# The latest time a launch still waits: 23:55 UTC of the day it started.
+launch_day_end() {
+  uv run python -c '
+from datetime import datetime, timezone
+import sys
+day = datetime.fromisoformat(sys.argv[1]).replace(hour=23, minute=55, tzinfo=timezone.utc)
+print(int(day.timestamp()))' "$LAUNCH_DAY"
+}
+
+# On a terminal nothing else ends the launch at the time its stop named.
+assert_answer_in_time() {
+  [[ "$PLAN" -eq 0 && "$(launch_stop_mode)" == terminal ]] || return 0
+  (( $(operator_wait_now) < $(launch_day_end) )) || \
+    die "$1 stopped: it is past 23:55 UTC of $LAUNCH_DAY, the end this launch's stop named; launch again after midnight UTC"
+}
+
+# The limit of the wait at the stop.
+operator_wait_minutes() {
+  printf '%s' "${PMAX_OPERATOR_WAIT_MINUTES:-240}"
+}
+
+# Phase 90, after its idle check and before its drill: while the alert of an
+# earlier failed execution is open Google adds a new failure to it and sends no
+# email, so nobody could confirm one. The policy closes it after about 50
+# minutes. The wait ends 60 after the last execution that completed without
+# success in the list the idle check wrote, an earlier drill among them.
+wait_for_closed_alert() {
+  local due now until
+  if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  wait until 60 minutes after the last execution of that list that completed without success"
+    return 0
+  fi
+  due="$(uv run python - "$WORK_DIR/idle-executions.json" <<'PY_LAST_FAILURE'
+from datetime import datetime
+import json
+from pathlib import Path
+import sys
+
+due = 0
+for row in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")):
+    status = row.get("status", row)
+    if int(status.get("succeededCount") or 0) == 1 and int(status.get("failedCount") or 0) == 0:
+        continue
+    due = max(due, int(datetime.fromisoformat(status["completionTime"]).timestamp()) + 3601)
+print(due)
+PY_LAST_FAILURE
+)" || die "phase 90 cannot tell when the last execution failed"
+  now="$(operator_wait_now)"
+  (( now < due )) || return 0
+  until="$(utc_times "$due")"
+  (( due < $(launch_day_end) )) || \
+    die "90-alert stopped before its drill: the alert of the last failed execution can be open until $until, past the end of this launch's day; launch again after midnight UTC"
+  echo "phase 90: an execution failed less than 60 minutes ago and its alert can still be open; waiting until $until, then the drill runs"
+  while (( now < due )); do
+    operator_wait_sleep "$((due - now < 60 ? due - now : 60))"
+    now="$(operator_wait_now)"
+  done
+}
+
+assert_launch_day() {
+  if [[ "$PLAN" -eq 1 ]]; then return 0; fi
+  local today
+  today="$(date -u +%Y-%m-%d)"
+  [[ "$today" == "${LAUNCH_DAY:-}" ]] || \
+    die "$1 stopped: this launch belongs to the UTC day ${LAUNCH_DAY:-not set} and today is $today; launch again, its approval then counts for the new day"
+}
+
+# Phase 00, once the config is read: what every live launch needs for the
+# phases after its migration, so a missing input ends it before any write.
+check_launch_inputs() {
+  local left mode wait operator="deployments/$PROJECT/operator"
+  # The launch that records a finished rollback confirms no phase and ends at phase 10.
+  [[ -z "${PMAX_ROLLED_BACK_TO:-}" ]] || return 0
+  if [[ "$PLAN" -eq 1 ]]; then
+    echo "PLAN  a launch requires PMAX_RETENTION_CONFIRMED=$RETENTION_EXPECTED and PMAX_NOTIFICATION_CHANNEL, and no $operator folder of an earlier launch"
+    return 0
+  fi
+  [[ ! -e "$ROOT/$operator" && ! -L "$ROOT/$operator" ]] || \
+    die "$operator is left from an earlier launch; no launch reads it. Move it into that launch's folder under deployments/$PROJECT/launches or remove it, then launch again"
+  [[ "${PMAX_RETENTION_CONFIRMED:-}" == "$RETENTION_EXPECTED" ]] || \
+    die "a launch requires PMAX_RETENTION_CONFIRMED=$RETENTION_EXPECTED; phase 88 rehearses that value and phase 89 applies it"
+  [[ -n "${PMAX_NOTIFICATION_CHANNEL:-}" ]] || die "a launch requires PMAX_NOTIFICATION_CHANNEL, for the alert drill of phase 90"
+  wait="$(operator_wait_minutes)"
+  [[ "$wait" =~ ^[1-9][0-9]{0,3}$ && "$wait" -le 1440 ]] || \
+    die "PMAX_OPERATOR_WAIT_MINUTES must be a whole number from 1 to 1440"
+  mode="$(launch_stop_mode)"
+  if [[ "$mode" == terminal ]]; then
+    case ",${PMAX_CONFIRMED_PHASES:-}," in
+      *",95-resume,"*) die "on a terminal 95-resume is confirmed at its own prompt, once the alert email has arrived; leave it out of PMAX_CONFIRMED_PHASES" ;;
+    esac
+    echo "This launch asks on this terminal for the signed review in phase 85 and for the alert confirmation in phase 95."
+  elif [[ "$mode" == wait ]]; then
+    echo "This launch waits at its stop in phase 85 for the signed review and the alert confirmation, $wait minutes at most."
+  else
+    echo "Proof-only launch: 89-retention and 95-resume are not both listed, so it makes every proof, shows its stop in phase 85 and ends there. Neither the retention apply nor the resume runs."
+  fi
+  left=$((($(launch_day_end) - $(date -u +%s)) / 60))
+  [[ "$left" -gt 0 ]] || left=0
+  echo "One launch stays inside one UTC day: $left minutes are left until 23:55 UTC of $LAUNCH_DAY."
+  [[ "$left" -ge 45 ]] || \
+    echo "This launch will reach its stop with little or no time left to sign; a launch after midnight UTC has the whole day."
+}
+
+record_skipped_execution() {
   local record
   record="$(skipped_proof_path "$IMAGE_REF")"
   local rows="$WORK_DIR/skipped-run.json"
   local sql="SELECT run_id, status FROM \`$PROJECT.$DATASET_OPS.runs\` WHERE event_ts >= TIMESTAMP_SUB(TIMESTAMP(@phase_started_at), INTERVAL 1 HOUR) AND event = 'EXITED' AND (ENDS_WITH(run_id, @owner_run_id) OR ENDS_WITH(run_id, @contender_run_id)) QUALIFY ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY event_ts DESC) = 1"
   if [[ "$PLAN" -eq 0 ]]; then
     require_alert_generation
-    local recorded_generation
-    recorded_generation="$(alert_record_generation "$record")" || die "cannot read pass-1 SKIPPED execution evidence"
-    [[ "$recorded_generation" != "$LADDER_GENERATION" ]] || return 0
-    [[ "${LADDER_PASS_NUMBER:-1}" == 1 ]] || die "pass-1 SKIPPED execution evidence is missing"
   fi
   # The read expects the owner and the contender run, two rows. bq prints at most
   # --max_rows rows and drops the rest silently; three lets an extra row reach
@@ -852,7 +1478,7 @@ record_pass1_skipped_execution() {
     --parameter=owner_run_id::"$OWNER_RUN_ID" --parameter=contender_run_id::"$CONTENDER_RUN_ID" "$sql")
   if [[ "$PLAN" -eq 1 ]]; then
     print_command "${skipped_query[@]}"
-    echo "PLAN  preserve pass-1 SKIPPED execution identity at $record"
+    echo "PLAN  keep the SKIPPED execution evidence at $record"
     return 0
   fi
   run_cmd "${skipped_query[@]}" >"$rows"
@@ -860,6 +1486,7 @@ record_pass1_skipped_execution() {
   prepared="$(uv run python - "$rows" "$record" "$IMAGE_REF" "$OWNER_RUN_ID" "$OWNER_EXECUTION" \
     "$CONTENDER_RUN_ID" "$CONTENDER_EXECUTION" "$LADDER_GENERATION" <<'PY_SKIPPED_RECORD'
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -867,31 +1494,35 @@ import uuid
 
 rows = json.loads(Path(sys.argv[1]).read_text())
 if not isinstance(rows, list) or len(rows) != 2 or sorted(row.get("status", "") for row in rows) != ["SKIPPED", "SUCCESS"]:
-    raise SystemExit("pass-1 SKIPPED execution evidence requires one SUCCESS and one SKIPPED")
+    raise SystemExit("the SKIPPED execution evidence requires one SUCCESS and one SKIPPED")
 skip = next(row for row in rows if row["status"] == "SKIPPED")
 pairs = ((sys.argv[4], sys.argv[5]), (sys.argv[6], sys.argv[7]))
 names = [execution for suffix, execution in pairs if isinstance(skip.get("run_id"), str) and skip["run_id"].endswith(suffix)]
 if len(names) != 1 or not names[0]:
-    raise SystemExit("pass-1 SKIPPED run does not bind exactly one drill execution")
+    raise SystemExit("the SKIPPED run does not bind exactly one drill execution")
 record = {"image_digest": sys.argv[3], "generation": sys.argv[8], "skipped_execution_id": names[0],
           "skipped_run_id": skip["run_id"], "skipped_observed_at": datetime.now(timezone.utc).isoformat()}
 path = Path(sys.argv[2])
 path.parent.mkdir(parents=True, exist_ok=True)
 temporary = path.with_name(".skipped-" + uuid.uuid4().hex)
-with temporary.open("x", encoding="utf-8") as stream:
+data = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
+with temporary.open("xb") as stream:
     temporary.chmod(0o600)
-    stream.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
-print(temporary)
+    stream.write(data)
+print(hashlib.sha256(data).hexdigest(), temporary)
 PY_SKIPPED_RECORD
-)" || die "could not prepare pass-1 SKIPPED execution evidence"
-  replace_alert_record "$record" "$prepared"
+)" || die "could not prepare the SKIPPED execution evidence"
+  # Phase 90 of this launch takes the record with these bytes only.
+  SKIPPED_PROOF_SHA256="${prepared%% *}"
+  export SKIPPED_PROOF_SHA256
+  replace_alert_record "$record" "${prepared#* }"
 }
 
-# Durable pass identity and append-only observation baselines. This state is local
+# The generation of the ladder and its observation baselines. This state is local
 # operator evidence; it contains no credentials and is never shell-evaluated.
 _ladder_continuation() {
   uv run python - "$1" "$ROOT/deployments/$PROJECT" "$PROJECT" "$REGION" \
-    "${PMAX_IMAGE_REF:-}" "${PMAX_SIGNED_REVIEW:+1}" "${PMAX_FORCE_BUILD:-0}" \
+    "${PMAX_IMAGE_REF:-}" "${PMAX_FORCE_BUILD:-0}" \
     "${UPGRADE:-0}" "${2:-}" "${LADDER_GENERATION:-}" "${@:3}" <<'PY_LADDER'
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -903,7 +1534,7 @@ import sys
 import subprocess
 import uuid
 
-action, directory, project, region, requested, signed, force, upgrade, value, generation, *extras = sys.argv[1:]
+action, directory, project, region, requested, force, upgrade, value, generation, *extras = sys.argv[1:]
 directory = Path(directory)
 path = directory / "ladder-continuation.json"
 base = f"{region}-docker.pkg.dev/{project}/pmax-pack/pmax-pack@sha256:"
@@ -1593,8 +2224,7 @@ def output(state):
     first = state["baselines"].get("1")
     first_path = str(directory / first) if first and state["image_ref"] else "NONE"
     needed = int(state["upgrade"] and str(state["pass_number"]) not in state["baselines"])
-    print("|".join((str(state["pass_number"]), state["image_ref"] or "NONE", first_path,
-                    str(needed), str(int(state["upgrade"])), state["generation"])))
+    print("|".join((state["image_ref"] or "NONE", first_path, str(needed), str(int(state["upgrade"])), state["generation"])))
 
 
 if requested:
@@ -1655,12 +2285,11 @@ if action in ("record_build", "check_build"):
         refuse(f"{value} is not an image this checkout built: {found}, and this checkout's product tree is "
                f"{tree}. On an upgrade phase 50 deploys only an image built from the product tree it runs "
                "with. Launch from the commit that built it, or leave PMAX_IMAGE_REF unset and set "
-               "PMAX_FORCE_BUILD=1 once to build a replacement candidate from this checkout, unsigned")
+               "PMAX_FORCE_BUILD=1 once to build a replacement candidate from this checkout")
     if record.get("clean_inputs") != list(BUILD_INPUTS):
         refuse(f"{value} is not an image this checkout built from committed build inputs: {build.name} does not "
                "record that its build inputs were committed before and after the upload. Leave PMAX_IMAGE_REF "
-               "unset and set PMAX_FORCE_BUILD=1 once to build a replacement candidate from this checkout, "
-               "unsigned")
+               "unset and set PMAX_FORCE_BUILD=1 once to build a replacement candidate from this checkout")
     refuse_changed_inputs(f"{value} is not deployed")
     raise SystemExit(0)
 state = load()
@@ -1773,7 +2402,7 @@ if action == "resolve":
             and (requested or force != "1")):
         output(state)
     else:
-        print("1|NONE|NONE|0|" + upgrade + "|NONE")
+        print("NONE|NONE|0|" + upgrade + "|NONE")
     raise SystemExit(0)
 if action == "prepare":
     if unfinished(state) and (pending_deploy(state) or state.get("resume_mark")):
@@ -1795,12 +2424,7 @@ if action == "prepare":
     fresh = (not unfinished(state)
              or (requested and state["image_ref"] not in (None, requested))
              or (not requested and force == "1"))
-    if not fresh:
-        # Before the signed pass checks for its pass-1 baseline.
-        adopt_unrecorded_baseline(state)
     if fresh:
-        if signed and upgrade == "1":
-            refuse("signed upgrade lacks its pass-1 continuation and observation baseline")
         # A generation that did not complete hands on its list and, when its
         # candidate was deployed, that image: the Job may still run it, and the
         # rollback pointer must keep the image from before the upgrade. A first
@@ -1822,12 +2446,10 @@ if action == "prepare":
                  "baselines": {}, "repository_head_commit": repository_head_commit(),
                  "product_tree": product_tree(), "chain_candidates": chain,
                  "started_at": datetime.now(timezone.utc).isoformat()}
-    elif signed:
-        if not requested or requested != state["image_ref"]:
-            refuse("signed pass requires the continuation image")
-        if state["upgrade"] and "1" not in state["baselines"]:
-            refuse("signed upgrade lacks its pass-1 observation baseline")
-        state["pass_number"] = 2
+    else:
+        # A generation an earlier release left at its second pass goes on with
+        # the first-pass baseline it holds.
+        state["pass_number"] = 1
     adopt_unrecorded_baseline(state)
     save(state)
 elif state is None:
@@ -2009,7 +2631,7 @@ elif action == "validate_reuse":
     # is refused, as a changed tree is.
     if state.get("product_tree") != product_tree() or not timedelta(0) <= age <= timedelta(days=7):
         refuse("unfinished generation is stale or from a different product tree; use PMAX_FORCE_BUILD=1, "
-               "on a launch that names no PMAX_IMAGE_REF and no signed review: it builds a replacement candidate")
+               "on a launch that names no PMAX_IMAGE_REF: it builds a replacement candidate")
 else:
     refuse("unknown ladder continuation operation")
 output(state)
@@ -2017,11 +2639,10 @@ PY_LADDER
 }
 
 load_ladder_observation_state() {
-  IFS='|' read -r LADDER_PASS_NUMBER LADDER_CONTINUATION_IMAGE_REF \
-    OBSERVATION_PASS1_RECORD OBSERVATION_BASELINE_REQUIRED LADDER_ORIGIN_UPGRADE LADDER_GENERATION <<<"$1"
+  IFS='|' read -r LADDER_CONTINUATION_IMAGE_REF OBSERVATION_PASS1_RECORD OBSERVATION_BASELINE_REQUIRED LADDER_ORIGIN_UPGRADE LADDER_GENERATION <<<"$1"
   [[ "$LADDER_CONTINUATION_IMAGE_REF" != NONE ]] || LADDER_CONTINUATION_IMAGE_REF=""
   [[ "$OBSERVATION_PASS1_RECORD" != NONE ]] || OBSERVATION_PASS1_RECORD=""
-  export LADDER_PASS_NUMBER LADDER_CONTINUATION_IMAGE_REF OBSERVATION_PASS1_RECORD
+  export LADDER_CONTINUATION_IMAGE_REF OBSERVATION_PASS1_RECORD
   export OBSERVATION_BASELINE_REQUIRED LADDER_ORIGIN_UPGRADE LADDER_GENERATION
 }
 
@@ -2177,8 +2798,6 @@ reconcile_ladder_marks() {
 
 prepare_ladder_continuation() {
   if [[ "$PLAN" -eq 1 ]]; then
-    LADDER_PASS_NUMBER=1
-    [[ -z "${PMAX_SIGNED_REVIEW:-}" ]] || LADDER_PASS_NUMBER=2
     LADDER_CONTINUATION_IMAGE_REF="${PMAX_IMAGE_REF:-}"
     OBSERVATION_PASS1_RECORD="" OBSERVATION_BASELINE_REQUIRED=1 LADDER_ORIGIN_UPGRADE="${LADDER_LAUNCH_ORIGIN:-${UPGRADE:-0}}" LADDER_GENERATION="PLAN_GENERATION"
   else
@@ -2232,8 +2851,7 @@ ladder_reuse_image() {
 
 # On an upgrade, before phase 25 pauses the Scheduler and again in phase 50
 # before it builds or deploys. The unfinished generation is at most seven days
-# old and of this product tree, also when PMAX_IMAGE_REF or a signed pass names
-# its image; the build inputs of this checkout are the committed ones
+# old and of this product tree, also when PMAX_IMAGE_REF names its image; the build inputs of this checkout are the committed ones
 # (LADDER_SOURCE_TREE keeps the tree that check read, for the build record);
 # and IMAGE, the image deployed without a build, has a record of a build of
 # this tree from committed inputs. WHERE, the second argument, starts the
@@ -2275,8 +2893,7 @@ record_ladder_build() {
 }
 
 # Phase 50 on an upgrade, before an image it did not build is deployed: a
-# named PMAX_IMAGE_REF, a signed continuation's or one an unfinished
-# generation carries on must be one this checkout's product tree built from
+# named PMAX_IMAGE_REF or one an unfinished generation carries on must be one this checkout's product tree built from
 # committed build inputs.
 check_ladder_build() {
   if [[ "$PLAN" -eq 1 ]]; then
@@ -2289,7 +2906,7 @@ check_ladder_build() {
 
 bind_ladder_image() {
   if [[ "$PLAN" -eq 1 ]]; then
-    echo "PLAN  bind pending observation baseline to $1 pass${LADDER_PASS_NUMBER:-1}; preserve the separate first-pass baseline"
+    echo "PLAN  bind the pending observation baseline to $1"
     return 0
   fi
   local state
@@ -2360,18 +2977,9 @@ bind_review_validation() {
   echo "phase 85 validation: $VALIDATION_RECORD (sha256 $REVIEW_VALIDATION_SHA256)"
 }
 
-# After a live phase 85 and its binding above: the review is recorded in the
-# ladder continuation, read from phase 85's private file. On an upgrade it is
-# kept with the pending review target and its parity, a GO of that rebuild and
-# start, and marks the target reviewed: phase 70's next rebuild becomes the
-# next target and phase 95 resumes only on the review of a later rebuild. It
-# is also the copy a cut validation is restored from (deploy/lib/review_binding.py).
-record_review_binding() {
-  uv run python "$ROOT/deploy/lib/review_binding.py" record-review --records "$ROOT/deployments/$PROJECT" \
-    --image "${IMAGE_REF:-}" --generation "${LADDER_GENERATION:-}" --validation "$VALIDATION_TMP" || \
-    die "phase 85's review could not be recorded in the ladder continuation"
-}
-
+# The order the phases run in; the numbers are names. The drill comes before the
+# rehearsal, so its email arrives while the rehearsal runs, and the stop comes
+# after every proof.
 PHASE_SPECS=(
   "00-preflight|agent-safe"
   "10-apis|human-run"
@@ -2388,15 +2996,24 @@ PHASE_SPECS=(
   "70-first-run|agent-safe"
   "75-lease-drill|agent-safe"
   "80-parity|agent-safe"
-  "85-review|human-run"
-  "88-rehearsal|agent-safe"
-  "89-retention|human-run"
   "90-alert|agent-safe"
+  "88-rehearsal|agent-safe"
+  "85-review|human-run"
+  "89-retention|human-run"
   "95-resume|human-run"
 )
 
-# The plan's phase-00 proof check uses the same active generation as a live pass.
-# Resolve without preparing a generation or writing any ladder evidence.
+take_launch_lock
+LAUNCH_PRODUCT_TREE="$(product_tree_at_head)"
+# The UTC day of the launch, and its own folder for what the stop showed and
+# what came back. PMAX_RUN_DAY is not this day.
+LAUNCH_STARTED_AT="$(date -u +%Y-%m-%dT%H%M%SZ)"
+LAUNCH_DAY="${LAUNCH_STARTED_AT%%T*}"
+LAUNCH_FOLDER="$ROOT/deployments/$PROJECT/launches/$LAUNCH_STARTED_AT"
+export LAUNCH_PRODUCT_TREE LAUNCH_DAY LAUNCH_FOLDER
+
+# A plan resolves the image without preparing a generation or writing any
+# ladder evidence.
 if [[ "$PLAN" -eq 1 ]]; then resolve_ladder_image; fi
 
 for spec in "${PHASE_SPECS[@]}"; do
@@ -2408,18 +3025,19 @@ for spec in "${PHASE_SPECS[@]}"; do
   # The clock runs from before the confirmation to after the phase's hooks.
   timing_begin "$phase"
   [[ "$owner" == "human-run" ]] && confirm_human_phase "$phase"
+  if [[ "${OPERATOR_STOP:-}" == passed ]]; then
+    assert_launch_code "$phase"
+    [[ "$phase" != 89-retention ]] || assert_answer_in_time "$phase"
+  fi
   # Source phases so validated state and immutable digests flow forward without
   # persisting credential material or shell-evaluating command output.
   # shellcheck source=/dev/null
   source "$script"
   if [[ "$phase" == 75-lease-drill ]]; then
-    record_pass1_skipped_execution
+    record_skipped_execution
   fi
   if [[ "$phase" == 85-review && "$PLAN" -eq 0 ]]; then
     bind_review_validation
-  fi
-  if [[ "$phase" == 85-review && "$PLAN" -eq 0 ]]; then
-    record_review_binding
   fi
   if [[ "$phase" == 95-resume ]]; then
     record_resume_completion

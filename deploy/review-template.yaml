@@ -1,9 +1,14 @@
-# At the phase-85 pause, copy this file and replace the seven printed values.
-# Enter its path only after completing the go/no-go list.
-run_id: "<phase-70-run-id>"
+# The signed review a launch asks for at its stop in phase 85. The stop prints
+# the same seven fields with the values filled in; copy them from there.
+# Only the operator approves: write this file after the operator has read the
+# stop and said yes, never before. On a terminal, enter its path at the prompt;
+# otherwise the launch waits for it as signed-review.yaml in the operator folder
+# the stop names.
+run_id: "<published-run-id>"
 image_digest: "<digest-pinned-image-reference>"
 report_uri: "gs://<report-bucket>/reports/<deployment>/<run-id>.md"
-parity_run_id: "parity-<account>-<YYYY-MM-DD>"
+parity_run_id: "parity-<account>-<YYYY-MM-DD>-p80-<16 hex digits>"
 reviewer: "<preflight-operator-identity>"
+# When the operator said yes: not before the time the stop was shown.
 reviewed_at: "<YYYY-MM-DDTHH:MM:SSZ>"
 decision: GO

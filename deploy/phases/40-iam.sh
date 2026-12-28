@@ -16,7 +16,7 @@ esac
 
 LOOKER_SA="pmax-looker@${PROJECT}.iam.gserviceaccount.com"
 # Validate the operator's explicit window before ANY IAM mutation. Reuse the
-# same expiry on both ladder passes; renewal is another human-owned IAM action.
+# same expiry on every launch; renewal is another human-owned IAM action.
 LOOKER_PROBE_EXPIRES_AT="${PMAX_LOOKER_PROBE_EXPIRES_AT:-}"
 if [[ "$PLAN" -eq 1 && -z "$LOOKER_PROBE_EXPIRES_AT" ]]; then
   LOOKER_PROBE_EXPIRES_AT="$(uv run python -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"

@@ -7,6 +7,7 @@
 /RUNBOOK.md
 /TASKS.md
 /audit-*.md
+/tests/unit/test_withheld_names.py
 deployments/
 plans/
 learnings/

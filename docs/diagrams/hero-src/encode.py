@@ -1,27 +1,40 @@
-"""Encode the rendered PNG sequences into the README hero files.
+"""Encode the rendered PNG sequence into the README hero files.
 
-Usage: python3 encode.py <work_dir> <out_dir>
-<work_dir> holds light/, dark/, light-still/ and dark-still/ PNG sequences from
-`hyperframes render --format png-sequence`. Needs Pillow built with WebP support.
+Usage: python3 encode.py <frames_dir> <out_dir>
+<frames_dir> holds the PNG sequence from `hyperframes render --format
+png-sequence`. Every other frame is kept (15 a second). The corners are cut
+round like the diagrams, so the banner sits on GitHub's light and dark pages.
+Needs Pillow built with WebP support.
 """
 import os
 import sys
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
-FRAMES = 300          # 10 s at 30 fps
-STATIC_FRAME = 259    # t = 8.6 s on the wide-camera render: gate passed, tables swapped, chart redrawn, report checked
-DURATIONS = [34 if i % 3 == 0 else 33 for i in range(FRAMES)]  # sums to exactly 10000 ms
-LOOP_START = 15       # open on the job's first pulse (t = 0.5 s) so motion starts on frame 1; the cycle is unchanged
+FRAMES = 240          # 8 s at 30 fps
+STEP = 2
+STATIC_FRAME = 181    # t = 6 s: the check is full and all fourteen tables are lit
+RADIUS = 26
 
 work, out = sys.argv[1], sys.argv[2]
-for theme, suffix in (("light", ""), ("dark", "-dark")):
-    src = os.path.join(work, theme)
-    order = [(LOOP_START + i) % FRAMES for i in range(FRAMES)]
-    frames = [Image.open(os.path.join(src, "frame_%06d.png" % (i + 1))).convert("RGB") for i in order]
-    webp = os.path.join(out, "readme-hero%s.webp" % suffix)
-    frames[0].save(webp, save_all=True, append_images=frames[1:], duration=DURATIONS, loop=0,
-                   quality=90, method=6, minimize_size=True)
-    still = os.path.join(out, "readme-hero%s-static.png" % suffix)
-    Image.open(os.path.join(work, theme + "-still", "frame_%06d.png" % STATIC_FRAME)).convert("RGB").save(still, optimize=True)
-    print("%s  %.2f MB   %s  %.2f MB" % (webp, os.path.getsize(webp) / 1e6, still, os.path.getsize(still) / 1e6))
+
+
+def frame(number: int, mask: Image.Image) -> Image.Image:
+    image = Image.open(os.path.join(work, "frame_%06d.png" % number)).convert("RGBA")
+    image.putalpha(mask)
+    return image
+
+
+size = Image.open(os.path.join(work, "frame_000001.png")).size
+mask = Image.new("L", (size[0] * 4, size[1] * 4))
+ImageDraw.Draw(mask).rounded_rectangle((0, 0, size[0] * 4 - 1, size[1] * 4 - 1), RADIUS * 4, fill=255)
+mask = mask.resize(size, Image.Resampling.LANCZOS)
+
+frames = [frame(number, mask) for number in range(1, FRAMES + 1, STEP)]
+durations = [67 if i % 3 else 66 for i in range(len(frames))]  # sums to 8000 ms
+webp = os.path.join(out, "readme-hero.webp")
+frames[0].save(webp, save_all=True, append_images=frames[1:], duration=durations, loop=0,
+               quality=80, method=6, minimize_size=True)
+still = os.path.join(out, "readme-hero-static.png")
+frame(STATIC_FRAME, mask).save(still, optimize=True)
+print("%s  %.2f MB   %s  %.2f MB" % (webp, os.path.getsize(webp) / 1e6, still, os.path.getsize(still) / 1e6))

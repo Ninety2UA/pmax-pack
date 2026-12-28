@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from fakes import FakeBlob, FakeBQClient
+from fakes import FakeBlob, FakeBQClient, block_on
 from pmax_pack import cli
 from pmax_pack.ledger import Ledger, Lease, LeaseLost
 from pmax_pack.pipeline import RunContext, Stage, close_unfinished_runs, run_stages
@@ -139,7 +139,7 @@ def test_run_manifest_without_an_executor_returns_inside_the_bound(tmp_path):
 
     def execute(name):
         started.set()
-        release.wait(timeout=30)
+        block_on(release)
         return []
 
     timer = threading.Thread(
@@ -188,7 +188,7 @@ def test_sigterm_during_flush_staged_drains_for_the_loads_still_in_their_rpc(
             job = super().load_table_from_file(file_obj, destination, job_config, **kwargs)
             job.job_id = f"load-{len(self.loads)}"
             in_rpc.release()
-            release.wait(timeout=30)
+            block_on(release)
             return job
 
         def cancel_job(self, job_id, location=None, retry="default", timeout=None):
@@ -262,7 +262,7 @@ def test_sigterm_in_a_fact_landing_load_through_the_load_stage(
         def load_table_from_file(self, file_obj, destination, job_config=None, **kwargs):
             job = super().load_table_from_file(file_obj, destination, job_config, **kwargs)
             in_rpc.set()
-            release.wait(timeout=30)
+            block_on(release)
             return job
 
     pool = _own_load_pool(monkeypatch)
@@ -624,7 +624,7 @@ class _SigtermOnBlockedQuery:
 
             def result(self, timeout=None):
                 outer.started.set()
-                outer.release.wait(timeout=30)
+                block_on(outer.release)
                 return []
 
         def query(sql, *args, **kwargs):
@@ -632,7 +632,7 @@ class _SigtermOnBlockedQuery:
                 self.blocked_configs.append(kwargs.get("job_config"))
                 if self.in_rpc:
                     self.started.set()
-                    self.release.wait(timeout=30)
+                    block_on(self.release)
                 return BlockedJob()
             return original(sql, *args, **kwargs)
 
@@ -952,7 +952,7 @@ class _BlockingRawClient:
     def query(self, sql, job_config=None, **kwargs):
         if sql.startswith("BLOCK"):
             self.in_rpc.set()
-            self.release.wait(timeout=30)
+            block_on(self.release)
         return _Job(f"job-{sql.split()[0].lower()}-{sql.split()[-1]}")
 
     def cancel_job(self, job_id, location=None, retry="default", timeout=None):
@@ -1295,7 +1295,7 @@ def _blocking_raw(monkeypatch, marker: str):
     def query(sql, *args, **kwargs):
         if marker in sql:
             raw.entered.set()
-            threading.Event().wait(timeout=30)
+            block_on(threading.Event())
             raise AssertionError("SIGTERM did not interrupt the RPC")
         return original(sql, *args, **kwargs)
 

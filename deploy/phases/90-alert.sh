@@ -1,30 +1,22 @@
 #!/usr/bin/env bash
 # Create/update the failed-execution policy and prove it with one expected failure.
 
+# Every launch drills, so the email the operator confirms is of this launch.
 ALERT_PROOF_RECORD="$(alert_proof_path)"
-ALERT_RECORD_GENERATION=NONE
-if [[ "$PLAN" -eq 0 ]]; then
-  require_alert_generation
-  ALERT_RECORD_GENERATION="$(alert_record_generation "$ALERT_PROOF_RECORD")" || die "cannot read alert-proof"
-fi
-if [[ "$PLAN" -eq 0 && "$ALERT_RECORD_GENERATION" == "$LADDER_GENERATION" ]]; then
-  validate_alert_proof
-  echo "phase 90: reusing recorded alert-proof; confirm the recorded email and pass-1 SKIPPED silence before 95-resume"
-  ALERT_PROVEN=1
-  export ALERT_PROVEN ALERT_PROOF_RECORD
-  return 0
-fi
-
-if [[ "$PLAN" -eq 0 && ( "${PMAX_ALERT_CONFIRMED:-0}" == 1 || "${PMAX_SKIPPED_ALERT_SILENT:-0}" == 1 ) ]]; then
-  die "alert confirmation flags require an existing alert-proof; unset them before creating the proof"
-fi
-
 ALERT_SUBMISSION_RECORD="$(alert_submission_path "$IMAGE_REF")"
 SKIPPED_PROOF_RECORD="$(skipped_proof_path "$IMAGE_REF")"
 if [[ "$PLAN" -eq 0 ]]; then
-  SKIPPED_RECORD_GENERATION="$(alert_record_generation "$SKIPPED_PROOF_RECORD")" || die "cannot read pass-1 SKIPPED execution evidence"
-  [[ "$SKIPPED_RECORD_GENERATION" == "$LADDER_GENERATION" ]] || die "phase 90 requires the pass-1 SKIPPED execution evidence for the active generation"
+  require_alert_generation
+  # Read before the drill and again after it: a drill mails the operator.
+  skipped_now="$(operator_wait_sha256 "$SKIPPED_PROOF_RECORD")" || die "phase 90 cannot read $SKIPPED_PROOF_RECORD"
+  [[ -n "$skipped_now" && "$skipped_now" == "${SKIPPED_PROOF_SHA256:-}" ]] || \
+    die "phase 90 requires the SKIPPED execution evidence phase 75 of this launch wrote"
 fi
+assert_ladder_idle 90-alert
+wait_for_closed_alert
+# On a later UTC day phase 85 refuses this launch, and the next launch would
+# wait out the hour of a drill made for nothing.
+assert_launch_day 90-alert
 
 NOTIFICATION_CHANNEL="${PMAX_NOTIFICATION_CHANNEL:-NOTIFICATION_CHANNEL_REQUIRED}"
 if [[ "$PLAN" -eq 0 ]]; then
@@ -124,31 +116,23 @@ PY_MISSED_RUN
 upsert_alert_policy run_cmd 'pMax pack missed daily run' "$MISSED_RUN_ALERT"
 
 if [[ "$PLAN" -eq 1 ]]; then
-  # The plan shows the same idle check a fresh drill submission runs first.
   assert_ladder_idle 90-alert
   print_command gcloud run jobs execute pmax-pack-daily --project="$PROJECT" \
     --region="$REGION" --args=probe --async --format="value(metadata.name)" --quiet
   print_command gcloud run jobs executions describe '<failed-execution>' --project="$PROJECT" \
     --region="$REGION" --format="value(status.completionTime,status.succeededCount,status.failedCount)" --quiet
-  echo "PLAN  write $ALERT_PROOF_RECORD; operator confirms email and pass-1 SKIPPED silence afterward at 95-resume"
+  echo "PLAN  write $ALERT_PROOF_RECORD; the stop in phase 85 names both executions"
   ALERT_PROVEN=1
   export ALERT_PROVEN ALERT_PROOF_RECORD
   return 0
 fi
 
-capture_cmd SCHEDULER_STATE gcloud scheduler jobs describe pmax-pack-daily \
-  --project="$PROJECT" --location="$REGION" --format="value(state)" --quiet
-[[ "$SCHEDULER_STATE" == "PAUSED" ]] || die "alert drill requires a PAUSED Scheduler"
-ALERT_SUBMISSION_GENERATION="$(alert_record_generation "$ALERT_SUBMISSION_RECORD")" || die "cannot read alert submission record"
-ALERT_SUBMISSION_PREPARED=""
-if [[ "$ALERT_SUBMISSION_GENERATION" != "$LADDER_GENERATION" ]]; then
-  # A new drill execution starts only on an idle ladder.
-  assert_ladder_idle 90-alert
-  ALERT_SUBMITTED_AT="$(uv run python -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).isoformat())')"
-  capture_cmd ALERT_FAILURE_EXECUTION gcloud run jobs execute pmax-pack-daily --project="$PROJECT" \
-    --region="$REGION" --args=probe --async --format="value(metadata.name)" --quiet
-  [[ -n "$ALERT_FAILURE_EXECUTION" ]] || die "alert drill did not return an execution id"
-  ALERT_SUBMISSION_PREPARED="$(uv run python - "$ALERT_SUBMISSION_RECORD" "$IMAGE_REF" "$ALERT_FAILURE_EXECUTION" "$ALERT_SUBMITTED_AT" "$LADDER_GENERATION" <<'PY_ALERT_SUBMIT'
+assert_ladder_idle 90-alert
+ALERT_SUBMITTED_AT="$(uv run python -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).isoformat())')"
+capture_cmd ALERT_FAILURE_EXECUTION gcloud run jobs execute pmax-pack-daily --project="$PROJECT" \
+  --region="$REGION" --args=probe --async --format="value(metadata.name)" --quiet
+[[ -n "$ALERT_FAILURE_EXECUTION" ]] || die "alert drill did not return an execution id"
+ALERT_SUBMISSION_PREPARED="$(uv run python - "$ALERT_SUBMISSION_RECORD" "$IMAGE_REF" "$ALERT_FAILURE_EXECUTION" "$ALERT_SUBMITTED_AT" "$LADDER_GENERATION" <<'PY_ALERT_SUBMIT'
 import json
 from pathlib import Path
 import sys
@@ -164,27 +148,12 @@ with temporary.open("x", encoding="utf-8") as stream:
 print(temporary)
 PY_ALERT_SUBMIT
 )" || die "could not prepare alert submission record"
-fi
-ALERT_FAILURE_EXECUTION="$(uv run python - "${ALERT_SUBMISSION_PREPARED:-$ALERT_SUBMISSION_RECORD}" "$IMAGE_REF" "$LADDER_GENERATION" <<'PY_ALERT_READ'
-import json
-from pathlib import Path
-import sys
-value = json.loads(Path(sys.argv[1]).read_text())
-if (not isinstance(value, dict) or value.get("image_digest") != sys.argv[2]
-        or value.get("generation") != sys.argv[3]
-        or not isinstance(value.get("failed_execution_id"), str) or not value["failed_execution_id"]):
-    raise SystemExit("alert submission record is invalid for this digest")
-print(value["failed_execution_id"])
-PY_ALERT_READ
-)" || die "alert submission record cannot be reused"
-if [[ -n "$ALERT_SUBMISSION_PREPARED" ]]; then
-  replace_alert_record "$ALERT_SUBMISSION_RECORD" "$ALERT_SUBMISSION_PREPARED"
-fi
+replace_alert_record "$ALERT_SUBMISSION_RECORD" "$ALERT_SUBMISSION_PREPARED"
 # Only a completed failed execution proves the drill. A CLI or describe error does not.
 # shellcheck disable=SC1091
 source "$PHASE_ROOT/execution-poll.sh"
 alert_poll_result() {
-  [[ "$2" == FAILED ]] || die "alert drill execution is not confirmed failed ($2); retry the recorded execution"
+  [[ "$2" == FAILED ]] || die "alert drill execution is not confirmed failed ($2)"
 }
 poll_execution "$ALERT_FAILURE_EXECUTION" "${PMAX_EXECUTION_MAX_POLLS:-360}" \
   "${PMAX_EXECUTION_POLL_SECONDS:-60}" alert_poll_result "$(execution_poll_deadline 21600)"
@@ -199,19 +168,24 @@ if (len(parts) != 3 or not parts[0] or parts[1] not in ("", "0")
         or not parts[2].isdigit() or int(parts[2]) <= 0):
     raise SystemExit("alert-proof requires a completed execution with a positive failed-task count")
 PY_ALERT_FAILED_COUNT
-ALERT_PROOF_PREPARED="$(uv run python - "$ALERT_PROOF_RECORD" "$ALERT_SUBMISSION_RECORD" "$SKIPPED_PROOF_RECORD" "$IMAGE_REF" "$LADDER_GENERATION" <<'PY_ALERT_PROOF'
+ALERT_PROOF_PREPARED="$(uv run python - "$ALERT_PROOF_RECORD" "$ALERT_SUBMISSION_RECORD" "$SKIPPED_PROOF_RECORD" "$IMAGE_REF" "$LADDER_GENERATION" "$SKIPPED_PROOF_SHA256" <<'PY_ALERT_PROOF'
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import sys
 import uuid
 submission = json.loads(Path(sys.argv[2]).read_text())
-skipped = json.loads(Path(sys.argv[3]).read_text())
+skipped_path = Path(sys.argv[3])
+skipped_data = b"" if skipped_path.is_symlink() else skipped_path.read_bytes()
+if hashlib.sha256(skipped_data).hexdigest() != sys.argv[6]:
+    raise SystemExit("the SKIPPED execution evidence is a link or holds other bytes than phase 75 of this launch wrote")
+skipped = json.loads(skipped_data)
 if (not isinstance(skipped, dict) or skipped.get("image_digest") != sys.argv[4]
         or skipped.get("generation") != sys.argv[5] or submission.get("generation") != sys.argv[5]
         or not all(isinstance(skipped.get(key), str) and skipped[key]
                    for key in ("skipped_execution_id", "skipped_run_id", "skipped_observed_at"))):
-    raise SystemExit("pass-1 SKIPPED execution evidence is invalid for this digest")
+    raise SystemExit("the SKIPPED execution evidence is invalid for this digest")
 record = {**submission, **skipped, "recorded_at": datetime.now(timezone.utc).isoformat()}
 path = Path(sys.argv[1])
 temporary = path.with_name(".proof-" + uuid.uuid4().hex)
@@ -226,6 +200,6 @@ PY_ALERT_PROOF
 register_exit_cleanup "rm -f -- $(printf '%q' "$ALERT_PROOF_PREPARED")"
 validate_alert_proof "$ALERT_PROOF_PREPARED"
 replace_alert_record "$ALERT_PROOF_RECORD" "$ALERT_PROOF_PREPARED"
-echo "phase 90: alert-proof recorded; observe the failed-job email and pass-1 SKIPPED silence before setting both confirmation flags"
+echo "phase 90: alert-proof recorded; Google mails the failed-job alert of $ALERT_FAILURE_EXECUTION within minutes"
 ALERT_PROVEN=1
 export ALERT_PROVEN ALERT_PROOF_RECORD

@@ -99,12 +99,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import yaml
 from pmax_pack.config import load_config
 
 root, base = map(Path, sys.argv[1:])
 sys.path.insert(0, str(root / 'deploy/lib'))
+sys.path.insert(0, str(root / 'deploy/tests/fakes'))
 import rollback_release  # noqa: E402
 # The build inputs a build record of an upgrade names, as the driver defines them.
 import ast  # noqa: E402
@@ -120,8 +122,6 @@ class MigrationRetentionDeployTests(unittest.TestCase):
         self.bin = self.work / 'bin'
         self.bin.mkdir()
         self.log = self.work / 'calls.jsonl'
-        self.signed = self.work / 'signed.yaml'
-        self.signed.write_text('decision: approved\n')
         self.config = self.work / 'config.yaml'
         self.config.write_text((base / 'config.yaml').read_text() + '\nreporting_window_days: 90\nstart_date: 2026-06-01\n')
         self.env = {
@@ -142,7 +142,7 @@ class MigrationRetentionDeployTests(unittest.TestCase):
             'IMAGE_REF': 'europe-west1-docker.pkg.dev/test-pmax-project/pmax-pack/pmax-pack@sha256:current', 'RUN_DAY': '2026-09-18',
             'PMAX_MIGRATION_REVIEWED': '1', 'PMAX_RETENTION_CONFIRMED': '91',
             'PMAX_CONFIRMED_PHASES': '68-migration,89-retention',
-            'PMAX_SIGNED_REVIEW': '', 'PMAX_IMAGE_REF': '',
+            'PMAX_IMAGE_REF': '',
             'PMAX_EXECUTION_MAX_POLLS': '1', 'PMAX_EXECUTION_POLL_SECONDS': '0',
             'RUNTIME_SA': 'pmax-runtime@test-pmax-project.iam.gserviceaccount.com',
             'DATASET_RAW': 'pmax_raw', 'DATASET_MARTS': 'pmax_marts',
@@ -151,6 +151,14 @@ class MigrationRetentionDeployTests(unittest.TestCase):
             'DATASET_SNAPSHOTS': 'pmax_snapshots',
             'STORAGE': 'window', 'REPORTING_WINDOW_DAYS': '90', 'REVIEW_RECORDED': '1',
             'PMAX_ANCHOR_CHECKOUT': str(root), 'PMAX_ANCHOR_CONFIG': str(self.config),
+            # What phases 50 to 65 of a launch export, for its state check.
+            'PMAX_ENV': 'prod', 'CONFIG_GENERATION': '7', 'JOB_SCHEDULE': '0 4 * * *',
+            'JOB_URI': 'https://run.example.test/jobs/pmax-pack-daily:run', 'ACCOUNT_TIMEZONE': 'Europe/Berlin',
+            'INVOKER_SA': 'pmax-invoker@test-pmax-project.iam.gserviceaccount.com',
+            'LAUNCH_PRODUCT_TREE': 'd' * 40, 'PMAX_NOTIFICATION_CHANNEL': 'test-channel',
+            # The launch's own UTC day and folder, as the driver sets them.
+            'LAUNCH_DAY': time.strftime('%Y-%m-%d', time.gmtime()),
+            'LAUNCH_FOLDER': str(self.work / 'deployments/test-pmax-project/launches/fixture'),
         }
         self.env.pop('LADDER_GENERATION', None)
         Path(self.env['WORK_DIR']).mkdir()
@@ -201,6 +209,12 @@ if command == 'uv':
         config = load_config(os.environ.get('PMAX_CONFIG', os.environ['U11_CONFIG']))
         state_path = Path(os.environ['U11_STATE'])
         def query(client, cfg, run_id, sql, params=None):
+            # U11_CUT_AFTER_ALTERS: the launch is killed, with its whole
+            # session, when it would make the change after that many.
+            made = Path(os.environ['U11_LOG']).read_text().count('"retention_sql", "args": ["ALTER TABLE')
+            if sql.startswith('ALTER TABLE') and str(made) == os.environ.get('U11_CUT_AFTER_ALTERS'):
+                import signal
+                os.killpg(os.getpgrp(), signal.SIGKILL)
             with open(os.environ['U11_LOG'], 'a') as f:
                 f.write(json.dumps({'command': 'retention_sql', 'args': [sql]}) + '\n')
             options = json.loads(state_path.read_text())
@@ -481,8 +495,11 @@ os.fsync, os.replace = _fsync_logged, _replace_logged
 if command == 'git':
     if len(args) == 4 and args[0] == '-C' and args[2:] == ['rev-parse', 'HEAD']:
         print(('c' if fault == 'wrong_anchor' else 'b' if fault == 'public_anchor' else 'a') * 40); sys.exit(0)
+    # What another session did to the checkout: "commit" or "files".
+    change = Path(os.environ.get('U11_GIT_CHANGE', '/nonexistent'))
+    change = change.read_text() if change.exists() else ''
     if len(args) == 4 and args[0] == '-C' and args[2:] == ['rev-parse', 'HEAD:./']:
-        print('d' * 40); sys.exit(0)
+        print(('e' if change == 'commit' else 'd') * 40); sys.exit(0)
     if args[2:] == ['status', '--porcelain', '--untracked-files=all']:
         paths = {'anchor_tracked': ' M README.md',
                  'anchor_untracked_src': '?? src/pmax_pack/injected.py',
@@ -494,9 +511,22 @@ if command == 'git':
     # The driver's read of its own build inputs: committed, unless a case says otherwise.
     if args[2:9] == ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching',
                      '--no-renames', '--']:
+        if change == 'files': print(' M deploy/phases/89-retention.sh', end='\0')
         sys.exit(0)
     sys.exit(2)
 if command == 'gcloud':
+    sys.path.insert(0, os.environ['U11_SOURCE_ROOT'] + '/deploy/tests/fakes')
+    import launch_state
+    state_answer = launch_state.answer(args)
+    if state_answer is not None:
+        print(state_answer); sys.exit(0)
+    if args[:2] == ['auth', 'print-access-token']:
+        # The operator's command-line login, beside good default credentials.
+        if fault == 'login_expired': sys.exit(1)
+        if fault == 'login_hangs':
+            import time
+            time.sleep(60)
+        print('TEST_CLI_TOKEN_NEVER_PRINT'); sys.exit(0)
     if args[:3] == ['config', 'get', 'account']:
         print('runtime@fixture.iam.gserviceaccount.com' if fault == 'adc_service_email' else os.environ['RUNTIME_SA'] if fault == 'runtime_operator' else ('' if fault == 'empty_operator' else 'operator@example.test'))
     elif args[:3] == ['monitoring', 'policies', 'list']:
@@ -613,6 +643,8 @@ if command == 'gcloud':
         if fault == 'execution_malformed': print('{}'); sys.exit(0)
         if fault == 'execution_null': print('[null]'); sys.exit(0)
         if fault == 'execution_failed': print('[{"status":{"completionTime":"2026-09-18T00:00:00Z","failedCount":1}}]'); sys.exit(0)
+        if fault == 'execution_later':
+            fault = 'execution' if Path(os.environ['U11_LOG']).read_text().count('"executions", "list"') > 1 else ''
         if fault in ('execution', 'lease_execution'): print('[{"metadata":{"name":"running"},"status":{"succeededCount":1}}]')
         else: print('[{"metadata":{"name":"done"},"status":{"completionTime":"2026-09-18T00:00:00Z","succeededCount":1}}]')
     else:
@@ -702,6 +734,9 @@ sys.exit(2)
         # A live retention apply refuses an image without a full sha256 digest.
         if phase in ('68-migration.sh', '89-retention.sh'):
             defaults['IMAGE_REF'] = self.RETENTION_IMAGE
+        # The sha256 of the change list phase 85 of the launch showed.
+        if phase == '89-retention.sh':
+            defaults['RETENTION_SHOWN_SHA256'] = self.shown_changes(values.get('CONFIG_LOCAL', self.env['CONFIG_LOCAL']))
         # A live phase 68 verifies the anchor checkout before its anchor load
         # proof; a plan reads no record.
         if (phase == '68-migration.sh' and values.get('PLAN', self.env['PLAN']) != '1'
@@ -712,6 +747,7 @@ sys.exit(2)
             image = values.get('IMAGE_REF', self.env['IMAGE_REF'])
             defaults['ALERT_PROOF_RECORD'] = str(self.work / 'deployments' / self.env['PROJECT'] / (
                 'alert-proof-' + image.rsplit('@', 1)[-1].replace(':', '-') + '.json'))
+            defaults['PMAX_NOTIFICATION_CHANNEL'] = 'projects/test-pmax-project/notificationChannels/1'
         env = {**self.env, **defaults, **values}
         # Each isolated invocation models a driver run with its own scratch directory.
         Path(env['WORK_DIR']).mkdir(exist_ok=True)
@@ -719,6 +755,20 @@ sys.exit(2)
                                'bash', str(self.functions), str(root / 'deploy/phases' / phase)],
                               env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               stdin=subprocess.DEVNULL)
+
+    def shown_changes(self, config_local):
+        """What the retention preview prints for the options the fake holds now."""
+        from pmax_pack import cli, retention
+        from pmax_pack.runner import load_manifest
+        if not self.state.exists() or not Path(config_local).exists():
+            return '0' * 64
+        config = load_config(str(config_local))
+        live = {table: None if days is None else float(days)
+                for table, days in json.loads(self.state.read_text()).items()}
+        changes = retention.retention_changes(config, load_manifest(cli._MANIFEST_PATH), live)
+        # The hours are the fake's smaller maxTimeTravelHours.
+        return retention.changes_sha256(changes, confirmed=retention.confirmation_value(config), target_dataset=None,
+                                        undo_hours=48)
 
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -756,15 +806,20 @@ sys.exit(2)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('needs the operator', result.stderr)
 
-    def test_signed_pass_requires_image_before_any_cloud_call(self):
-        result = subprocess.run(['bash', str(root / 'deploy/deploy.sh'), '--project', self.env['PROJECT'],
-                                 '--region', self.env['REGION'], '--config-uri', self.env['CONFIG_URI'],
-                                 '--credential-file', self.env['CREDENTIAL_FILE'], '--plan'],
-                                env={**self.env, 'PMAX_SIGNED_REVIEW': 'signed.json'},
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('PMAX_IMAGE_REF', result.stdout + result.stderr)
-        self.assertEqual(self.calls(), [])
+    def test_a_launch_takes_no_signature_and_no_confirmation_from_its_environment(self):
+        for name in ('PMAX_SIGNED_REVIEW', 'PMAX_ALERT_CONFIRMED', 'PMAX_SKIPPED_ALERT_SILENT'):
+            for mode in ([], ['--plan']):
+                with self.subTest(name=name, mode=mode):
+                    result = subprocess.run(['bash', str(root / 'deploy/deploy.sh'), '--project', self.env['PROJECT'],
+                                             '--region', self.env['REGION'], '--config-uri', self.env['CONFIG_URI'],
+                                             '--credential-file', self.env['CREDENTIAL_FILE'], *mode],
+                                            env={**self.env, name: 'given-value'},
+                                            stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f'deploy: {name} is no input of a launch', result.stderr)
+                    self.assertNotIn('given-value', result.stdout + result.stderr)
+                    self.assertNotIn('PHASE ', result.stdout)
+                    self.assertEqual(self.calls(), [])
 
     def test_upgrade_without_storage_refuses_by_key(self):
         data = yaml.safe_load(self.config.read_text())
@@ -1002,11 +1057,11 @@ sys.exit(2)
         self.env['REHEARSAL_RECORD_SHA256'] = hashlib.sha256(path.read_bytes()).hexdigest()
         return path
 
-    def review_validation(self, *, image=None, run_id='first-run-fixture',
-                          started='2026-09-18T08:00:00+00:00'):
-        """Phase 85's validation record of the signed review: the rebuild it
-        names and that rebuild's start, and phase 70's record of that rebuild,
-        which it keeps for the review."""
+    def review_validation(self, *, image=None, run_id=None, started='2026-09-18T08:00:00+00:00'):
+        """Phase 85's validation record of the signed review: the run it names
+        (the population run unless a case names another) and that run's start,
+        and phase 75's record of that run."""
+        run_id = run_id or self.POPULATION_RUN_ID
         image = image or self.RETENTION_IMAGE
         key = image.rsplit('@', 1)[-1].replace(':', '-')
         path = self.work / 'deployments' / self.env['PROJECT'] / f'signed-review-validation-{key}.json'
@@ -1017,43 +1072,14 @@ sys.exit(2)
                                     'parity_run_id': 'parity-fixture', 'reviewer': 'operator@example.test',
                                     'reviewed_at': '2026-09-18T12:00:00+00:00',
                                     'validated_at': '2026-09-18T12:01:00+00:00'}, indent=2, sort_keys=True) + '\n')
-        (path.parent / f'upgrade-rebuild-evidence-{key}.json').write_text(json.dumps({
-            'run_id': run_id, 'image_digest': image, 'mode': 'rebuild', 'status': 'SUCCESS',
+        published = path.parent / f'published-run-evidence-{key}.json'
+        published.write_text(json.dumps({
+            'run_id': run_id, 'image_digest': image, 'mode': 'run', 'status': 'SUCCESS',
             'started_at': started.replace('+00:00', 'Z')}))
-        # The sha256 the driver of the launch kept after phase 85 wrote it.
+        # The sha256 values the launch kept for both records.
         self.env['REVIEW_VALIDATION_SHA256'] = hashlib.sha256(path.read_bytes()).hexdigest()
-        self.bind_second_signature(path, image=image, run_id=run_id, started=started)
+        self.env['PUBLISHED_RUN_RECORD_SHA256'] = hashlib.sha256(published.read_bytes()).hexdigest()
         return path
-
-    def bind_second_signature(self, validation, *, image, run_id, started):
-        """What phases 70, 80 and 85 of this generation leave in the ladder
-        continuation of the same image: an earlier reviewed rebuild, then the
-        rebuild the validation names, each bound to its parity and its review
-        recorded with the validation bytes the continuation keeps."""
-        continuation = validation.parent / 'ladder-continuation.json'
-        if not continuation.is_file():
-            return
-        ladder = json.loads(continuation.read_text())
-        if ladder.get('image_ref') != image:
-            return
-        first = 'rebuild-earlier-signature-fixture'
-        parity = {'parity_run_id': 'parity-fixture', 'date': '2026-09-17'}
-        text = validation.read_text()
-        earlier = json.dumps({**json.loads(text), 'run_id': first,
-                              'recorded_run_started_at': '2026-09-17T00:00:00+00:00'})
-        targets, reviews = [], []
-        for run, started_at, kept in ((first, '2026-09-17T00:00:00Z', earlier),
-                                      (run_id, started.replace('+00:00', 'Z'), text)):
-            digest = hashlib.sha256(kept.encode()).hexdigest()
-            targets.append({'run': {'run_id': run, 'image_digest': image, 'mode': 'rebuild', 'status': 'SUCCESS',
-                                    'started_at': started_at}, 'parity': parity,
-                            'review': {'run_id': run, 'sha256': digest}})
-            reviews.append({'run_id': run, 'parity_run_id': parity['parity_run_id'], 'sha256': digest,
-                            'validation': kept, 'recorded_at': '2026-09-18T12:01:00+00:00', 'target_run_id': run,
-                            'parity': parity})
-        ladder['review_binding'] = {'generation': ladder['generation'], 'image': image, 'reviews': reviews,
-                                    'targets': targets}
-        continuation.write_text(json.dumps(ladder))
 
     def resume_proof(self, **updates):
         """What phase 95 of an upgrade reads besides its alert and observation
@@ -1085,25 +1111,75 @@ sys.exit(2)
         self.state.write_text(json.dumps(options))
         return targets
 
-    def test_pass2_preflight_refuses_each_input_before_later_phases(self):
-        self.anchor_record()
-        self.alert_proof()
-        self.assertNotIn('LADDER_GENERATION', self.env)
-        valid = {'PLAN': '1', 'CONFIG_FILE': '', 'CONFIG_LOCAL': str(self.work / 'validated.yaml'),
-                 'PMAX_CONFIRMED_PHASES':'68-migration,89-retention,95-resume',
-                 'PMAX_SIGNED_REVIEW': str(self.signed), 'PMAX_ALERT_CONFIRMED': '1',
-                 'PMAX_SKIPPED_ALERT_SILENT': '1', 'PMAX_NOTIFICATION_CHANNEL': 'test-channel'}
-        for key, value in [('PMAX_RETENTION_CONFIRMED', '90'), ('PMAX_ALERT_CONFIRMED', ''),
-                           ('PMAX_SKIPPED_ALERT_SILENT', '')]:
-            with self.subTest(key=key):
+    def test_phase_00_refuses_each_missing_input_of_the_whole_launch(self):
+        valid = self.launch_inputs()
+        retention = 'a launch requires PMAX_RETENTION_CONFIRMED=91'
+        channel = 'a launch requires PMAX_NOTIFICATION_CHANNEL'
+        wait = 'PMAX_OPERATOR_WAIT_MINUTES must be a whole number from 1 to 1440'
+        for key, value, needle in (
+                ('PMAX_RETENTION_CONFIRMED', '90', retention), ('PMAX_RETENTION_CONFIRMED', '', retention),
+                ('PMAX_RETENTION_CONFIRMED', 'never', retention), ('PMAX_NOTIFICATION_CHANNEL', '', channel),
+                *(('PMAX_OPERATOR_WAIT_MINUTES', bad, wait) for bad in ('0', '1441', '-5', '4h', '1.5', '060'))):
+            with self.subTest(key=key, value=value):
+                self.log.write_text('')
                 result = self.run_phase('00-preflight.sh', **{**valid, key: value})
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn('signed pass requires ' + ('95-resume' if key == 'PMAX_CONFIRMED_PHASES' else key), result.stdout)
+                self.assertIn(needle, result.stdout)
+                self.assertEqual(self.cloud_writes(), [])
+                self.assertFalse(any(c['command'] == 'uv' and 'probe' in c['args'] for c in self.calls()))
         result = self.run_phase('00-preflight.sh', **valid)
         self.assertEqual(result.returncode, 0, result.stdout)
+        # A plan names the inputs and needs none of them.
+        result = self.run_phase('00-preflight.sh', **valid, PLAN='1', PMAX_RETENTION_CONFIRMED='',
+                                PMAX_NOTIFICATION_CHANNEL='')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('PLAN  a launch requires PMAX_RETENTION_CONFIRMED=91 and PMAX_NOTIFICATION_CHANNEL', result.stdout)
         self.set_storage('incremental')
-        result = self.run_phase('00-preflight.sh', **valid)
+        result = self.run_phase('00-preflight.sh', **valid, PMAX_RETENTION_CONFIRMED='91')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('a launch requires PMAX_RETENTION_CONFIRMED=never', result.stdout)
+        result = self.run_phase('00-preflight.sh', **valid, PMAX_RETENTION_CONFIRMED='never')
         self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_phase_00_says_whether_the_launch_waits_and_what_is_left_of_its_day(self):
+        valid = self.launch_inputs()
+        both = '68-migration,89-retention,95-resume'
+        for listed, needle in (
+                (both, 'waits at its stop in phase 85 for the signed review and the alert confirmation, 240 minutes'),
+                ('68-migration,95-resume', 'Proof-only launch: 89-retention and 95-resume are not both listed'),
+                ('68-migration,89-retention', 'Proof-only launch: 89-retention and 95-resume are not both listed')):
+            with self.subTest(listed=listed):
+                result = self.run_phase('00-preflight.sh', **valid, PMAX_CONFIRMED_PHASES=listed)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn(needle, result.stdout)
+                self.assertRegex(result.stdout, r'One launch stays inside one UTC day: \d+ minutes are left until 23:55 UTC')
+        # The day of the launch is over: no minute is left to sign.
+        result = self.run_phase('00-preflight.sh', **valid, PMAX_CONFIRMED_PHASES=both, LAUNCH_DAY='2026-09-18')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('0 minutes are left until 23:55 UTC of 2026-09-18', result.stdout)
+        self.assertIn('will reach its stop with little or no time left to sign', result.stdout)
+
+    def test_the_launch_that_records_a_rollback_needs_no_retention_value_and_no_channel(self):
+        anchor = 'test-image@sha256:anchor'
+        result = self.run_phase('00-preflight.sh', **self.launch_inputs(), PMAX_RETENTION_CONFIRMED='',
+                                PMAX_NOTIFICATION_CHANNEL='', PMAX_CONFIRMED_PHASES='', U11_JOB_IMAGE=anchor,
+                                PMAX_ROLLED_BACK_TO=anchor, U11_FAULT='scheduler')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('is recorded as abandoned', result.stdout)
+        self.assertNotIn('This launch waits', result.stdout)
+
+    def test_phase_00_refuses_an_operator_folder_an_earlier_launch_left(self):
+        valid = self.launch_inputs()
+        folder = self.work / 'deployments' / self.env['PROJECT'] / 'operator'
+        for make in (folder.mkdir, lambda: folder.symlink_to(self.work / 'nowhere')):
+            make()
+            self.log.write_text('')
+            result = self.run_phase('00-preflight.sh', **valid)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(f"deployments/{self.env['PROJECT']}/operator is left from an earlier launch", result.stdout)
+            self.assertFalse(any(c['command'] == 'uv' and 'probe' in c['args'] for c in self.calls()))
+            self.assertEqual(self.cloud_writes(), [])
+            folder.unlink() if folder.is_symlink() else folder.rmdir()
 
     def test_config_record_preserves_object_generation(self):
         result = self.run_phase('65-config.sh')
@@ -1573,7 +1649,8 @@ sys.exit(2)
                'PMAX_LEASE_DRILL_PAUSE_SECONDS': '0', 'BIGQUERY_LOCATION': 'EU',
                'CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT': self.env['RUNTIME_SA'], **values}
         Path(env['WORK_DIR']).mkdir(exist_ok=True)
-        extra += '\necho "EXPORTED ${POPULATION_RUN_ID:-}|${POPULATION_T:-}|${POPULATION_TABLE_ROWS:-}"'
+        extra += ('\necho "EXPORTED ${POPULATION_RUN_ID:-}|${POPULATION_T:-}|${POPULATION_TABLE_ROWS:-}"'
+                  '\necho "PUBLISHED ${PUBLISHED_RUN_RECORD:-} ${PUBLISHED_RUN_RECORD_SHA256:-}"')
         return subprocess.run(['bash', '-c', 'set -euo pipefail; source "$1"; source "$2"\n' + extra,
                                'bash', str(self.functions), str(folder / '75-lease-drill.sh')],
                               env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1626,10 +1703,8 @@ sys.exit(2)
                 won = next(run for run in ran if run.startswith(tag))
                 self.assertTrue(entry['run_id'].endswith('-' + won), entry)
                 self.assertEqual(entry['execution'], 'execution-' + won)
-                # The generation it belongs to: phase 95 compares within it.
                 self.assertEqual(entry['generation'], 'f' * 32)
                 self.assertEqual((entry['run_day'], entry['as_of']), ('2026-09-18', '2026-09-18'))
-                # The run's start, which phase 95 compares with the signed review's rebuild.
                 self.assertLess(entry['started_at'], entry['t'])
                 self.assertRegex(entry['started_at'], r'^2\d{3}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$')
                 self.assertEqual(entry['asset_links_with_policy_summary'], 7)
@@ -1681,6 +1756,40 @@ sys.exit(2)
                 for sql in self.population_sql():
                     self.assertRegex(sql, r'^(SELECT|WITH) ')
                     self.assertNotRegex(sql, r'\b(INSERT|MERGE|UPDATE|DELETE|CREATE|DROP|ALTER)\b')
+
+    def test_phase75_records_the_run_that_published_on_every_route(self):
+        # An upgrade and a first install: the winner, its ledger row and its
+        # report are checked, and its record is handed on by its sha256.
+        path = self.population_records() / 'published-run-evidence-sha256-current.json'
+        for upgrade, winner in (('1', 'owner'), ('1', 'contender'), ('0', 'owner')):
+            with self.subTest(upgrade=upgrade, winner=winner):
+                path.unlink(missing_ok=True)
+                result = self.run_phase75({'winner': winner}, UPGRADE=upgrade)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                record = json.loads(path.read_text())
+                self.assertEqual(sorted(record), sorted([
+                    'run_id', 'report_uri', 'status', 'credential_fingerprint', 'image_digest', 'mode', 'started_at',
+                    'finished_at']))
+                self.assertRegex(record['run_id'], {'owner': '-ldo-', 'contender': '-ldc-'}[winner])
+                self.assertEqual((record['status'], record['mode'], record['image_digest']),
+                                 ('SUCCESS', 'run', self.env['IMAGE_REF']))
+                self.assertIn(f'PUBLISHED {path} {hashlib.sha256(path.read_bytes()).hexdigest()}\n', result.stdout)
+        # A first install has no more of the population proof than that.
+        self.assertIn('release proof not applicable: no previous image', result.stdout)
+        self.assertIn('PROOF  PUBLISHED RUN  WINNER  ' + record['run_id'], result.stdout)
+        self.assertIn('EXPORTED ||\n', result.stdout)
+
+    def test_phase75_of_a_first_install_refuses_a_winner_that_did_not_publish(self):
+        path = self.population_records() / 'published-run-evidence-sha256-current.json'
+        for scenario, needle in (({'publish_status': 'FAILED'}, "has the publish result 'FAILED', not SUCCESS"),
+                                 ({'report': 'fail'}, 'it is not a PASS report')):
+            with self.subTest(scenario=scenario):
+                result = self.run_phase75(scenario, UPGRADE='0')
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(needle, result.stdout)
+                self.assertIn('phase 75 stopped: the run that published the live tables did not pass its checks',
+                              result.stdout)
+                self.assertFalse(path.exists())
 
     def test_phase75_refuses_a_winner_that_is_not_this_candidates_published_run(self):
         other = self.env['IMAGE_REF'][:-len('current')] + 'other'
@@ -1894,12 +2003,9 @@ sys.exit(2)
         (records / 'source-characterization-rows.json').write_text('{}')
         # The pass-1 observation floor an upgrade continuation holds.
         floor = [{'row_count': '12', 'observed_days': '3', 'latest_observed_day': '2026-09-18'}]
-        for name in (f"observation-before-sha256-current-{'f' * 32}-pass1.json",
-                     f"observation-before-sha256-current-{'f' * 32}-pass2.json", 'observation-before.json'):
+        for name in (f"observation-before-sha256-current-{'f' * 32}-pass1.json", 'observation-before.json'):
             (records / name).write_text(json.dumps(floor))
-        # The pass-1 SKIPPED proof the driver's hook after phase 75 keeps, and
-        # the anchor an upgrade names, as phase 25 records it.
-        shutil.copy2(self.lease_proof(), records / 'lease-drill-evidence-sha256-current-pass1.json')
+        # The anchor an upgrade names, as phase 25 records it.
         self.anchor_record()
         for name in ('rollback-anchor.txt', 'previous-image.txt'):
             shutil.copy2(self.population_records() / name, records / name)
@@ -2049,7 +2155,10 @@ sys.exit(2)
                 self.assertIn('release proof not applicable: no previous image', result.stdout)
                 self.assertIn('LOOKER PRECHECK precheck', result.stdout)
                 self.assertEqual(self.checker_calls(), [])
-                self.assertFalse(any('--label=stage:ladder-75' in c['args'] for c in self.calls()))
+                # The one read of the proof is the winner's ledger row.
+                [read] = [c['args'][-1] for c in self.calls() if '--label=stage:ladder-75' in c['args']]
+                self.assertIn('publish_status', read)
+                self.assertNotIn('INFORMATION_SCHEMA', read)
         self.assertEqual(self.population_evidence(), [])
 
     def test_phase75_plan_prints_the_population_proof_and_the_lint_passes(self):
@@ -2383,6 +2492,13 @@ start = float(os.environ['U11_LABEL_SPAWNED'])
 target = next(a for a in reversed(args) if not a.startswith('-'))
 rule = json.loads(os.environ['U11_LABEL_RULES']).get(target, {})
 time.sleep(max(0.0, start + rule.get('delay', 0.2) - time.time()))
+# `after` holds this answer until the read of another target has ended, however
+# long a busy machine takes to start it; half a minute bounds the wait.
+times, limit = os.environ['U11_LABEL_TIMES'], time.time() + 30
+while 'after' in rule and time.time() < limit:
+    if os.path.exists(times) and any(json.loads(x)['target'] == rule['after'] for x in open(times) if x.endswith('\n')):
+        break
+    time.sleep(0.02)
 env = os.environ['U11_LABEL_ENV']
 labels = {'app': 'pmax', 'env': 'other' if rule.get('answer') == 'mismatch' else env, 'keep': 'yes'}
 code = 1 if rule.get('answer') == 'fail' else 0
@@ -2464,14 +2580,14 @@ sys.exit(code)
         config = load_config(str(self.config))
         # The first read runs alone; the second dataset is the earliest of the ones read at once.
         first = f"{config.deployment.project}:{list(dict.fromkeys(vars(config.datasets).values()))[1]}"
-        rules = {first: {'answer': 'mismatch', 'delay': 1.0},
-                 f'gs://{config.buckets.report_bucket}': {'answer': 'fail', 'delay': 0}}
+        bucket = f'gs://{config.buckets.report_bucket}'
+        rules = {first: {'answer': 'mismatch', 'after': bucket}, bucket: {'answer': 'fail', 'delay': 0}}
         result, reads, _datasets, _config = self.label_capture(rules)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('resource labels do not match app=pmax and configured env', result.stdout)
         self.assertNotIn('resource label describe failed', result.stdout)
         ends = {r['target']: r['end'] for r in reads}
-        self.assertLess(ends[f'gs://{config.buckets.report_bucket}'], ends[first])
+        self.assertLess(ends[bucket], ends[first])
 
     def test_phase80_a_locked_credential_store_is_read_again_at_most_twice(self):
         config = load_config(str(self.config))
@@ -3376,7 +3492,7 @@ else:
         self.seed_options(protected=True)
         result = self.run_phase('89-retention.sh')
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('phase 89 retention preview or never-expire guard failed', result.stdout)
+        self.assertIn('retention never-expire guard: refused test-pmax-project.pmax_raw.raw_observations', result.stdout)
         self.assertFalse(any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
                              for c in self.calls()))
 
@@ -3570,13 +3686,16 @@ else:
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn('phase-88', result.stdout)
                 self.assertFalse(any(c['command'] in ('gcloud', 'bq', 'retention_sql') for c in self.calls()))
-        self.rehearsal()
+        # An incremental stop shows no change, so one that appears after it is refused.
         self.set_storage('incremental')
         self.rehearsal()
         self.seed_options()
-        result = self.run_phase('89-retention.sh')
+        self.state.write_text(json.dumps(dict.fromkeys(json.loads(self.state.read_text()))))
+        shown = self.shown_changes(self.env['CONFIG_LOCAL'])
+        self.seed_options()
+        result = self.run_phase('89-retention.sh', RETENTION_SHOWN_SHA256=shown)
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('all NULL', result.stdout)
+        self.assertIn('the change list is not the one that was shown', result.stdout)
         self.assertFalse(any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
                              for c in self.calls()))
 
@@ -3628,8 +3747,8 @@ else:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
-    def test_pass2_preflight_validates_anchor_before_credential_probe(self):
-        self.alert_proof()
+    def test_preflight_validates_anchor_before_credential_probe(self):
+        self.active_generation()
         self.anchor_record()
         checkout = self.work / 'anchor'
         source = checkout / 'src' / 'pmax_pack'
@@ -3640,8 +3759,6 @@ else:
         saved = self.work / 'anchor.yaml'
         saved.write_text(self.config.read_text())
         valid = {'CONFIG_FILE': '', 'CONFIG_LOCAL': str(self.work / 'validated.yaml'),
-                 'PMAX_SIGNED_REVIEW': str(self.signed), 'PMAX_ALERT_CONFIRMED': '1',
-                 'PMAX_SKIPPED_ALERT_SILENT': '1', 'PMAX_NOTIFICATION_CHANNEL': 'test-channel',
                  'PMAX_ANCHOR_CHECKOUT': str(checkout), 'PMAX_ANCHOR_CONFIG': str(saved)}
         for missing in (source / 'cli.py', checkout / 'pyproject.toml'):
             with self.subTest(missing=missing.name):
@@ -3711,19 +3828,12 @@ else:
             listing.write_text('{}')
         return path
 
-    def signed_inputs(self):
+    def launch_inputs(self):
+        """A launch of the seeded generation: the records phase 00 reads and
+        the configuration it takes from the live object."""
         self.anchor_record()
-        self.alert_proof()
-        marker = self.work/'deployments'/self.env['PROJECT']/'resume-evidence-sha256-current.json'
-        completed = False
-        if marker.exists():
-            try:
-                value = json.loads(marker.read_text())
-                completed = isinstance(value, dict) and value.get('resumed') is True and value.get('generation') == 'f'*32
-            except ValueError: pass
-        return {'CONFIG_FILE': '', 'CONFIG_LOCAL': str(self.work / 'validated.yaml'),
-                'PMAX_SIGNED_REVIEW': str(self.signed), 'PMAX_ALERT_CONFIRMED': '' if completed else '1',
-                'PMAX_SKIPPED_ALERT_SILENT': '' if completed else '1', 'PMAX_NOTIFICATION_CHANNEL': 'test-channel'}
+        self.active_generation()
+        return {'CONFIG_FILE': '', 'CONFIG_LOCAL': str(self.work / 'validated.yaml')}
 
     def run_idle(self, shell='bash', **values):
         return subprocess.run([shell, '-c',
@@ -3833,6 +3943,223 @@ exit 9
                                                      folder)
                 self.assertEqual(result.returncode, 5, result.stderr)
                 self.assertEqual((lines, result.stderr), ([], ''))
+
+    def check_operator_wait(self, setup, *, end, paths=('first file',), deadline=30,
+                            ready=(), accepted=(), errors=(), progress=(), plan=False):
+        from datetime import UTC, datetime
+        utc = datetime.fromtimestamp(deadline, UTC).strftime('%Y-%m-%dT%H:%M:%SZ')
+        for shell in self.SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as folder:
+                script = r'''
+unset PMAX_TEST_OPERATOR_WAIT_SECONDS
+a="${out%/*}/first file"
+b="${out%/*}/second"
+t=0
+operator_wait_now() { echo "$t"; }
+after_sleep() { :; }
+operator_wait_sleep() {
+  t=$((t + $1))
+  (( t <= 10000 && $1 > 0 )) || exit 99
+  after_sleep "$1"
+}
+check_ready() { :; }
+ready() { echo "ready $t" >>"$out"; check_ready; }
+OPERATOR_WAIT_SHA256=(stale)
+''' + setup + f'''
+PLAN={int(plan)}
+set -- {' '.join(shlex.quote(str(Path(folder) / p)) for p in paths)}
+status=0
+wait_for_operator_files {deadline} ready "$@" || status=$?
+echo "end $t" >>"$out"
+if [[ -n "${{OPERATOR_WAIT_SHA256[0]-}}" ]]; then
+  printf '%s\\n' "${{OPERATOR_WAIT_SHA256[@]}}" >>"$out"
+fi
+exit "$status"
+'''
+                result, lines = self.run_exit_script(shell, script, folder)
+                self.assertEqual(result.returncode, 0 if accepted or plan else 1, result.stderr)
+                hashes = [hashlib.sha256(data).hexdigest() for data in accepted]
+                self.assertEqual(lines, [f'ready {t}' for t in ready] + [f'end {end}'] + hashes)
+                messages = [f'PLAN  wait for {p}' if plan else f'WAIT  {p} until {utc}' for p in paths]
+                self.assertEqual(result.stdout.replace(folder + '/', '').splitlines(),
+                                 messages + [f'{minutes} minutes left until {utc}' for minutes in progress])
+                self.assertEqual(result.stderr.replace(folder + '/', '').splitlines(),
+                                 [line.replace('DEADLINE', utc) for line in errors])
+
+    def test_phase90_waits_until_an_hour_after_the_last_failed_execution(self):
+        """On a clock of its own: the newest counts, a drill or not, wherever it stands in the list."""
+        from datetime import UTC, datetime
+        base = int(datetime(2026, 12, 19, 12, tzinfo=UTC).timestamp())
+        failed, cancelled = {'failedCount': 1}, {}
+        for shell in self.SHELLS:
+            for name, rows, hour, slept, message in (
+                    ('no execution', (), 12, 0, ''),
+                    ('a success', ((20, {'succeededCount': 1}),), 12, 0, ''),
+                    ('an hour ago', ((61, failed),), 12, 0, ''),
+                    ('twenty minutes ago', ((300, failed), (20, failed), (5, {'succeededCount': 1}), (90, failed)), 12,
+                     40 * 60 + 1, 'waiting until 2026-12-19T12:40:01Z'),
+                    ('cancelled', ((20, cancelled),), 12, 40 * 60 + 1, 'waiting until 2026-12-19T12:40:01Z'),
+                    ('too late', ((20, failed),), 23.4, None, 'past the end of this launch'),
+                    ('no time', (('x', failed),), 12, None, 'phase 90 cannot tell when the last execution failed')):
+                with self.subTest(shell=shell, name=name), tempfile.TemporaryDirectory() as folder:
+                    now = base + int((hour - 12) * 3600)
+                    (Path(folder) / 'idle-executions.json').write_text(json.dumps([{'status': {
+                        'completionTime': minutes if minutes == 'x' else
+                        f'{datetime.fromtimestamp(now - minutes * 60, UTC):%Y-%m-%dT%H:%M:%S.%fZ}', **counts}}
+                        for minutes, counts in rows]))
+                    result, lines = self.run_exit_script(shell, f'''
+EXIT_CLEANUPS=()
+WORK_DIR={shlex.quote(folder)}
+PLAN=0
+LAUNCH_DAY=2026-12-19
+t={now}
+operator_wait_now() {{ echo "$t"; }}
+operator_wait_sleep() {{ t=$((t + $1)); }}
+wait_for_closed_alert
+echo "slept $((t - {now}))" >>"$out"
+''', folder)
+                    self.assertEqual(lines, [] if slept is None else [f'slept {slept}'], result.stderr)
+                    self.assertEqual(result.returncode, int(slept is None), result.stderr)
+                    self.assertIn(message, result.stdout + result.stderr)
+
+    def test_operator_wait_file_appears_at_third_poll(self):
+        self.check_operator_wait(r'''
+after_sleep() { if (( t == 10 )); then printf 'private bytes\n' >"$a"; fi; }
+''', end=15, ready=(15,), accepted=(b'private bytes\n',))
+
+    def test_operator_wait_changed_bytes_need_two_equal_polls(self):
+        self.check_operator_wait(r'''
+printf old >"$a"
+printf stable >"$b"
+after_sleep() { if (( t == 5 )); then printf new >"$a"; fi; }
+''', paths=('second', 'first file'), end=10, ready=(10,), accepted=(b'stable', b'new'))
+
+    def test_operator_wait_file_link_refused_before_any_read(self):
+        for target in ('"$a"', '"$a.absent"'):
+            with self.subTest(target=target):
+                self.check_operator_wait(r'''
+printf private >"$a"
+operator_wait_sha256() { echo read >>"$out"; return 1; }
+ln -s ''' + target + ''' "$b"
+''', paths=('first file', 'second'), end=0, errors=('deploy: refusing link in operator path second',))
+
+    def test_operator_wait_folder_link_refused_before_any_read(self):
+        self.check_operator_wait(r'''
+printf private >"$a"
+ln -s "${out%/*}" "$b"
+operator_wait_sha256() { echo read >>"$out"; return 1; }
+''', paths=('first file', 'second/first file'), end=0,
+            errors=('deploy: refusing link in operator path second/first file',))
+
+    def test_operator_wait_empty_file_does_not_count(self):
+        self.check_operator_wait(r'''
+: >"$a"
+''', deadline=15, end=15, errors=('deploy: deadline DEADLINE reached waiting for stable file first file',))
+
+    def test_operator_wait_directory_does_not_count(self):
+        self.check_operator_wait(r'''
+mkdir "$a"
+operator_wait_sha256() { echo read >>"$out"; return 1; }
+''', deadline=15, end=15, errors=('deploy: deadline DEADLINE reached waiting for stable file first file',))
+
+    def test_operator_wait_read_failure_returns_even_in_a_condition(self):
+        self.check_operator_wait(r'''
+printf complete >"$a"
+operator_wait_sha256() { return 7; }
+''', end=0)
+
+    def test_operator_wait_only_names_the_missing_file_at_deadline(self):
+        self.check_operator_wait(r'''
+printf complete >"$a"
+''', paths=('first file', 'second'), deadline=15, end=15,
+            errors=('deploy: deadline DEADLINE reached waiting for stable file second',))
+
+    def test_operator_wait_both_files_arrive_one_poll_too_late(self):
+        self.check_operator_wait(r'''
+after_sleep() { printf late >"$a"; printf late >"$b"; }
+operator_wait_sha256() { echo read >>"$out"; return 1; }
+''', paths=('first file', 'second'), deadline=4, end=5,
+            errors=('deploy: deadline DEADLINE reached waiting for stable file first file',
+                    'deploy: deadline DEADLINE reached waiting for stable file second'))
+
+    def test_operator_wait_clock_jumps_past_deadline(self):
+        self.check_operator_wait(r'''
+printf complete >"$a"
+after_sleep() { t=9000; }
+''', end=9000, errors=('deploy: deadline DEADLINE reached waiting for stable file first file',))
+
+    def test_operator_wait_ready_retries_after_two_fresh_reads(self):
+        self.check_operator_wait(r'''
+printf original >"$a"
+printf stable >"$b"
+check_ready() {
+  echo hidden
+  if (( t < 25 )); then
+    printf 'sign in again\nhidden detail\n' >&2
+    exit 7
+  fi
+}
+after_sleep() { if (( t == 20 )); then printf edited >"$a"; fi; }
+''', paths=('first file', 'second'), end=25, ready=(5, 15, 25),
+            accepted=(b'edited', b'stable'), errors=('sign in again',))
+
+    def test_operator_wait_ready_fails_until_deadline(self):
+        for deadline in (40, 45):
+            with self.subTest(deadline=deadline):
+                pending = ('deploy: deadline DEADLINE reached waiting for stable file first file',) if deadline == 45 else ()
+                self.check_operator_wait(r'''
+printf complete >"$a"
+check_ready() {
+  if (( t == 15 )); then echo 'other error' >&2; else echo 'login [*]' >&2; fi
+  return 3
+}
+''', deadline=deadline, end=deadline, ready=(5, 15, 25, 35),
+                    errors=('login [*]', 'other error', *pending,
+                            'deploy: deadline DEADLINE reached; the check of the files that came: login [*]'))
+
+    def test_operator_wait_ready_returns_too_late(self):
+        for finish in (30, 31):
+            with self.subTest(finish=finish):
+                self.check_operator_wait(r'''
+printf complete >"$a"
+operator_wait_now() { if [[ -s "$out.late" ]]; then cat "$out.late"; else echo "$t"; fi; }
+check_ready() { echo ''' + str(finish) + ''' >"$out.late"; }
+''', end=5, ready=(5,),
+                    errors=('deploy: deadline DEADLINE reached; the check of the files that came: it ended too late',))
+
+    def test_operator_wait_reports_minutes_by_elapsed_time(self):
+        self.check_operator_wait(r'''
+PMAX_TEST_OPERATOR_WAIT_SECONDS=100
+after_sleep() { [[ "$1" == 100 ]] || exit 99; }
+''', deadline=900, end=900, progress=(10, 5),
+            errors=('deploy: deadline DEADLINE reached waiting for stable file first file',))
+
+    def test_operator_wait_plan_never_polls(self):
+        self.check_operator_wait(r'''
+ln -s "$b" "$a"
+operator_wait_now() { echo clock >>"$out"; return 1; }
+uv() { echo read >>"$out"; return 1; }
+''', paths=('first file', 'second'), plan=True, end=0)
+
+    def test_operator_wait_sigterm_runs_cleanup_and_fails_launch(self):
+        for shell in self.SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as folder:
+                result, lines = self.run_exit_script(shell, r'''
+timing_begin launch
+register_exit_cleanup 'echo cleaned >>"$out"'
+t=0
+operator_wait_now() { echo "$t"; }
+operator_wait_sleep() {
+  t=$((t + 5))
+  echo "pause $t" >>"$out"
+  trap -p TERM >>"$out"
+  if (( t == 10 )); then kill -TERM $$; fi
+}
+wait_for_operator_files 30 true "$out.missing"
+''', folder)
+                self.assertEqual(lines, ['pause 5', 'pause 10', 'cleaned'], result.stderr)
+                self.assertEqual([x.split()[-1] for x in result.stdout.splitlines() if x.startswith('TIMING launch ')],
+                                 ['result=failed'], result.stdout)
 
     POLL_SCRIPT = r"""
 source "$POLL_FILE"
@@ -4186,47 +4513,23 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f'human-owned phase {phase} needs the operator', result.stderr)
 
-    def test_signed_pass_requires_89_before_consuming_signature(self):
-        result = self.run_phase('00-preflight.sh', **self.signed_inputs(),
-                                PMAX_CONFIRMED_PHASES='68-migration,95-resume')
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('signed pass requires 89-retention', result.stdout)
-        self.assertFalse(any(c['command'] == 'uv' and 'probe' in c['args'] for c in self.calls()))
-
-    def test_signed_pass_additional_inputs_have_specific_refusals(self):
-        valid = self.signed_inputs()
-        for key, value, needle in [
-            ('PMAX_NOTIFICATION_CHANNEL', '', 'signed pass requires PMAX_NOTIFICATION_CHANNEL'),
-            ('PMAX_SIGNED_REVIEW', str(self.work / 'missing.yaml'), 'PMAX_SIGNED_REVIEW must name'),
-            ('PMAX_RETENTION_CONFIRMED', '90', 'signed pass requires PMAX_RETENTION_CONFIRMED=91'),
-        ]:
-            with self.subTest(key=key):
-                result = self.run_phase('00-preflight.sh', **{**valid, key: value})
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn(needle, result.stdout)
-        self.set_storage('incremental')
-        result = self.run_phase('00-preflight.sh', **valid, PMAX_RETENTION_CONFIRMED='91')
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('signed pass requires PMAX_RETENTION_CONFIRMED=never', result.stdout)
-
-    def test_first_deploy_signed_pass_does_not_require_anchor(self):
-        # The signed pass of a first deploy whose Job does not exist yet.
+    def test_a_first_install_whose_job_does_not_exist_yet_requires_no_anchor(self):
         self.seed_continuation(upgrade=False)
-        valid = self.signed_inputs()
+        valid = self.launch_inputs()
         result = self.run_phase('00-preflight.sh', **{**valid, 'UPGRADE': '0',
             'CONFIG_FILE': str(self.config), 'PMAX_ANCHOR_CHECKOUT': '', 'PMAX_ANCHOR_CONFIG': ''})
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse(any(c['command'] == 'git' for c in self.calls()))
 
-    def test_signed_upgrade_requires_verified_anchor_commit(self):
-        result = self.run_phase('00-preflight.sh', **self.signed_inputs(), U11_FAULT='wrong_anchor')
+    def test_an_upgrade_requires_a_verified_anchor_commit(self):
+        result = self.run_phase('00-preflight.sh', **self.launch_inputs(), U11_FAULT='wrong_anchor')
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('anchor source commit', result.stdout)
         self.assertFalse(any(c['command'] == 'uv' and 'probe' in c['args'] for c in self.calls()))
 
-    def test_signed_upgrade_anchor_digest_is_the_pre_upgrade_image(self):
+    def test_the_anchor_digest_of_an_upgrade_is_the_pre_upgrade_image(self):
         # The Job runs the candidate: the pre-upgrade image is previous-image.txt.
-        inputs = self.signed_inputs()
+        inputs = self.launch_inputs()
         pointer = self.work / 'deployments' / self.env['PROJECT'] / 'previous-image.txt'
         pointer.write_text('test-image@sha256:older\n')
         result = self.run_phase('00-preflight.sh', **inputs)
@@ -4241,9 +4544,9 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         anchor = self.anchor_record()
         anchor.write_text(anchor.read_text().replace('test-image@sha256:anchor', self.env['IMAGE_REF']))
         pointer.unlink()
-        result = self.run_phase('00-preflight.sh', **inputs, PMAX_IMAGE_REF=self.env['IMAGE_REF'] + '-candidate')
-        self.assertNotIn('anchor_digest is not the image', result.stdout)
-        self.assertNotIn('previous-image.txt is missing', result.stdout)
+        result = self.run_phase('00-preflight.sh', **inputs,
+                                PMAX_IMAGE_REF=self.env['IMAGE_REF'].replace(':current', ':new'))
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_idle_gate_accepts_large_complete_execution_history(self):
         result = self.run_idle(U11_FAULT='large_execution_list')
@@ -4279,12 +4582,12 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         record_dir.mkdir(parents=True, exist_ok=True)
         (record_dir / 'first-run-evidence-sha256-current.json').write_text(json.dumps({
             'mode': 'run', 'status': 'SUCCESS', 'image_digest': self.env['IMAGE_REF'], 'run_id': 'first-run-fixture'}))
-        result = self.run_phase('00-preflight.sh', **self.signed_inputs(),
+        result = self.run_phase('00-preflight.sh', **self.launch_inputs(),
                                 PMAX_ANCHOR_CHECKOUT='', PMAX_ANCHOR_CONFIG='')
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(yaml.safe_load(Path(self.env['U11_REMOTE_CONFIG']).read_text()).get('storage'), 'window')
         (record_dir / 'resume-evidence-sha256-current.json').write_text(json.dumps(self.whole_completion()))
-        result = self.run_phase('00-preflight.sh', **self.signed_inputs(),
+        result = self.run_phase('00-preflight.sh', **self.launch_inputs(),
                                 PMAX_ANCHOR_CHECKOUT='', PMAX_ANCHOR_CONFIG='')
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('PMAX_ANCHOR_CHECKOUT', result.stdout)
@@ -4292,7 +4595,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         data = yaml.safe_load(remote_config.read_text())
         data.pop('storage')
         remote_config.write_text(yaml.safe_dump(data))
-        result = self.run_phase('00-preflight.sh', **self.signed_inputs())
+        result = self.run_phase('00-preflight.sh', **self.launch_inputs())
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('upgrade requires an explicit storage key', result.stdout)
 
@@ -4353,10 +4656,8 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         calls = self.calls()
         reads = [calls.index(c) for c in self.recheck_calls()]
         self.assertEqual(len(reads), 3)
-        preview = max(i for i, c in enumerate(calls) if c['command'] == 'uv' and 'retention' in c['args']
-                      and '--apply' not in c['args'])
-        [apply] = [i for i, c in enumerate(calls) if c['command'] == 'uv' and '--apply' in c['args']]
-        self.assertLess(preview, reads[0])
+        [apply] = [i for i, c in enumerate(calls) if c['command'] == 'uv' and 'retention' in c['args']]
+        self.assertIn('--apply', calls[apply]['args'])
         self.assertLess(reads[-1], apply)
         self.assertTrue(any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
                             for c in calls))
@@ -4432,13 +4733,16 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                 self.assertNotIn('--population-run-id', apply)
             with self.subTest(phase='95-resume.sh', values=values):
                 launch = self.resume_launch()
+                self.seed_options(differing=False)
                 if values.get('UPGRADE') == '0':
                     self.first_install_continuation()
                 self.log.write_text('')
                 result = self.run_phase('95-resume.sh', **launch, **values, **empty)
                 self.assertEqual(result.returncode, 0, result.stdout)
                 self.assertIn('release proof not applicable: no previous image', result.stdout)
-                self.assertNotIn('PROOF  RESUME', result.stdout)
+                self.assertNotIn("holds this launch's twin proof", result.stdout)
+                self.assertIn(f'PROOF  RESUME  the signed review names {self.POPULATION_RUN_ID}, the run that '
+                              'published the live tables', result.stdout)
                 self.assertNotIn('RE-CHECK', result.stdout)
                 self.assertEqual(self.recheck_calls(), [])
                 self.assertEqual(len(self.scheduler_calls('resume')), 1)
@@ -4451,7 +4755,6 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         before = [{'row_count': '10', 'observed_days': '2', 'latest_observed_day': '2026-09-17'}]
         pass1 = directory / f"observation-before-sha256-current-{'f' * 32}-pass1.json"
         pass1.write_text(json.dumps(before))
-        pass1.with_name(pass1.name.replace('-pass1', '-pass2')).write_text(json.dumps(before))
         (directory / 'observation-before.json').write_text(json.dumps(before))
         self.seed_continuation()
         self.resume_proof()
@@ -4506,6 +4809,221 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         self.assertLess(result.stdout.index('PROOF  RESUME'), result.stdout.index('PROOF  RE-CHECK'))
         self.assert_read_only()
 
+    # The state check before the retention apply and before the resume
+    # (assert_launch_state): what each difference says. The answers and their
+    # changes are in deploy/tests/fakes/launch_state.py.
+    JOB_CHANGED = 'the Job is not as phase 50 left it'
+    SCHEDULER_CHANGED = 'the Scheduler job is not as phase 60 left it'
+    POLICY_CHANGED = 'the failed-job alert policy is not as phase 90 left it'
+    STATE_CHANGES = {
+        'job arguments': ('job state differs (command and arguments)', JOB_CHANGED),
+        'job environment': ('job state differs (environment)', JOB_CHANGED),
+        'job secret version': ('job state differs (secret volume)', JOB_CHANGED),
+        'scheduler state': ('Scheduler job differs (state)', SCHEDULER_CHANGED),
+        'scheduler schedule': ('Scheduler job differs (schedule)', SCHEDULER_CHANGED),
+        'scheduler time zone': ('Scheduler job differs (time zone)', SCHEDULER_CHANGED),
+        'scheduler target': ('Scheduler job differs (target)', SCHEDULER_CHANGED),
+        'scheduler method': ('Scheduler job differs (method)', SCHEDULER_CHANGED),
+        'scheduler caller': ('Scheduler job differs (caller)', SCHEDULER_CHANGED),
+        'policy disabled': ('failed-job alert policy differs (enabled)', POLICY_CHANGED),
+        'policy state unset': ('failed-job alert policy differs (enabled)', POLICY_CHANGED),
+        'policy channel': ('failed-job alert policy differs (notification channel)', POLICY_CHANGED),
+        'policy missing': ('failed-job alert policy differs (missing)', POLICY_CHANGED),
+    }
+    # The rest of the check: (what changes in the launch, what it says).
+    OTHER_CHANGES = (
+        ({'CONFIG_GENERATION': '6'}, 'the config object has another generation than phase 65 recorded'),
+        ({'U11_FAULT': 'config_drift'}, 'config object content changed since preflight'),
+        ({'LAUNCH_PRODUCT_TREE': 'e' * 40}, 'the product folder at HEAD is not the one this launch started from'),
+        ({'LAUNCH_PRODUCT_TREE': ''}, 'the product folder at HEAD is not the one this launch started from'),
+        ({'OPERATOR_IDENTITY': 'other@example.test'}, 'is not the operator this launch started with'),
+        ({'U11_FAULT': 'login_expired'}, 'the gcloud login of the operator gives no token'),
+        ({'U11_FAULT': 'adc_mismatch'}, 'retention: ADC principal differs from the CLI account'),
+    )
+
+    def assert_state_refused(self, result, *needles):
+        """The launch ended on a difference: named, without a value, before
+        any retention statement, apply, re-check or Scheduler write."""
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        for needle in needles:
+            self.assertIn(needle, result.stdout)
+        for value in ('CHANGED-VALUE', 'TEST_CLI_TOKEN_NEVER_PRINT', 'TEST_ADC_TOKEN_NEVER_PRINT', '; deploying'):
+            self.assertNotIn(value, result.stdout)
+        self.assertFalse([c for c in self.calls() if c['command'] == 'retention_sql'])
+        self.assertFalse([c for c in self.calls() if c['command'] == 'uv' and 'retention' in c['args']])
+        self.assertEqual(self.recheck_calls(), [])
+        self.assertEqual(self.scheduler_calls('update') + self.scheduler_calls('resume'), [])
+
+    def test_the_resume_stops_on_each_change_of_the_job_the_scheduler_and_the_alert_policy(self):
+        import launch_state
+        self.assertEqual(set(self.STATE_CHANGES), set(launch_state.CHANGES) - {'policy channel by project number'})
+        values = self.resume_launch()
+        for change, (names, where) in self.STATE_CHANGES.items():
+            with self.subTest(change=change):
+                self.log.write_text('')
+                result = self.run_phase('95-resume.sh', **values, U11_STATE_CHANGE=change)
+                self.assert_state_refused(result, names, '95-resume stopped: ' + where)
+
+    def test_the_resume_stops_on_a_change_of_the_config_the_operator_or_the_product_folder(self):
+        values = self.resume_launch()
+        for change, needle in self.OTHER_CHANGES:
+            with self.subTest(change=change):
+                self.log.write_text('')
+                self.assert_state_refused(self.run_phase('95-resume.sh', **values, **change), needle)
+
+    def test_the_retention_apply_stops_on_the_same_changes(self):
+        self.rehearsal()
+        self.seed_options()
+        for change in ('job arguments', 'scheduler target', 'policy disabled'):
+            with self.subTest(change=change):
+                self.log.write_text('')
+                names, where = self.STATE_CHANGES[change]
+                self.assert_state_refused(self.run_phase('89-retention.sh', U11_STATE_CHANGE=change),
+                                          names, '89-retention stopped: ' + where)
+        for change, needle in self.OTHER_CHANGES:
+            with self.subTest(change=change):
+                self.log.write_text('')
+                self.assert_state_refused(self.run_phase('89-retention.sh', **change), needle)
+
+    def test_the_wait_takes_the_files_only_with_both_logins_of_the_operator(self):
+        """The ready command itself, on the answers of both logins."""
+        def ready(**values):
+            return subprocess.run(['bash', '-c', 'set -euo pipefail; source "$1"; operator_login_works', 'bash',
+                                   str(self.functions)], env={**self.env, **values}, text=True, capture_output=True)
+        result = ready()
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
+        for change, reason in (({'U11_FAULT': 'login_expired'}, 'the gcloud login of the operator gives no token'),
+                               ({'U11_FAULT': 'adc_mismatch'}, 'ADC'),
+                               ({'OPERATOR_IDENTITY': 'other@example.test'}, 'is not the operator')):
+            with self.subTest(change=change):
+                result = ready(**change)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('the launch waits for a working login of', result.stderr)
+                self.assertIn(reason, result.stderr)
+
+    def test_a_login_that_hangs_ends_the_launch_after_fifteen_seconds(self):
+        self.rehearsal()
+        started = time.monotonic()
+        result = self.run_phase('89-retention.sh', U11_FAULT='login_hangs')
+        # The fake's login answers after a minute; the rest is the phase itself.
+        self.assertLess(time.monotonic() - started, 55)
+        self.assert_state_refused(result, 'gcloud gave no token within 15 seconds',
+                                  'the gcloud login of the operator gives no token')
+
+    def test_the_alert_policy_may_name_the_channel_by_the_project_number(self):
+        values = self.resume_launch()
+        result = self.run_phase('95-resume.sh', **values, PROJECT_NUMBER='1',
+                                U11_STATE_CHANGE='policy channel by project number')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(self.scheduler_calls('resume')), 1)
+
+    def test_an_expiry_put_back_after_the_retention_apply_stops_the_resume(self):
+        values = self.resume_launch()
+        [table, _] = self.seed_options()
+        result = self.run_phase('95-resume.sh', **values)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('95-resume stopped: the retention is not as phase 89 left it; the Scheduler stays paused',
+                      result.stdout)
+        self.assertIn(f'ALTER TABLE `{table}`', result.stdout)
+        self.assertFalse(any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
+                             for c in self.calls()))
+        self.assertEqual(self.scheduler_calls('update') + self.scheduler_calls('resume'), [])
+
+    def test_phase89_applies_the_change_list_the_stop_showed_and_no_other(self):
+        self.rehearsal()
+        [table, other] = self.seed_options()
+        shown = self.shown_changes(self.env['CONFIG_LOCAL'])
+        def apply(**values):
+            self.log.write_text('')
+            return self.run_phase('89-retention.sh', **values)
+        def altered():
+            return [c['args'][0] for c in self.calls() if c['command'] == 'retention_sql'
+                    and c['args'][0].startswith('ALTER TABLE')]
+        # Without the hash the apply is never started.
+        for value in ('', 'not-a-hash'):
+            result = apply(RETENTION_SHOWN_SHA256=value)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn('phase 89 requires the sha256 of the change list phase 85 of this launch showed', result.stdout)
+            self.assertFalse(any(c['command'] == 'uv' and 'retention' in c['args'] for c in self.calls()))
+        # A table changed since the stop: no statement and no record.
+        options = json.loads(self.state.read_text())
+        self.state.write_text(json.dumps({**options, table: 31}))
+        result = apply(RETENTION_SHOWN_SHA256=shown)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('the change list is not the one that was shown', result.stdout)
+        self.assertEqual(altered(), [])
+        self.assertFalse((self.work / 'deployments' / self.env['PROJECT'] / f'retention-{self.RETENTION_KEY}.json').exists())
+        self.state.write_text(json.dumps(options))
+        result = apply(RETENTION_SHOWN_SHA256=shown)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(altered()), 2)
+        [call] = [c['args'] for c in self.calls() if c['command'] == 'uv' and 'retention' in c['args']]
+        self.assertEqual(call[call.index('--shown-changes-sha256') + 1], shown)
+        self.assertEqual(call[call.index('--launch-day') + 1], self.env['LAUNCH_DAY'])
+
+    def lock_driver(self):
+        """The ladder driver with empty phases, the 10-apis one of a live
+        launch without end, and the folder of its records."""
+        command, env, records = self.make_followup_driver()
+        for phase in (records.parents[1] / 'deploy/phases').glob('[0-9]*.sh'):
+            phase.unlink()
+            phase.write_text(':\n')
+        (records.parents[1] / 'deploy/phases/10-apis.sh').write_text('while [[ "$PLAN" -eq 0 ]]; do sleep 0.1; done\n')
+        return command, env, records
+
+    def start_launch(self, command, env):
+        """A launch that has taken the lock and waits in phase 10."""
+        out = self.work / 'running.out'
+        with out.open('w') as stream:
+            launch = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=stream,
+                                      stderr=subprocess.STDOUT)
+        self.addCleanup(launch.wait)
+        self.addCleanup(launch.kill)
+        deadline = time.monotonic() + 120
+        while 'PHASE 10-apis' not in out.read_text():
+            self.assertIsNone(launch.poll(), out.read_text())
+            self.assertLess(time.monotonic(), deadline, out.read_text())
+            time.sleep(0.1)
+        return launch
+
+    def test_a_second_launch_is_refused_while_one_runs_and_reads_and_changes_nothing(self):
+        command, env, records = self.lock_driver()
+        running = self.start_launch(command, env)
+        def records_now():
+            return {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in records.iterdir()}
+        before = records_now()
+        self.log.write_text('')
+        second = subprocess.run(command, env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        self.assertNotEqual(second.returncode, 0, second.stdout)
+        self.assertIn('another launch is working on deployments/test-pmax-project; this one read and changed nothing',
+                      second.stderr)
+        self.assertNotIn('PHASE ', second.stdout)
+        self.assertEqual([c['args'][:3] for c in self.calls() if c['command'] != 'uv'], [])
+        self.assertEqual(records_now(), before)
+        # A plan beside it takes no lock.
+        plan = subprocess.run([*command, '--plan'], env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL,
+                              timeout=120)
+        self.assertIn('PHASE 20-datasets-buckets', plan.stdout, plan.stderr)
+        self.assertIsNone(running.poll())
+
+    def test_a_launch_starts_after_one_that_was_killed(self):
+        command, env, records = self.lock_driver()
+        running = self.start_launch(command, env)
+        running.kill()
+        running.wait()
+        # The sleep of the killed launch's phase may hold the lock a moment longer.
+        time.sleep(1)
+        self.assertTrue((records / 'launch.lock').exists())
+        self.start_launch(command, env)
+
+    def test_a_launch_refuses_a_lock_that_is_a_link(self):
+        command, env, records = self.lock_driver()
+        (records / 'launch.lock').symlink_to(self.work / 'elsewhere')
+        result = subprocess.run(command, env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('launch.lock is a link', result.stderr)
+        self.assertFalse((self.work / 'elsewhere').exists())
+
     def test_phase95_validates_the_proof_again_before_the_resume(self):
         values = self.resume_launch()
         # A record put back from an earlier launch of the same image, and a
@@ -4534,38 +5052,54 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                 self.assertIn('missing: ', result.stdout)
                 self.assertEqual(self.scheduler_calls('resume'), [])
 
-    def test_phase95_refuses_a_review_of_a_rebuild_before_the_first_population_run(self):
-        # Launch 1's rebuild (R1) started before launch 1's population run; launch
-        # 4's (R4) after three of them. The population evidence's first entry
-        # started at 05:00.
-        values = self.resume_launch()
-        self.review_validation(image=self.env['IMAGE_REF'], run_id='rebuild-2026-09-18-r1',
-                               started='2026-09-18T04:00:00+00:00')
-        result = self.run_phase('95-resume.sh', **values)
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('the signed review names the rebuild rebuild-2026-09-18-r1', result.stdout)
-        self.assertIn('not after the first population run of this generation', result.stdout)
-        self.assertEqual(self.scheduler_calls('resume'), [])
-        self.assertEqual(self.recheck_calls(), [])
-        # An earlier generation of the same image ran a population before R1:
-        # it is not this generation's, and R1 is still refused.
-        evidence = self.work / 'deployments' / self.env['PROJECT'] / 'population-evidence-sha256-current.json'
-        document = json.loads(evidence.read_text())
-        document['entries'].insert(0, {'run_day': '2026-09-01', 'run_id': 'run-of-an-earlier-generation',
-                                       'generation': 'e' * 32, 'started_at': '2026-09-01T03:00:00.000000Z'})
-        evidence.write_text(json.dumps(document))
-        self.log.write_text('')
-        result = self.run_phase('95-resume.sh', **values)
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn(f'not after the first population run of this generation, {self.POPULATION_RUN_ID}',
-                      result.stdout)
-        self.assertEqual(self.scheduler_calls('resume'), [])
-        self.review_validation(image=self.env['IMAGE_REF'], run_id='rebuild-2026-09-18-r4',
-                               started='2026-09-18T11:00:00+00:00')
+    def test_phase95_takes_only_a_review_of_the_run_that_published(self):
+        self.check_phase95_review({})
+
+    def test_phase95_of_a_first_install_takes_only_a_review_of_the_run_that_published(self):
+        self.check_phase95_review({'UPGRADE': '0', 'POPULATION_RUN_ID': '', 'POPULATION_T': '',
+                                   'POPULATION_TABLE_ROWS': ''})
+
+    def check_phase95_review(self, shape):
+        values = {**self.resume_launch(), **shape}
+        if shape:
+            self.first_install_continuation()
+        self.seed_options(differing=False)
+        image, records = self.env['IMAGE_REF'], self.work / 'deployments' / self.env['PROJECT']
+        published = records / 'published-run-evidence-sha256-current.json'
+        rebuild = 'rebuild-2026-09-18-20260918-040000000000'
+        def refused(needle):
+            self.log.write_text('')
+            result = self.run_phase('95-resume.sh', **values)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(needle, result.stdout)
+            self.assertIn('phase 95 stopped before the resume, the Scheduler stays paused', result.stdout)
+            self.assertEqual(self.scheduler_calls('resume') + self.scheduler_calls('update'), [])
+            self.assertEqual(self.recheck_calls(), [])
+        # The review names phase 70's rebuild, and phase 75 recorded the run that published.
+        self.review_validation(image=image)
+        record = published.read_bytes()
+        self.review_validation(image=image, run_id=rebuild)
+        published.write_bytes(record)
+        self.env['PUBLISHED_RUN_RECORD_SHA256'] = hashlib.sha256(record).hexdigest()
+        refused(f'the signed review names the run {rebuild}, and the run that published is {self.POPULATION_RUN_ID}')
+        # Review and record agree on a run that is not the population run of the launch.
+        if not shape:
+            self.review_validation(image=image, run_id='run-2026-09-18-20260918-090000000000')
+            refused(f'and the population run phase 75 proved is {self.POPULATION_RUN_ID}')
+        # Other bytes than phase 75 of this launch wrote.
+        self.review_validation(image=image)
+        published.write_bytes(record + b'\n')
+        refused("is not the one this launch wrote: its sha256 differs")
+        # Another start of the same run.
+        self.review_validation(image=image)
+        value = {**json.loads(record), 'started_at': '2026-09-18T07:59:59Z'}
+        published.write_text(json.dumps(value))
+        self.env['PUBLISHED_RUN_RECORD_SHA256'] = hashlib.sha256(published.read_bytes()).hexdigest()
+        refused('the signed review names the start')
+        self.review_validation(image=image)
         self.log.write_text('')
         result = self.run_phase('95-resume.sh', **values)
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("the signed review's rebuild rebuild-2026-09-18-r4 started after", result.stdout)
         self.assertEqual(len(self.scheduler_calls('resume')), 1)
 
     def test_phase89_and_95_plan_print_the_validation_requirement_without_its_sha256(self):
@@ -4717,14 +5251,14 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         data = yaml.safe_load(self.config.read_text())
         data['datasets']['ops'] = 'pmax_rehearsal_ops'
         saved.write_text(yaml.safe_dump(data))
-        result = self.run_phase('00-preflight.sh', **self.signed_inputs(), PMAX_ANCHOR_CONFIG=str(saved))
+        result = self.run_phase('00-preflight.sh', **self.launch_inputs(), PMAX_ANCHOR_CONFIG=str(saved))
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn('anchor config datasets.ops must match the current deployment', result.stdout)
         self.assertFalse(any(c['command'] == 'uv' and 'probe' in c['args'] for c in self.calls()))
 
 
-    def test_signed_upgrade_accepts_recorded_public_anchor_commit(self):
-        result = self.run_phase('00-preflight.sh', **self.signed_inputs(), U11_FAULT='public_anchor',
+    def test_an_upgrade_accepts_the_recorded_public_anchor_commit(self):
+        result = self.run_phase('00-preflight.sh', **self.launch_inputs(), U11_FAULT='public_anchor',
                                 extra='printf "ANCHOR_KIND=%s\\n" "$ANCHOR_SOURCE_KIND"')
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn('ANCHOR_KIND=public', result.stdout)
@@ -4739,7 +5273,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         image = image or self.env['IMAGE_REF']
         key = image.rsplit('@', 1)[-1].replace(':', '-')
         directory = self.work / 'deployments' / self.env['PROJECT']
-        self.seed_continuation(upgrade=False, pass_number=2 if stage >= 85 else 1)
+        self.seed_continuation(upgrade=False)
         (directory / f'first-run-evidence-{key}.json').write_text(json.dumps({
             'image_digest': image, 'status': 'SUCCESS', 'run_id': 'first-run-fixture', 'mode': 'run'}))
         if stage >= 85:
@@ -4755,7 +5289,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         for failed_phase in (88, 90):
             with self.subTest(failed_phase=failed_phase):
                 self.first_deploy_progress(failed_phase - 1)
-                result = self.run_phase('00-preflight.sh', **self.signed_inputs(),
+                result = self.run_phase('00-preflight.sh', **self.launch_inputs(),
                     PMAX_ANCHOR_CHECKOUT='', PMAX_ANCHOR_CONFIG='',
                     extra='printf "CONTINUATION=%s ANCHOR_REQUIRED=%s\\n" "$FIRST_DEPLOY_CONTINUATION" "$ANCHOR_REHEARSAL_REQUIRED"')
                 self.assertEqual(result.returncode, 0, result.stdout)
@@ -4766,7 +5300,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         data = yaml.safe_load(self.config.read_text())
         data.pop('storage')
         Path(self.env['U11_REMOTE_CONFIG']).write_text(yaml.safe_dump(data))
-        result = self.run_phase('00-preflight.sh', **self.signed_inputs(),
+        result = self.run_phase('00-preflight.sh', **self.launch_inputs(),
             PMAX_ANCHOR_CHECKOUT='', PMAX_ANCHOR_CONFIG='',
             extra='printf "CONTINUATION=%s STORAGE=%s\\n" "$FIRST_DEPLOY_CONTINUATION" "$STORAGE"')
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -4777,19 +5311,13 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         directory = self.first_deploy_progress(90)
         unrelated = directory / 'resume-evidence-sha256-older.json'
         unrelated.write_text(json.dumps({'image_digest': 'test-image@sha256:older', 'resumed': True}))
-        result = self.run_phase('00-preflight.sh', **self.signed_inputs(),
+        result = self.run_phase('00-preflight.sh', **self.launch_inputs(),
                                 PMAX_ANCHOR_CHECKOUT='', PMAX_ANCHOR_CONFIG='')
         self.assertEqual(result.returncode, 0, result.stdout)
         (directory / 'resume-evidence-sha256-current.json').write_text(json.dumps(self.whole_completion()))
         for image in (self.env['IMAGE_REF'], self.env['IMAGE_REF'].replace(':current', ':new')):
             with self.subTest(image=image):
-                inputs = self.signed_inputs()
-                if image != self.env['IMAGE_REF']:
-                    old = self.env['IMAGE_REF']
-                    self.env['IMAGE_REF'] = image
-                    proof = self.alert_proof()
-                    proof.rename(proof.with_name('alert-proof-sha256-new.json'))
-                    self.env['IMAGE_REF'] = old
+                inputs = self.launch_inputs()
                 result = self.run_phase('00-preflight.sh', **inputs,
                     IMAGE_REF=image, PMAX_IMAGE_REF=image, PMAX_ANCHOR_CHECKOUT='', PMAX_ANCHOR_CONFIG='')
                 self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -4808,7 +5336,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         for shape, text in shapes.items():
             with self.subTest(shape=shape):
                 marker.write_text(text)
-                result = self.run_phase('00-preflight.sh', **self.signed_inputs(),
+                result = self.run_phase('00-preflight.sh', **self.launch_inputs(),
                                         PMAX_ANCHOR_CHECKOUT='', PMAX_ANCHOR_CONFIG='')
                 combined = result.stdout
                 self.assertNotEqual(result.returncode, 0, combined)
@@ -4818,12 +5346,11 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                 self.assertNotIn('an upgrade requires PMAX_ANCHOR_CHECKOUT', combined)
 
     def test_every_launch_of_an_upgrade_verifies_the_anchor_checkout_in_phase_00(self):
-        # Launch 1 of an upgrade is unsigned and can reach phases that run the
-        # anchor's code, so phase 00 verifies the checkout whether or not a
-        # review is signed. Unsigned, the launch has no IMAGE_REF before phase
-        # 50 and the Job still runs the anchor.
-        unsigned = {'CONFIG_FILE': '', 'IMAGE_REF': '', 'U11_JOB_IMAGE': 'test-image@sha256:anchor'}
-        for signed in (False, True):
+        # Any launch can reach phases that run the anchor's code, so phase 00
+        # verifies the checkout in the first one, whose Job still runs the
+        # anchor, and in a later one, whose Job runs the candidate.
+        first = {'CONFIG_FILE': '', 'IMAGE_REF': '', 'U11_JOB_IMAGE': 'test-image@sha256:anchor'}
+        for later in (False, True):
             for case, values, needle in [
                 ('no checkout', {'PMAX_ANCHOR_CHECKOUT': ''}, 'an upgrade requires PMAX_ANCHOR_CHECKOUT'),
                 ('untracked file', {'U11_FAULT': 'anchor_untracked_src'}, 'anchor checkout must be clean'),
@@ -4831,19 +5358,19 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                 ('another commit', {'U11_FAULT': 'wrong_anchor'},
                  'anchor source commit does not match rollback-anchor.txt'),
             ]:
-                with self.subTest(signed=signed, case=case):
+                with self.subTest(later=later, case=case):
                     self.log.write_text('')
-                    if signed:
-                        result = self.run_phase('00-preflight.sh', **self.signed_inputs(), **values)
+                    if later:
+                        result = self.run_phase('00-preflight.sh', **self.launch_inputs(), **values)
                     else:
                         self.anchor_record()
-                        result = self.preflight(**unsigned, **values)
+                        result = self.preflight(**first, **values)
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertIn(needle, result.stdout)
                     self.assertFalse(any(c['command'] == 'uv' and 'probe' in c['args'] for c in self.calls()))
         self.log.write_text('')
         self.anchor_record()
-        result = self.preflight(**unsigned)
+        result = self.preflight(**first)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertTrue(any(c['command'] == 'git' and 'status' in c['args'] for c in self.calls()))
 
@@ -5049,16 +5576,15 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse(any(c['command'] == 'git' for c in self.calls()))
 
-    def test_unsigned_launch_reusing_the_continuation_image_reads_its_candidate_from_the_ladder(self):
-        # A later unsigned launch names no PMAX_IMAGE_REF: phase 50 reuses the
+    def test_a_launch_reusing_the_continuation_image_reads_its_candidate_from_the_ladder(self):
+        # A later launch names no PMAX_IMAGE_REF: phase 50 reuses the
         # continuation's image, which the Job already runs. Before phase 50
         # the launch has no IMAGE_REF, so the candidate is the continuation's
         # image and the pre-upgrade image is previous-image.txt.
         self.anchor_record()
-        self.seed_continuation(upgrade=True, pass_number=1)
+        self.seed_continuation(upgrade=True)
         records = self.work / 'deployments' / self.env['PROJECT']
-        for number in (1, 2):
-            (records / f"observation-before-sha256-current-{'f' * 32}-pass{number}.json").write_text('[]')
+        (records / f"observation-before-sha256-current-{'f' * 32}-pass1.json").write_text('[]')
         candidate = self.env['IMAGE_REF']
         result = self.preflight(CONFIG_FILE='', IMAGE_REF='', U11_JOB_IMAGE=candidate,
                                 extra='printf "CANDIDATE=%s\\n" "$(ladder_image_ref)"')
@@ -5076,10 +5602,9 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         """Launch 1 of an upgrade left its candidate (IMAGE_REF) deployed and
         never resumed: the Job runs it, previous-image.txt names the anchor."""
         self.anchor_record()
-        self.seed_continuation(upgrade=True, pass_number=1)
+        self.seed_continuation(upgrade=True)
         records = self.work / 'deployments' / self.env['PROJECT']
-        for number in (1, 2):
-            (records / f"observation-before-sha256-current-{'f' * 32}-pass{number}.json").write_text('[]')
+        (records / f"observation-before-sha256-current-{'f' * 32}-pass1.json").write_text('[]')
         path = records / 'ladder-continuation.json'
         state = json.loads(path.read_text())
         state.update({'deploy_mark': {'state': 'deployed', 'image': self.env['IMAGE_REF'],
@@ -5092,7 +5617,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         pointer = records / 'previous-image.txt'
         first = self.env['IMAGE_REF']
         second = first.replace(':current', ':second')
-        # Phase 00 of the replacement's unsigned launch runs before phase 25
+        # Phase 00 of the replacement's launch runs before phase 25
         # prepares: the earlier candidate is read from the continuation file.
         for name, values in (('forced build', {'PMAX_FORCE_BUILD': '1'}), ('named image', {'PMAX_IMAGE_REF': second})):
             with self.subTest(launch=name):
@@ -5169,7 +5694,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         for fault in ('anchor_tracked', 'anchor_untracked_src', 'anchor_untracked_deploy', 'anchor_untracked_root'):
             with self.subTest(fault=fault):
                 self.log.write_text('')
-                result = self.run_phase('00-preflight.sh', **self.signed_inputs(), U11_FAULT=fault)
+                result = self.run_phase('00-preflight.sh', **self.launch_inputs(), U11_FAULT=fault)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn('anchor checkout must be clean', result.stdout)
                 self.assertFalse(any(c['command'] == 'uv' and 'probe' in c['args'] for c in self.calls()))
@@ -5177,7 +5702,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
     def test_anchor_checkout_status_errors_fail_closed(self):
         for fault in ('anchor_status_error',):
             with self.subTest(fault=fault):
-                result = self.run_phase('00-preflight.sh', **self.signed_inputs(), U11_FAULT=fault)
+                result = self.run_phase('00-preflight.sh', **self.launch_inputs(), U11_FAULT=fault)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn('phase capture failed', result.stdout)
 
@@ -5196,9 +5721,9 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         (phases / '25-dry-run.sh').write_text('LADDER_GENERATION='+('f'*32)+'; export LADDER_GENERATION\n')
         marker = ladder / 'deployments' / self.env['PROJECT'] / 'resume-evidence-sha256-current.json'
         command = ['bash', str(driver), '--project', self.env['PROJECT'], '--region', self.env['REGION'],
-                   '--config-uri', self.env['CONFIG_URI'], '--credential-file', str(self.signed)]
+                   '--config-uri', self.env['CONFIG_URI'], '--credential-file', self.env['CREDENTIAL_FILE']]
         env = {**self.env, 'PMAX_CONFIRMED_PHASES': ','.join(p for p in specs if p != '85-review')}
-        (phases / '75-lease-drill.sh').write_text('record_pass1_skipped_execution() { :; }\n')
+        (phases / '75-lease-drill.sh').write_text('record_skipped_execution() { :; }\n')
         # Phase 85 leaves its validation in WORK_DIR and the persistent copy,
         # which the driver binds with the release's library.
         (ladder / 'deploy/lib').symlink_to(root / 'deploy/lib', target_is_directory=True)
@@ -5257,17 +5782,30 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
 
 
 
-    def alert_proof(self, **changes):
-        key=self.env['IMAGE_REF'].rsplit('@',1)[-1].replace(':','-')
-        path = self.work / 'deployments' / self.env['PROJECT'] / f'alert-proof-{key}.json'
-        path.parent.mkdir(parents=True, exist_ok=True)
-        state_path = path.parent/'ladder-continuation.json'
+    def active_generation(self):
+        """A continuation, unless the case has written one."""
+        state_path = self.work / 'deployments' / self.env['PROJECT'] / 'ladder-continuation.json'
         if not state_path.exists():
-            # Preflight validates the active generation before accepting flags.
-            first_deploy = (path.parent/'first-run-evidence-sha256-current.json').exists()
+            first_deploy = (state_path.parent/'first-run-evidence-sha256-current.json').exists()
             self.seed_continuation(upgrade=not first_deploy)
             state = json.loads(state_path.read_text()); state['baselines'] = {}
             state_path.write_text(json.dumps(state))
+
+    def keep_hashes(self):
+        """The sha256 of each alert record, as the launch that wrote it keeps them."""
+        records = self.work / 'deployments' / self.env['PROJECT']
+        for name, record in (('ALERT_PROOF_SHA256', 'alert-proof'), ('SKIPPED_PROOF_SHA256', 'lease-drill-evidence')):
+            path = records / (f"{record}-{self.env['IMAGE_REF'].rsplit('@', 1)[-1].replace(':', '-')}"
+                              + ('-pass1.json' if record != 'alert-proof' else '.json'))
+            if path.exists():
+                self.env[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def alert_proof(self, **changes):
+        """The alert proof and its two sources, as phases 75 and 90 of this launch leave them."""
+        key=self.env['IMAGE_REF'].rsplit('@',1)[-1].replace(':','-')
+        path = self.work / 'deployments' / self.env['PROJECT'] / f'alert-proof-{key}.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.active_generation()
         path.write_text(json.dumps({'image_digest': self.env['IMAGE_REF'],
             'generation': 'f'*32,
             'failed_execution_id': 'failed-probe-execution',
@@ -5291,28 +5829,28 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
             'generation': 'f'*32,
             'skipped_execution_id': 'skipped-pass1-execution', 'skipped_run_id': 'ldc-fixture',
             'skipped_observed_at': '2026-09-18T00:00:00+00:00'}))
+        self.keep_hashes()
         return path
 
-    def test_followup_signed_pass_without_flags_reaches_alert_and_stops_at_resume(self):
-        inputs = {**self.signed_inputs(), 'PLAN': '0', 'PMAX_ALERT_CONFIRMED': '',
-                  'PMAX_SKIPPED_ALERT_SILENT': '', 'PMAX_CONFIRMED_PHASES': '68-migration,89-retention'}
-        proof=self.alert_proof()
+    def test_the_drill_alone_never_resumes_without_the_operators_word(self):
+        proof = self.alert_proof()
         proof.unlink()
         proof.with_name('alert-submission-sha256-current.json').unlink()
-        result = self.run_phase('00-preflight.sh', **inputs)
+        result = self.run_phase('90-alert.sh')
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.lease_proof()
-        result = self.run_phase('90-alert.sh', PMAX_NOTIFICATION_CHANNEL='test-channel',
-                                PMAX_ALERT_CONFIRMED='', PMAX_SKIPPED_ALERT_SILENT='')
-        self.assertEqual(result.returncode, 0, result.stdout)
-        proof = json.loads((self.work / 'deployments' / self.env['PROJECT'] / 'alert-proof-sha256-current.json').read_text())
-        self.assertEqual(proof['failed_execution_id'], 'failed-probe-execution')
+        record = json.loads(proof.read_text())
+        self.assertEqual(record['failed_execution_id'], 'failed-probe-execution')
+        self.assertEqual(record['skipped_execution_id'], 'skipped-pass1-execution')
         self.assertEqual(sum(c['args'][:3] == ['run','jobs','execute'] for c in self.calls()), 1)
-        self.assertEqual(proof['skipped_execution_id'], 'skipped-pass1-execution')
-        result = self.run_phase('95-resume.sh', UPGRADE='0', ALERT_PROVEN='1')
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('95-resume requires PMAX_ALERT_CONFIRMED=1 after alert-proof', result.stdout)
-        self.assertFalse(any(c['args'][:3] == ['scheduler', 'jobs', 'resume'] for c in self.calls()))
+        self.keep_hashes()
+        for flags, needle in (({}, "95-resume requires the operator's word that the failed-job email arrived"),
+                              ({'PMAX_ALERT_CONFIRMED': '1'},
+                               "95-resume requires the operator's word that no email came for the skipped execution")):
+            with self.subTest(flags=flags):
+                result = self.run_phase('95-resume.sh', UPGRADE='0', ALERT_PROVEN='1', **flags)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(needle, result.stdout)
+                self.assertEqual(self.scheduler_calls('resume') + self.scheduler_calls('update'), [])
 
     def test_phase90_fresh_drill_requires_an_idle_ladder(self):
         # A new drill execution starts only on an idle ladder.
@@ -5320,73 +5858,87 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         proof.unlink()
         proof.with_name('alert-submission-sha256-current.json').unlink()
         self.lease_proof()
-        for fault, needle in (('execution', '90-alert refuses a running execution'), ('lease', 'live lease')):
+        # The last one starts after the first check, as in the wait: the phase checks once before it and once after.
+        for fault, needle, checks in (('execution', '90-alert refuses a running execution', 1), ('lease', 'live lease', 1),
+                                      ('execution_later', '90-alert refuses a running execution', 2)):
             with self.subTest(fault=fault):
                 self.log.write_text('')
                 result = self.run_phase('90-alert.sh', PMAX_NOTIFICATION_CHANNEL='test-channel', U11_FAULT=fault)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(needle, result.stdout)
                 self.assertFalse(any(c['args'][:3] == ['run', 'jobs', 'execute'] for c in self.calls()))
-        # The plan shows the idle check before the drill execution.
+                self.assertEqual(len(self.scheduler_calls('describe')), checks)
+        # The plan shows an idle check between the wait and the drill execution.
         self.log.write_text('')
         plan = self.run_phase('90-alert.sh', PLAN='1', PMAX_NOTIFICATION_CHANNEL='test-channel')
         self.assertEqual(plan.returncode, 0, plan.stdout)
-        idle = plan.stdout.index('PLAN  90-alert refuses unless PAUSED, no live lease')
-        self.assertLess(idle, plan.stdout.index('PLAN  gcloud run jobs execute pmax-pack-daily'))
+        execute = plan.stdout.index('PLAN  gcloud run jobs execute pmax-pack-daily')
+        idle = plan.stdout.rindex('PLAN  90-alert refuses unless PAUSED, no live lease', 0, execute)
+        self.assertLess(plan.stdout.index('PLAN  wait until 60 minutes after'), idle)
         self.assertFalse(any(c['args'][:3] == ['run', 'jobs', 'execute'] for c in self.calls()))
 
-    def test_followup_flags_without_prior_alert_proof_refuse(self):
-        inputs = self.signed_inputs()
-        self.alert_proof().unlink()
-        result = self.run_phase('00-preflight.sh', **inputs)
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('alert confirmation flags require an existing alert-proof', result.stdout)
-        result = self.run_phase('95-resume.sh', UPGRADE='0', ALERT_PROVEN='1',
-                                PMAX_ALERT_CONFIRMED='1', PMAX_SKIPPED_ALERT_SILENT='1')
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('alert-proof', result.stdout)
-        self.assertFalse(any(c['args'][:3] == ['scheduler', 'jobs', 'resume'] for c in self.calls()))
+    def test_the_resume_takes_only_the_alert_proof_of_this_launch(self):
+        proof = self.alert_proof()
+        kept = self.env['ALERT_PROOF_SHA256']
+        earlier = json.dumps({**json.loads(proof.read_text()), 'recorded_at': '2026-09-18T01:02:00+00:00'})
+        for change, digest, needle in (
+                (proof.unlink, kept, 'alert-proof is missing or a link'),
+                (lambda: proof.write_text(earlier), kept,
+                 'alert-proof holds other bytes than the proof phase 90 of this launch recorded'),
+                (lambda: None, '', 'phase 90 of this launch recorded no alert-proof')):
+            with self.subTest(needle=needle):
+                change()
+                result = self.run_phase('95-resume.sh', UPGRADE='0', ALERT_PROVEN='1', ALERT_PROOF_SHA256=digest,
+                                        PMAX_ALERT_CONFIRMED='1', PMAX_SKIPPED_ALERT_SILENT='1')
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(needle, result.stdout)
+                self.assertEqual(self.scheduler_calls('resume') + self.scheduler_calls('update'), [])
 
-    def test_followup_existing_proof_and_later_flags_resume_without_new_drill(self):
+    def test_a_second_launch_drills_again_and_resumes_on_its_own_proof(self):
         proof = self.alert_proof()
         self.first_install_continuation()
+        self.review_validation(image=self.env['IMAGE_REF'])
         before = proof.read_bytes()
         result = self.run_phase('90-alert.sh',
-            extra='source "$PHASE_ROOT/95-resume.sh"', UPGRADE='0',
-            PMAX_NOTIFICATION_CHANNEL='test-channel', PMAX_ALERT_CONFIRMED='1', PMAX_SKIPPED_ALERT_SILENT='1')
+            extra='PMAX_ALERT_CONFIRMED=1 PMAX_SKIPPED_ALERT_SILENT=1; source "$PHASE_ROOT/95-resume.sh"', UPGRADE='0')
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(proof.read_bytes(), before)
-        self.assertFalse(any(c['args'][:3] == ['run', 'jobs', 'execute'] for c in self.calls()))
-        self.assertTrue(any(c['args'][:3] == ['scheduler', 'jobs', 'resume'] for c in self.calls()))
+        self.assertNotEqual(proof.read_bytes(), before)
+        self.assertEqual(sum(c['args'][:3] == ['run', 'jobs', 'execute'] for c in self.calls()), 1)
+        self.assertEqual(len(self.scheduler_calls('resume')), 1)
 
     def test_resume_sets_scheduler_retries_after_the_missed_night_policy_and_before_resume(self):
         self.alert_proof()
         self.first_install_continuation()
+        self.review_validation(image=self.env['IMAGE_REF'])
         flags = {'UPGRADE': '0', 'ALERT_PROVEN': '1', 'PMAX_ALERT_CONFIRMED': '1', 'PMAX_SKIPPED_ALERT_SILENT': '1'}
         # Without phase 90's missed-night policy the job keeps no retries and stays paused.
-        result = self.run_phase('95-resume.sh', U11_FAULT='success_metric_missing', **flags)
+        result = self.run_phase('95-resume.sh', U11_STATE_CHANGE='missed-night policy missing', **flags)
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('requires the missed-night alert policy of phase 90', result.stdout)
+        self.assertIn('95-resume stopped: the missed-night alert policy is not as phase 90 left it', result.stdout)
         self.assertFalse(any(c['args'][:3] in (['scheduler', 'jobs', 'update'], ['scheduler', 'jobs', 'resume'])
                              for c in self.calls()))
         self.log.write_text('')
         result = self.run_phase('95-resume.sh', **flags)
         self.assertEqual(result.returncode, 0, result.stdout)
         # On a first install too, the idle check's reads (the Scheduler's
-        # state, both leases, the executions) come before the first Scheduler write.
+        # state, both leases, the executions) and the state check's (the
+        # config object twice, the whole Scheduler job, both alert policies)
+        # come before the first Scheduler write.
         steps = [c['args'] for c in self.calls()
                  if c['args'][:3] in (['monitoring', 'policies', 'list'], ['scheduler', 'jobs', 'describe'],
                                       ['storage', 'objects', 'describe'], ['run', 'jobs', 'executions'],
                                       ['scheduler', 'jobs', 'update'], ['scheduler', 'jobs', 'resume'])]
-        self.assertEqual([s[:3] for s in steps], [['monitoring', 'policies', 'list'], ['scheduler', 'jobs', 'describe'],
+        self.assertEqual([s[:3] for s in steps], [['scheduler', 'jobs', 'describe'],
                                                   ['storage', 'objects', 'describe'], ['storage', 'objects', 'describe'],
-                                                  ['run', 'jobs', 'executions'], ['scheduler', 'jobs', 'update'],
-                                                  ['scheduler', 'jobs', 'resume']])
-        self.assertIn("--filter=displayName='pMax pack missed daily run'", steps[0])
-        self.assertIn('--format=value(state)', steps[1])
-        self.assertEqual(steps[5][3:5], ['http', 'pmax-pack-daily'])
+                                                  ['run', 'jobs', 'executions'],
+                                                  ['storage', 'objects', 'describe'], ['storage', 'objects', 'describe'],
+                                                  ['scheduler', 'jobs', 'describe'], ['monitoring', 'policies', 'list'],
+                                                  ['monitoring', 'policies', 'list'],
+                                                  ['scheduler', 'jobs', 'update'], ['scheduler', 'jobs', 'resume']])
+        self.assertIn('--format=value(state)', steps[0])
+        self.assertEqual(steps[-2][3:5], ['http', 'pmax-pack-daily'])
         # Every retry value is stated, the doublings among them: 15, 30, then 60 seconds.
-        self.assertEqual([a for a in steps[5][5:] if not a.startswith(('--project=', '--location=', '--quiet'))],
+        self.assertEqual([a for a in steps[-2][5:] if not a.startswith(('--project=', '--location=', '--quiet'))],
                          ['--attempt-deadline=60s', '--max-retry-attempts=3', '--min-backoff=15s',
                           '--max-backoff=60s', '--max-doublings=5', '--max-retry-duration=0s'])
         # A held live lease leaves the job as phase 60 left it: no retries, paused.
@@ -5400,17 +5952,14 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
     def test_resume_refuses_a_disabled_or_unset_missed_night_policy_without_retries_or_resume(self):
         self.alert_proof()
         flags = {'UPGRADE': '0', 'ALERT_PROVEN': '1', 'PMAX_ALERT_CONFIRMED': '1', 'PMAX_SKIPPED_ALERT_SILENT': '1'}
-        for fault, reading in (('missed_policy_disabled', 'enabled=False'), ('missed_policy_unset', 'enabled=unset')):
-            with self.subTest(fault=fault):
+        for change in ('policy disabled', 'policy state unset'):
+            with self.subTest(change=change):
                 self.log.write_text('')
-                result = self.run_phase('95-resume.sh', U11_FAULT=fault, **flags)
+                result = self.run_phase('95-resume.sh', U11_STATE_CHANGE='missed-night ' + change, **flags)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("missed-night alert policy 'pMax pack missed daily run' (test-policy) of phase 90"
-                              " to be enabled", result.stdout)
-                self.assertIn(reading, result.stdout)
-                self.assertIn('gcloud monitoring policies update test-policy --project=', result.stdout)
-                self.assertFalse(any(c['args'][:3] in (['scheduler', 'jobs', 'update'], ['scheduler', 'jobs', 'resume'])
-                                     for c in self.calls()))
+                self.assertIn('missed-night alert policy differs (enabled)', result.stdout)
+                self.assertIn('95-resume stopped: the missed-night alert policy is not as phase 90 left it', result.stdout)
+                self.assertEqual(self.scheduler_calls('resume') + self.scheduler_calls('update'), [])
 
     def test_followup_alert_proof_refuses_wrong_digest_or_bad_time(self):
         for changes in ({'image_digest':'test-image@sha256:other'}, {'submitted_at':'invalid'},
@@ -5434,7 +5983,11 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         for fault in ('adc_mismatch', 'adc_network', 'adc_missing_email', 'adc_unverified_email', 'adc_service_email'):
             with self.subTest(fault=fault):
                 self.log.write_text('')
-                result = self.run_phase('68-migration.sh', U11_FAULT=fault)
+                # The service account is active on the command line as well,
+                # so only its default credentials can refuse it.
+                operator = ({'OPERATOR_IDENTITY': 'runtime@fixture.iam.gserviceaccount.com'}
+                            if fault == 'adc_service_email' else {})
+                result = self.run_phase('68-migration.sh', U11_FAULT=fault, **operator)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn('ADC', result.stdout)
                 self.assertNotIn('operator@example.test', result.stdout)
@@ -5483,7 +6036,6 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         (directory / f"observation-before-sha256-current-{'f' * 32}-pass1.json").write_text(json.dumps(before))
         active = [{'row_count':'11', 'observed_days':'3', 'latest_observed_day':'2026-09-18'}]
         (directory / 'observation-before.json').write_text(json.dumps(active))
-        (directory / f"observation-before-sha256-current-{'f' * 32}-pass2.json").write_text(json.dumps(active))
         self.seed_continuation()
         self.resume_proof()
         result = self.run_phase('95-resume.sh', extra='record_resume_completion',
@@ -5513,9 +6065,8 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                              f"resume-evidence-sha256-current-{'f' * 32}.json"):
                     (directory / name).unlink(missing_ok=True)
                 before_triple = [{'row_count':'10', 'observed_days':'2', 'latest_observed_day':'2026-09-17'}]
-                for number in (1, 2):
-                    (directory / f"observation-before-sha256-current-{'f' * 32}-pass{number}.json").write_text(
-                        json.dumps(before_triple))
+                (directory / f"observation-before-sha256-current-{'f' * 32}-pass1.json").write_text(
+                    json.dumps(before_triple))
                 (directory / 'observation-before.json').write_text(json.dumps(before_triple))
                 self.seed_continuation()
                 self.resume_proof()
@@ -5534,9 +6085,9 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                 else:
                     self.assertFalse(anchor.exists())
 
-    def test_followup_pass1_skip_record_binds_execution_and_is_preserved(self):
-        command = ['bash', '-c', 'set -euo pipefail; source "$1"; record_pass1_skipped_execution',
-                   'bash', str(self.functions)]
+    def test_the_skip_record_binds_the_execution_of_the_launch_that_wrote_it(self):
+        command = ['bash', '-c', 'set -euo pipefail; source "$1"; record_skipped_execution\n'
+                   'printf "KEPT %s\\n" "$SKIPPED_PROOF_SHA256"', 'bash', str(self.functions)]
         env = {**self.env, 'LADDER_GENERATION':'f'*32, 'PMAX_ENV':'prod', 'LEASE_PHASE_STARTED_AT':'2026-09-18T00:00:00Z',
                'OWNER_RUN_ID':'ldo-fixture', 'OWNER_EXECUTION':'owner-fixture',
                'CONTENDER_RUN_ID':'ldc-fixture', 'CONTENDER_EXECUTION':'contender-fixture'}
@@ -5545,27 +6096,17 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         path = self.work / 'deployments' / self.env['PROJECT'] / 'lease-drill-evidence-sha256-current-pass1.json'
         record = json.loads(path.read_text())
         self.assertEqual(record['skipped_execution_id'], 'contender-fixture')
-        original = path.read_bytes()
-        retry_env = {**env, 'LADDER_PASS_NUMBER': '2', 'CONTENDER_EXECUTION': 'later-contender'}
-        for field in ('LEASE_PHASE_STARTED_AT', 'OWNER_RUN_ID', 'CONTENDER_RUN_ID'):
-            retry_env.pop(field)
-        result = subprocess.run(command, env=retry_env, text=True, capture_output=True)
+        self.assertIn('KEPT ' + hashlib.sha256(path.read_bytes()).hexdigest(), result.stdout)
+        # A later launch of the generation records its own drill.
+        result = subprocess.run(command, env={**env, 'CONTENDER_EXECUTION': 'later-contender'}, text=True,
+                                capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
-        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(json.loads(path.read_text())['skipped_execution_id'], 'later-contender')
+        self.assertIn('KEPT ' + hashlib.sha256(path.read_bytes()).hexdigest(), result.stdout)
 
-
-
-    def test_followup_unsigned_preset_flags_refuse_before_proof(self):
-        result = self.run_phase('00-preflight.sh', PMAX_SIGNED_REVIEW='', CONFIG_FILE='',
-            CONFIG_LOCAL=str(self.work/'validated.yaml'), PMAX_ALERT_CONFIRMED='1',
-            PMAX_SKIPPED_ALERT_SILENT='1')
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('alert confirmation flags require an existing alert-proof', result.stdout)
 
     def preflight(self, **values):
-        env = {'PMAX_SIGNED_REVIEW': '', 'CONFIG_LOCAL': str(self.work / 'validated.yaml'),
-               'PMAX_ALERT_CONFIRMED': '', 'PMAX_SKIPPED_ALERT_SILENT': '', **values}
-        return self.run_phase('00-preflight.sh', **env)
+        return self.run_phase('00-preflight.sh', **{'CONFIG_LOCAL': str(self.work / 'validated.yaml'), **values})
 
     def gcloud_leaves(self):
         return [' '.join(c['args'][:3]) for c in self.calls() if c['command'] == 'gcloud']
@@ -5591,7 +6132,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         self.assertNotIn('run jobs list', self.gcloud_leaves())
 
     def test_first_deploy_stopped_before_phase65_resumes_with_config_file(self):
-        self.seed_continuation(upgrade=False, pass_number=1)
+        self.seed_continuation(upgrade=False)
         document = yaml.safe_load(self.config.read_text())
         document.pop('storage', None)
         self.config.write_text(yaml.safe_dump(document, sort_keys=False))
@@ -5616,7 +6157,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         # while its Job runs the image an earlier generation of it bound: the
         # pending marker tells phase 00 this is still a first deploy, and an
         # omitted storage key takes the default.
-        self.seed_continuation(upgrade=False, pass_number=1)
+        self.seed_continuation(upgrade=False)
         record = self.work / 'deployments' / self.env['PROJECT'] / 'ladder-continuation.json'
         record.write_text(json.dumps(dict(json.loads(record.read_text()), image_ref=None,
                                           chain_candidates=[self.env['IMAGE_REF']])))
@@ -5633,7 +6174,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
     def test_a_forced_build_of_a_first_deploy_stopped_before_phase65_resumes_with_config_file(self):
         # A new image replaces the first deploy on its own Job: still a first
         # deploy, so the config it never uploaded comes from --config-file.
-        self.seed_continuation(upgrade=False, pass_number=1)
+        self.seed_continuation(upgrade=False)
         for values in ({'PMAX_FORCE_BUILD': '1'}, {'PMAX_IMAGE_REF': self.env['IMAGE_REF'].replace(':current', ':new')}):
             with self.subTest(**values):
                 result = self.preflight(UPGRADE='0', U11_FAULT='resume_config_absent', **values,
@@ -5657,9 +6198,9 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                 records = self.work / 'deployments' / self.env['PROJECT']
                 shutil.rmtree(records, ignore_errors=True)
                 if seed:
-                    self.seed_continuation(upgrade=upgrade, pass_number=1)
-                for number in (1, 2) if upgrade else ():
-                    (records / f"observation-before-sha256-current-{'f' * 32}-pass{number}.json").write_text('[]')
+                    self.seed_continuation(upgrade=upgrade)
+                if upgrade:
+                    (records / f"observation-before-sha256-current-{'f' * 32}-pass1.json").write_text('[]')
                 result = self.preflight(UPGRADE='1' if name == 'explicit --upgrade' else '0',
                                         U11_FAULT=fault or 'resume_present')
                 self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -5671,7 +6212,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
     def cut_first_install_after_its_upload(self):
         """A first install whose phase 65 is cut right after its config upload,
         before its deployment record: the object is there and no record is."""
-        self.seed_continuation(upgrade=False, pass_number=1)
+        self.seed_continuation(upgrade=False)
         records = self.work / 'deployments' / self.env['PROJECT']
         cut = self.cut_phase('65-config.sh', UPGRADE='0', SECRET_VERSION='6', U11_CUT_AT=self.CONFIG_DESCRIBE)
         self.assertEqual(cut.returncode, -9, cut.stdout)
@@ -5790,7 +6331,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                 'alert_confirmed_at': '2026-09-18T01:59:00Z',
                 'next_anchor_candidate': {'anchor_digest': image, 'anchor_source_commit': 'a' * 40}}
 
-    def seed_continuation(self, directory=None, upgrade=True, pass_number=2):
+    def seed_continuation(self, directory=None, upgrade=True):
         from datetime import datetime, timezone
         directory = directory or self.work
         records = directory / 'deployments' / self.env['PROJECT']
@@ -5798,10 +6339,9 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         key = self.env['IMAGE_REF'].rsplit('@', 1)[-1].replace(':', '-')
         (records / 'ladder-continuation.json').write_text(json.dumps({
             'version':1, 'project':self.env['PROJECT'], 'region':self.env['REGION'],
-            'generation':'f'*32, 'repository_head_commit':'a'*40, 'pass_number':pass_number,
+            'generation':'f'*32, 'repository_head_commit':'a'*40, 'pass_number':1,
             'image_ref':self.env['IMAGE_REF'], 'upgrade':upgrade,
-            'baselines':({'1':f"observation-before-{key}-{'f' * 32}-pass1.json",
-                          '2':f"observation-before-{key}-{'f' * 32}-pass2.json"} if upgrade else {}),
+            'baselines':{'1':f"observation-before-{key}-{'f' * 32}-pass1.json"} if upgrade else {},
             'product_tree':'d'*40, 'started_at':datetime.now(timezone.utc).isoformat()}))
         # Phase 50 built the generation's image from this product tree, from
         # committed build inputs, in the generation's first launch.
@@ -5814,7 +6354,6 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         directory = self.work / 'deployments' / self.env['PROJECT']
         active = [{'row_count':'1', 'observed_days':'1', 'latest_observed_day':'2026-09-01'}]
         (directory / 'observation-before.json').write_text(json.dumps(active))
-        (directory / f"observation-before-sha256-current-{'f' * 32}-pass2.json").write_text(json.dumps(active))
         result = self.run_phase('95-resume.sh', ALERT_PROVEN='1', PMAX_ALERT_CONFIRMED='1',
             PMAX_SKIPPED_ALERT_SILENT='1', OBSERVATION_SQL='SELECT row_count FROM raw_observations')
         self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -5822,18 +6361,26 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         self.assertNotIn('Traceback', result.stdout)
         self.assertFalse(any(c['args'][:3] == ['scheduler','jobs','resume'] for c in self.calls()))
 
-    def test_r2_pass2_missing_skipped_record_refuses_before_query(self):
-        command = ['bash', '-c', 'set -euo pipefail; source "$1"; record_pass1_skipped_execution',
-                   'bash', str(self.functions)]
-        env = {**self.env, 'LADDER_GENERATION':'f'*32, 'LADDER_PASS_NUMBER':'2', 'PMAX_ENV':'prod',
-               'LEASE_PHASE_STARTED_AT':'2026-09-18T00:00:00Z',
-               'OWNER_RUN_ID':'ldo-fixture', 'OWNER_EXECUTION':'owner-fixture',
-               'CONTENDER_RUN_ID':'ldc-fixture', 'CONTENDER_EXECUTION':'contender-fixture'}
-        result = subprocess.run(command, env=env, text=True, capture_output=True)
-        self.assertNotEqual(result.returncode, 0, result.stdout+result.stderr)
-        self.assertIn('pass-1 SKIPPED execution evidence is missing', result.stderr)
-        self.assertFalse(any(c['command']=='bq' for c in self.calls()))
-        self.assertFalse((self.work/'deployments'/self.env['PROJECT']/'lease-drill-evidence-sha256-current-pass1.json').exists())
+    def test_phase90_drills_only_on_the_skipped_record_of_this_launch(self):
+        path = self.lease_proof()
+        kept = self.env['SKIPPED_PROOF_SHA256']
+        original = path.read_bytes()
+        elsewhere = self.work / 'elsewhere.json'
+        elsewhere.write_bytes(original)
+        for name, change, digest in (
+                ('missing', path.unlink, kept), ('other bytes', lambda: path.write_bytes(original + b'\n'), kept),
+                ('a link', lambda: (path.unlink(), path.symlink_to(elsewhere)), kept),
+                ('phase 75 kept nothing', lambda: None, '')):
+            with self.subTest(name):
+                change()
+                self.log.write_text('')
+                result = self.run_phase('90-alert.sh', SKIPPED_PROOF_SHA256=digest)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('phase 90', result.stdout)
+                self.assertNotIn('Traceback', result.stdout)
+                self.assertEqual([c for c in self.calls() if c['command'] == 'gcloud'], [])
+                if path.is_symlink(): path.unlink()
+                path.write_bytes(original)
 
     def test_r2_authorized_user_with_impersonation_url_refuses(self):
         self.adc.write_text(json.dumps({'type':'authorized_user',
@@ -5859,6 +6406,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                     document=json.loads(target.read_text()); document[field]=value
                     target.write_text(json.dumps(document))
                 else: target.unlink()
+                self.keep_hashes()
                 self.log.write_text('')
                 result = self.run_phase('95-resume.sh', UPGRADE='0', ALERT_PROVEN='1',
                     PMAX_ALERT_CONFIRMED='1', PMAX_SKIPPED_ALERT_SILENT='1')
@@ -5877,7 +6425,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertFalse(path.exists(), 'phase68 must not claim unverified ADC as true')
 
-    def run_pty(self, command, env, answer=None, *, answers=(), timeout=20):
+    def run_pty(self, command, env, answer=None, *, answers=(), timeout=120):
         """COMMAND on a terminal. ANSWER answers the first "Type yes:"; ANSWERS
         is a list of (prompt, reply) taken in order, a reply a string or a
         function that returns one when its prompt appears."""
@@ -5911,7 +6459,7 @@ execution_poll_sleep() {{ echo $(( $(cat {shlex.quote(str(clock))}) + $1 )) >{sh
                         os.write(master, ((reply() if callable(reply) else reply) + '\n').encode())
                 if process.poll() is not None and not ready: break
             if process.poll() is None:
-                try: process.wait(timeout=2)
+                try: process.wait(timeout=60)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     self.fail('pty command timed out: '+output.decode(errors='replace'))
@@ -5929,8 +6477,8 @@ trap 'printf "FLAGS=%s/%s\\n" "${PMAX_ALERT_CONFIRMED:-unset}" "${PMAX_SKIPPED_A
 confirm_human_phase 95-resume
 '''
                 result=self.run_pty(['bash','-c',script,'bash',str(self.functions)],
-                    {**self.env,'LADDER_GENERATION':'f'*32,'PMAX_CONFIRMED_PHASES':'','PMAX_ALERT_CONFIRMED':'',
-                     'PMAX_SKIPPED_ALERT_SILENT':''}, answer)
+                    {**self.env,'LADDER_GENERATION':'f'*32,'PMAX_CONFIRMED_PHASES':''},
+                    answers=[('Type yes to resume:', answer)])
                 if answer=='no':
                     self.assertNotEqual(result.returncode,0,result.stdout)
                     self.assertIn('FLAGS=unset/unset',result.stdout)
@@ -5938,27 +6486,19 @@ confirm_human_phase 95-resume
                     self.assertEqual(result.returncode,0,result.stdout)
                     self.assertIn('FLAGS=1/1',result.stdout)
 
-    def test_r2_listed_resume_tty_preflight_requires_flags(self):
-        inputs={**self.signed_inputs(), 'PMAX_ALERT_CONFIRMED':'', 'PMAX_SKIPPED_ALERT_SILENT':'',
-                'PMAX_CONFIRMED_PHASES':'68-migration,89-retention,95-resume'}
-        result=self.run_pty(['bash','-c','set -euo pipefail; source "$1"; source "$2"',
-            'bash',str(self.functions),str(root/'deploy/phases/00-preflight.sh')],{**self.env,**inputs})
+    def test_phase_00_refuses_a_listed_resume_on_a_terminal(self):
+        command = ['bash','-c','set -euo pipefail; source "$1"; source "$2"',
+                   'bash',str(self.functions),str(root/'deploy/phases/00-preflight.sh')]
+        inputs = self.launch_inputs()
+        result=self.run_pty(command,{**self.env,**inputs,'PMAX_CONFIRMED_PHASES':'68-migration,89-retention,95-resume'})
         self.assertNotEqual(result.returncode,0,result.stdout)
-        self.assertIn('PMAX_ALERT_CONFIRMED=1',result.stdout)
-        inputs.update(PMAX_ALERT_CONFIRMED='1', PMAX_SKIPPED_ALERT_SILENT='1')
-        result=self.run_pty(['bash','-c','set -euo pipefail; source "$1"; source "$2"',
-            'bash',str(self.functions),str(root/'deploy/phases/00-preflight.sh')],{**self.env,**inputs})
+        self.assertIn('on a terminal 95-resume is confirmed at its own prompt',result.stdout)
+        self.assertFalse(any(c['command'] == 'uv' and 'probe' in c['args'] for c in self.calls()))
+        result=self.run_pty(command,{**self.env,**inputs,'PMAX_CONFIRMED_PHASES':'68-migration,89-retention'})
         self.assertEqual(result.returncode,0,result.stdout)
+        self.assertIn('asks on this terminal for the signed review in phase 85',result.stdout)
 
-    def test_r2_flags_without_listed_resume_or_proof_refuse_before_mutation(self):
-        result=self.run_phase('00-preflight.sh', PMAX_SIGNED_REVIEW='', CONFIG_FILE='',
-            CONFIG_LOCAL=str(self.work/'validated.yaml'), PMAX_ALERT_CONFIRMED='1',
-            PMAX_SKIPPED_ALERT_SILENT='1', PMAX_CONFIRMED_PHASES='68-migration,89-retention')
-        self.assertNotEqual(result.returncode,0,result.stdout)
-        self.assertFalse(any(c['command']=='bq' or c['args'][:3]==['run','jobs','execute']
-                             for c in self.calls()))
-
-    def make_followup_driver(self, *, real25=False, proof=False, signed=False, sourced=(), upgrade=False):
+    def make_followup_driver(self, *, real25=False, sourced=(), upgrade=False):
         """The ladder driver with stub phases. `sourced` names further phases
         to source from the repository and `upgrade` seeds an upgrade
         continuation; with neither, the driver is the one every case had."""
@@ -5976,10 +6516,11 @@ confirm_human_phase 95-resume
             (phases/'25-dry-run.sh').write_text('source "$U11_SOURCE_ROOT/deploy/phases/25-dry-run.sh"\n')
         (phases/'50-build-deploy.sh').write_text('IMAGE_REF="$PMAX_IMAGE_REF"; export IMAGE_REF\n')
         # The stand-ins of phases 75, 85 and 88 leave what the real ones leave
-        # for the release's step before the resume (DRIVER_PROOF): phase 75's
-        # exports and evidence entry, phase 85's validation record and phase
-        # 70's kept rebuild when none exists, and phase 88's rehearsal record
-        # with this launch's twin proof and the tags of its runs.
+        # for the phases after them (DRIVER_PROOF): phase 75's exports, evidence
+        # entry and published-run record, phase 88's rehearsal record with this
+        # launch's twin proof and the tags of its runs, and phase 85's
+        # validation, shown change list and, unless a case says
+        # U11_CONFIRMED=0, the operator's word about the alert email.
         driver_proof = self.work / 'driver_proof.py'
         driver_proof.write_text(self.DRIVER_PROOF)
         (phases/'75-lease-drill.sh').write_text('''LEASE_PHASE_STARTED_AT=2026-09-18T00:00:00Z
@@ -5989,8 +6530,9 @@ CONTENDER_RUN_ID=ldc-fixture
 CONTENDER_EXECUTION=contender-fixture
 if [[ "$PLAN" -eq 0 ]]; then
   "$U11_DRIVER_PYTHON" "$U11_DRIVER_PROOF" population >"$WORK_DIR/population-exports"
-  { IFS= read -r POPULATION_RUN_ID && IFS= read -r POPULATION_T && IFS= read -r POPULATION_TABLE_ROWS; } <"$WORK_DIR/population-exports"
-  export POPULATION_RUN_ID POPULATION_T POPULATION_TABLE_ROWS
+  { IFS= read -r POPULATION_RUN_ID && IFS= read -r POPULATION_T && IFS= read -r POPULATION_TABLE_ROWS &&
+    IFS= read -r PUBLISHED_RUN_RECORD_SHA256; } <"$WORK_DIR/population-exports"
+  export POPULATION_RUN_ID POPULATION_T POPULATION_TABLE_ROWS PUBLISHED_RUN_RECORD_SHA256
 fi
 ''')
         # Phase 85 leaves its validation in WORK_DIR and the persistent copy, as
@@ -6000,6 +6542,10 @@ fi
   VALIDATION_RECORD="$ROOT/deployments/$PROJECT/signed-review-validation-$(image_record_key "$IMAGE_REF").json"
   VALIDATION_TMP="$WORK_DIR/signed-review-validation.json"
   cp "$VALIDATION_RECORD" "$VALIDATION_TMP"
+  RETENTION_SHOWN_SHA256="$(printf '0%.0s' {1..64})"
+  if [[ "${U11_CONFIRMED:-1}" == 1 ]]; then PMAX_ALERT_CONFIRMED=1; PMAX_SKIPPED_ALERT_SILENT=1; fi
+  [[ "${U11_DAY_OVER:-0}" == 0 ]] || launch_day_end() { echo 0; }
+  OPERATOR_STOP=passed
 fi
 ''')
         (phases/'88-rehearsal.sh').write_text('''if [[ "$PLAN" -eq 0 ]]; then
@@ -6019,19 +6565,10 @@ fi
         for name in sourced:
             (phases/(name+'.sh')).write_text(f'source "$U11_SOURCE_ROOT/deploy/phases/{name}.sh"\n')
         records=ladder/'deployments'/self.env['PROJECT']; records.mkdir(parents=True)
-        self.seed_continuation(ladder, upgrade=upgrade, pass_number=1 if not signed else 2)
-        if proof:
-            self.alert_proof()
-            for name in ('alert-proof-sha256-current.json','alert-submission-sha256-current.json',
-                         'lease-drill-evidence-sha256-current-pass1.json'):
-                shutil.copy2(self.work/'deployments'/self.env['PROJECT']/name,records/name)
-        elif signed:
-            shutil.copy2(self.lease_proof(),records/'lease-drill-evidence-sha256-current-pass1.json')
+        self.seed_continuation(ladder, upgrade=upgrade)
         env={**self.env,'PMAX_IMAGE_REF':self.env['IMAGE_REF'],
-            'PMAX_SIGNED_REVIEW':str(self.signed) if signed else '',
-            'PMAX_NOTIFICATION_CHANNEL':'test-channel', 'PMAX_ALERT_CONFIRMED':'1' if proof else '',
-            'PMAX_SKIPPED_ALERT_SILENT':'1' if proof else '',
-            'PMAX_CONFIRMED_PHASES':','.join(p for p in specs if p not in ('85-review','95-resume')),
+            'PMAX_NOTIFICATION_CHANNEL':'test-channel',
+            'PMAX_CONFIRMED_PHASES':','.join(p for p in specs if p != '85-review'),
             'REVIEW_RECORDED':'1', 'U11_DRIVER_PYTHON': sys.executable, 'U11_DRIVER_PROOF': str(driver_proof)}
         command=['bash',str(driver),'--project',self.env['PROJECT'],'--region',self.env['REGION'],
                  '--config-uri',self.env['CONFIG_URI'],'--credential-file',self.env['CREDENTIAL_FILE']]
@@ -6059,49 +6596,20 @@ if step == 'population':
                                 'generation': os.environ.get('LADDER_GENERATION', '')})
     path.write_text(json.dumps(document))
     print(run_id); print(now); print(json.dumps(rows, sort_keys=True, separators=(',', ':')))
-elif step == 'review':
-    # The rebuild phase 70 kept for the review and the validation of it. A
-    # rebuild that started no later than the first population run of this
-    # generation is followed by a new one, as phases 70 and 85 make it.
-    path = records / f'signed-review-validation-{key}.json'
-    kept = records / f'upgrade-rebuild-evidence-{key}.json'
-    evidence = records / f'population-evidence-{key}.json'
-    entries = json.loads(evidence.read_text())['entries'] if evidence.exists() else []
-    starts = [e['started_at'] for e in entries if e.get('generation') == os.environ.get('LADDER_GENERATION')]
-    run = json.loads(kept.read_text()) if kept.exists() and path.exists() else None
-    if run is None or (starts and run['started_at'] <= starts[0]):
-        run = {'run_id': f'rebuild-driver-fixture-{secrets.token_hex(4)}', 'image_digest': image, 'mode': 'rebuild',
-               'status': 'SUCCESS', 'started_at': now}
-        kept.write_text(json.dumps(run))
-        path.write_text(json.dumps({'validated': True, 'decision': 'GO', 'image_digest': image,
-                                    'run_id': run['run_id'], 'recorded_run_started_at': run['started_at'],
-                                    'report_uri': f"gs://test-report-bucket/reports/{run['run_id']}.md",
-                                    'parity_run_id': 'parity-fixture', 'reviewer': 'operator@example.test',
-                                    'reviewed_at': now, 'validated_at': now}))
-    # The ladder continuation then binds what phases 70 and 85 of the
-    # generation leave: an earlier reviewed rebuild, then this one reviewed.
     import hashlib
-    continuation = records / 'ladder-continuation.json'
-    ladder = json.loads(continuation.read_text())
-    if ladder.get('image_ref') == image:
-        # Each target bound to its parity, its review recorded with the
-        # validation bytes the continuation keeps, as the driver records them.
-        first = {'run_id': 'rebuild-earlier-signature-fixture', 'image_digest': image, 'mode': 'rebuild',
-                 'status': 'SUCCESS', 'started_at': '2026-01-01T00:00:00.000000Z'}
-        parity = {'parity_run_id': 'parity-fixture', 'date': day}
-        text = path.read_text()
-        earlier = json.dumps({**json.loads(text), 'run_id': first['run_id'],
-                              'recorded_run_started_at': first['started_at']})
-        targets, reviews = [], []
-        for target, kept in ((first, earlier), (run, text)):
-            digest = hashlib.sha256(kept.encode()).hexdigest()
-            targets.append({'run': target, 'parity': parity, 'review': {'run_id': target['run_id'], 'sha256': digest}})
-            reviews.append({'run_id': target['run_id'], 'parity_run_id': parity['parity_run_id'], 'sha256': digest,
-                            'validation': kept, 'recorded_at': now, 'target_run_id': target['run_id'],
-                            'parity': parity})
-        ladder['review_binding'] = {'generation': ladder['generation'], 'image': image, 'reviews': reviews,
-                                    'targets': targets}
-        continuation.write_text(json.dumps(ladder))
+    published = records / f'published-run-evidence-{key}.json'
+    published.write_text(json.dumps({'run_id': run_id, 'image_digest': image, 'mode': 'run', 'status': 'SUCCESS',
+                                     'report_uri': f'gs://test-report-bucket/reports/{run_id}.md', 'started_at': now,
+                                     'finished_at': now, 'credential_fingerprint': 'abc123def456'}))
+    print(hashlib.sha256(published.read_bytes()).hexdigest())
+elif step == 'review':
+    # The validation of a review that names the published run of this launch.
+    run = json.loads((records / f'published-run-evidence-{key}.json').read_text())
+    (records / f'signed-review-validation-{key}.json').write_text(json.dumps({
+        'validated': True, 'decision': 'GO', 'image_digest': image, 'run_id': run['run_id'],
+        'recorded_run_started_at': run['started_at'], 'report_uri': run['report_uri'],
+        'parity_run_id': 'parity-fixture', 'reviewer': 'operator@example.test', 'reviewed_at': now,
+        'validated_at': now}))
 else:
     import hashlib
     import yaml
@@ -6142,27 +6650,27 @@ else:
     print(dry, candidate, anchor)
 """
 
-    # The cloud of the five-launch route, in front of the shim of this suite.
+    # The cloud of the upgrade route, in front of the shim of this suite.
     # It keeps the run ledger and the live publication as the job's executions
     # leave them, so every phase reads what an earlier one did: phase 70's
     # rebuild of the live marts (a ledger row of the run its tagged execution
     # made, and the publication), phase 75's drill (the owner's run is the
     # publication the drill leaves; the drill's other reads are
-    # deploy/tests/fakes/population_fake.py's), phase 85's read of the kept
-    # rebuild, and the re-check of phases 89 and 95 (the publication, and the
+    # deploy/tests/fakes/population_fake.py's), phase 85's read of the signed
+    # run, and the re-check of phases 85, 89 and 95 (the publication, and the
     # ledger since T). Phase 88's calls go to deploy/tests/fakes/rehearsal_fake.py,
     # which writes its dry run, its twin rebuild and the anchor's rebuild into
-    # the same ledger. Every call is appended to U11_FIVE_CALLS first, a job
+    # the same ledger. Every call is appended to U11_ROUTE_CALLS first, a job
     # execution with the role execution() gave it. An execution the route does
-    # not start, whole command against U11_FIVE_EXPECT, is refused before it
+    # not start, whole command against U11_ROUTE_EXPECT, is refused before it
     # runs.
-    FIVE_LAUNCH_CLOUD = r"""
+    ROUTE_CLOUD = r"""
 import json, os, re, runpy, sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 tool, args = sys.argv[1], sys.argv[2:]
 text = ' '.join(args)
-EXPECT = json.loads(os.environ['U11_FIVE_EXPECT'])
+EXPECT = json.loads(os.environ['U11_ROUTE_EXPECT'])
 ASYNC = ['--async', '--format=value(metadata.name)', '--quiet']
 WAIT = ['--task-timeout=6h', '--wait', '--quiet']
 REBUILD = f"--args=rebuild,--as-of,{EXPECT['day']},--target-dataset,"
@@ -6170,6 +6678,9 @@ REBUILD = f"--args=rebuild,--as-of,{EXPECT['day']},--target-dataset,"
 # (None: it sets none), and its arguments after the job, project and region.
 EXECUTIONS = (
     ('70 rebuild', r'p70-[0-9a-f]{16}', ['--task-timeout=24h', REBUILD + EXPECT['marts'], 'ENV', *ASYNC]),
+    ('70 run', r'p70-[0-9a-f]{16}', ['--task-timeout=24h', '--args=run', 'FIRST RUN ENV', *ASYNC]),
+    ('70 history', r'p70-[0-9a-f]{16}', ['--task-timeout=24h', REBUILD + EXPECT['marts'] + ',--window-start,'
+                                         + EXPECT['history_start'], 'ENV', *ASYNC]),
     ('75 drill owner', r'ldo-[0-9]{14}-[0-9]{1,5}', ['--args=run', 'ENV', *ASYNC]),
     ('75 drill contender', r'ldc-[0-9]{14}-[0-9]{1,5}', ['--args=run', 'ENV', *ASYNC]),
     ('88 dry run', r'd88-[0-9a-f]{16}', [REBUILD + EXPECT['marts'] + ',--dry-run', 'ENV', *WAIT]),
@@ -6185,16 +6696,17 @@ EXECUTIONS = (
 def execution():
     head = ['run', 'jobs', 'execute', 'pmax-pack-daily', f"--project={EXPECT['project']}",
             f"--region={EXPECT['region']}"]
-    tags = [a.removeprefix('--update-env-vars=PMAX_RUN_ID=') for a in args if a.startswith('--update-env-vars=')]
+    tags = [a.rpartition('PMAX_RUN_ID=')[2] for a in args if a.startswith('--update-env-vars=')]
     tag = tags[0] if len(tags) == 1 else None
     role = next((role for role, form, rest in EXECUTIONS
                  if (tag is None if form is None else tag is not None and re.fullmatch(form, tag))
-                 and args == head + [f'--update-env-vars=PMAX_RUN_ID={tag}' if part == 'ENV' else part
+                 and args == head + [{'ENV': f'--update-env-vars=PMAX_RUN_ID={tag}', 'FIRST RUN ENV':
+                                      f'--update-env-vars=PMAX_LEASE_MODE=first_run,PMAX_RUN_ID={tag}'}.get(part, part)
                                      for part in rest]), None)
     if role is None:
         return None, tag, 'no execution of the route has this command'
-    earlier = [json.loads(line).get('execution') for line in Path(os.environ['U11_FIVE_CALLS']).read_text()
-               .splitlines()] if Path(os.environ['U11_FIVE_CALLS']).exists() else []
+    earlier = [json.loads(line).get('execution') for line in Path(os.environ['U11_ROUTE_CALLS']).read_text()
+               .splitlines()] if Path(os.environ['U11_ROUTE_CALLS']).exists() else []
     used = [item['tag'] for item in earlier if item and item['role']]
     if tag is not None and tag in used:
         return None, tag, f'an earlier execution of the route used the tag {tag}'
@@ -6207,7 +6719,7 @@ call = {'tool': tool, 'args': args}
 if tool == 'gcloud' and args[:3] == ['run', 'jobs', 'execute']:
     role, tag, refusal = execution()
     call['execution'] = {'role': role, 'tag': tag}
-with open(os.environ['U11_FIVE_CALLS'], 'a') as stream:
+with open(os.environ['U11_ROUTE_CALLS'], 'a') as stream:
     stream.write(json.dumps(call) + '\n')
 if refusal:
     print(f"ROUTE FAKE  refused the execution ({refusal}): gcloud {text}", file=sys.stderr)
@@ -6216,7 +6728,8 @@ FORMAT = '%Y-%m-%dT%H:%M:%S.%fZ'
 now = datetime.now(timezone.utc)
 day = os.environ['RUN_DAY']
 ledger_path = Path(os.environ['REHEARSAL_LEDGER'])
-publication_path = Path(os.environ['U11_FIVE_PUBLICATION'])
+publication_path = Path(os.environ['U11_ROUTE_PUBLICATION'])
+parity_path = Path(os.environ['U11_ROUTE_PARITY'])
 sys.path.insert(0, os.environ['U11_SOURCE_ROOT'] + '/deploy/lib')
 sys.path.insert(0, os.environ['U11_SOURCE_ROOT'] + '/deploy/tests/fakes')
 
@@ -6227,7 +6740,7 @@ def rehearsal():
     sys.exit(0)
 
 def shim():
-    os.execv(os.path.join(os.environ['U11_FIVE_SHIM'], tool), [tool, *args])
+    os.execv(os.path.join(os.environ['U11_ROUTE_SHIM'], tool), [tool, *args])
 
 def emit(rows):
     print(json.dumps(rows)); sys.exit(0)
@@ -6256,8 +6769,16 @@ def drill_run(tag):
     import population_fake
     return population_fake.run_id(tag, json.loads(Path(os.environ['U11_POPULATION']).read_text()))
 
-labels = {'app': 'pmax', 'env': os.environ['U11_FIVE_ENV']}
+labels = {'app': 'pmax', 'env': os.environ['U11_ROUTE_ENV']}
 if tool == 'uv':
+    if 'pmax-pack' in args and 'parity' in args:
+        # The parity run of phase 80: its run id as parity_run_id gives it, and
+        # its SUCCESS row, which only that id finds.
+        option = lambda name: args[args.index(name) + 1]
+        runs = json.loads(parity_path.read_text()) if parity_path.exists() else {}
+        run_id = f"parity-{option('--account')}-{option('--date')}-{os.environ['PMAX_RUN_ID']}"
+        runs[run_id] = os.environ['PMAX_IMAGE_DIGEST']
+        parity_path.write_text(json.dumps(runs)); sys.exit(0)
     if any(a.endswith('/scripts/twin_diff.py') for a in args) or 'pmax-pack' in args and (
             'rebuild' in args or ('retention' in args and '--target-dataset' in args)):
         rehearsal()
@@ -6272,19 +6793,13 @@ if tool == 'gcloud':
         # winning execution would start were it read now (the drill is read
         # later, so the rebuild comes before its own launch's population run)
         # and starts after every moment the route dated before it, waiting
-        # when it must. U11_FIVE_REBUILD_AGE dates it further back, and
-        # U11_FIVE_REBUILD_AFTER_POPULATION=1 dates it ten minutes back, which
-        # lies after the population run the scenario's default dating gives
-        # (twenty minutes long, a minute before T): the two clocks one case
-        # each asks for.
+        # when it must.
         import population_fake, time
         scenario = json.loads(Path(os.environ['U11_POPULATION']).read_text())
-        age = int(os.environ.get('U11_FIVE_REBUILD_AGE', '0'))
-        after = os.environ.get('U11_FIVE_REBUILD_AFTER_POPULATION') == '1'
 
         def moments():
             found = [row.get(field) for row in ledger() for field in ('first_event', 'started_at', 'finished_at')]
-            for path in Path(os.environ['U11_FIVE_RECORDS']).glob('population-evidence-*.json'):
+            for path in Path(os.environ['U11_ROUTE_RECORDS']).glob('population-evidence-*.json'):
                 found += [entry.get(field) for entry in json.loads(path.read_text()).get('entries', [])
                           for field in ('started_at', 't')]
             return [datetime.fromisoformat(moment.replace('Z', '+00:00')) for moment in found if moment]
@@ -6294,17 +6809,15 @@ if tool == 'gcloud':
             finished = population_fake.run_times(scenario)[0] - timedelta(seconds=1)
             started = (finished - timedelta(seconds=1)).replace(microsecond=0)
             last = max(moments(), default=None)
-            if age or after or last is None or started > last:
+            if last is None or started > last:
                 break
             if (last - started).total_seconds() > 30:
                 raise SystemExit(f'the route clock cannot date the rebuild after {last.isoformat()}')
             time.sleep((last - started).total_seconds() + 1)
-        if after:
-            started, finished = now - timedelta(seconds=600), now - timedelta(seconds=300)
-        started, finished = started - timedelta(seconds=age), finished - timedelta(seconds=age)
-        run_id = f"rebuild-{day}-{started.strftime('%Y%m%d-%H%M%S%f')}-{tag}"
+        mode = 'run' if '--args=run' in args else 'rebuild'
+        run_id = f"{mode}-{day}-{started.strftime('%Y%m%d-%H%M%S%f')}-{tag}"
         rows = ledger()
-        rows.append({'run_id': run_id, 'status': 'SUCCESS', 'mode': 'rebuild', 'as_of': day,
+        rows.append({'run_id': run_id, 'status': 'SUCCESS', 'mode': mode, 'as_of': day,
                      'image_digest': os.environ['IMAGE_REF'], 'publish_status': 'SUCCESS',
                      'credential_fingerprint': os.environ['PINNED_CREDENTIAL_FINGERPRINT'],
                      'report_uri': f"gs://{os.environ['REPORT_BUCKET']}/reports/{os.environ['PROJECT']}/{run_id}.md",
@@ -6319,7 +6832,7 @@ if tool == 'gcloud':
         # The execution as the job ran it: the job's image, and the arguments
         # and env overrides of the execute that started it.
         tag = args[4].removeprefix('execution-')
-        calls = [json.loads(line) for line in Path(os.environ['U11_FIVE_CALLS']).read_text().splitlines()]
+        calls = [json.loads(line) for line in Path(os.environ['U11_ROUTE_CALLS']).read_text().splitlines()]
         [started] = [c['args'] for c in calls if c['args'][:3] == ['run', 'jobs', 'execute']
                      and any(a.startswith('--update-env-vars=') and a.endswith('PMAX_RUN_ID=' + tag)
                              for a in c['args'])]
@@ -6359,7 +6872,7 @@ if tool == 'bq':
                   'finished_at', 'pending_after', 'publish_status')
         found = []
         for row in ledger():
-            if row['run_id'].endswith('-' + tag) and row['mode'] == 'rebuild':
+            if row['run_id'].endswith('-' + tag) and f"mode = '{row['mode']}'" in text:
                 found.append({field: row.get(field) for field in fields})
                 begun = datetime.strptime(row['started_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
                 if begun < window - timedelta(hours=1):
@@ -6369,24 +6882,37 @@ if tool == 'bq':
         # The drill's two exit rows, which phase 75's pass-1 record binds.
         emit([{'run_id': drill_run(param('owner_run_id')), 'status': 'SUCCESS'},
               {'run_id': drill_run(param('contender_run_id')), 'status': 'SKIPPED'}])
-    if stage in ('ladder-89', 'ladder-95') and 'AS run_rows' in text:
+    if stage in ('ladder-85', 'ladder-89', 'ladder-95') and 'AS run_rows' in text:
         published = json.loads(publication_path.read_text()) if publication_path.exists() else {}
         emit([{'table_name': table, 'row_count': str(entry['rows']), 'run_rows': str(entry['rows']),
                'run_ids': '1', 'run_id': entry['run_id'], 'as_of_rows': str(entry['rows']), 'as_of_days': '1',
                'as_of': entry['as_of']} for table, entry in published.items()])
-    if stage in ('ladder-89', 'ladder-95') and 'event_ts >= TIMESTAMP(@t)' in text:
+    if stage in ('ladder-85', 'ladder-89', 'ladder-95') and 'event_ts >= TIMESTAMP(@t)' in text:
         t = datetime.strptime(param('t'), FORMAT).replace(tzinfo=timezone.utc)
         emit([{'run_id': row['run_id'], 'first_event': row['first_event'], 'status': row['status'],
                'mode': row['mode'], 'as_of': row['as_of']} for row in ledger()
               if datetime.strptime(row['first_event'], FORMAT).replace(tzinfo=timezone.utc) >= t])
     if "stage = 'parity'" in text:
         run_id = re.search(r"run_id = '(parity-[^']+)'", text)[1]
-        detail = {**json.loads(os.environ['U11_FIVE_PINS']), 'image_digest': os.environ['IMAGE_REF'],
+        runs = json.loads(parity_path.read_text()) if parity_path.exists() else {}
+        if run_id not in runs:
+            emit([])
+        detail = {**json.loads(os.environ['U11_ROUTE_PINS']), 'image_digest': runs[run_id],
                   'result': {'matched_metrics': 3}}
         emit([{'run_id': run_id, 'status': 'SUCCESS', 'detail': json.dumps(detail)}])
     if "event = 'EXITED'" in text and param('run_id') is not None:
-        emit([{field: row[field] for field in ('report_uri', 'status', 'mode', 'image_digest')}
-              for row in ledger() if row['run_id'] == param('run_id')][-1:])
+        # Phase 85's read of the signed run: the drill's winner, which phase 75
+        # read with the rest of the drill, or a rebuild of phase 70. A case may
+        # change the row (signed-row.json).
+        import population_fake
+        tag = param('run_id').partition('-000000000000-')[2]
+        winners = population_fake.winner_rows({'owner_run_id': tag, 'contender_run_id': 'none'},
+                                              json.loads(Path(os.environ['U11_POPULATION']).read_text()))
+        found = [row for row in (*ledger(), *winners) if row['run_id'] == param('run_id')][-1:]
+        changed = ledger_path.with_name('signed-row.json')
+        change = json.loads(changed.read_text()) if changed.exists() else {}
+        emit([{**{field: row[field] for field in ('report_uri', 'status', 'mode', 'image_digest')}, **change}
+              for row in found])
 shim()
 """
 
@@ -6397,35 +6923,58 @@ shim()
 }
 '''
 
-    def five_launch_route(self):
-        """The upgrade route over one records folder: the driver, its environment,
-        its records, and the launch, sign and failed-phase helpers."""
-        # The documented route over one records folder with standard input
-        # closed. Phases 00, 25, 70, 75, 80, 85, 88, 89, 90 and 95 are the real
-        # ones, 70, 75, 88, 89 and 95 from a copy of the phases folder a case
-        # may break one handoff in (self.route_phases). Only their external
-        # effects are faked: FIVE_LAUNCH_CLOUD and the shims behind it, an
-        # anchor checkout without the anchor's code
-        # (deploy/tests/fakes/anchor_checkout.py) and the Looker probes. The
-        # phases before 70 that change the project, 68 among them, stay the
-        # driver's stand-ins: they have cases of their own.
-        from datetime import datetime, timezone
+    # Every phase of the route that is the real one; the phases before 70 that
+    # change the project, 68 among them, stay the driver's stand-ins.
+    ROUTE_PHASES = ('70-first-run', '75-lease-drill', '80-parity', '85-review', '88-rehearsal', '89-retention',
+                    '90-alert', '95-resume')
+    # A `date` a case can move: it adds the seconds the file U11_ROUTE_CLOCK
+    # holds to the time.
+    ROUTE_DATE = r"""#!/usr/bin/env bash
+if [[ -s "$U11_ROUTE_CLOCK" && "$1" == -u && "$2" == +* ]]; then
+  exec "$U11_DRIVER_PYTHON" -c '
+import sys, time
+now = time.time() + float(open(sys.argv[1]).read())
+print(int(now) if sys.argv[2] == "+%s" else time.strftime(sys.argv[2][1:], time.gmtime(now)))' "$U11_ROUTE_CLOCK" "$2"
+fi
+exec /bin/date "$@"
+"""
+
+    def upgrade_route(self, shape='upgrade', storage='window'):
+        """The documented upgrade route over one records folder: one launch of
+        the driver with standard input closed, which waits at its stop for the
+        two operator files. SHAPE is "upgrade", "first install" (no Job and no
+        records) or "continued" (a first install whose Job exists).
+
+        Phases 00, 25 and ROUTE_PHASES are the real ones, the latter from a
+        copy of the phases folder a case may break one handoff in. Only their
+        external effects are faked: ROUTE_CLOUD and the shims behind it, an
+        anchor checkout without the anchor's code
+        (deploy/tests/fakes/anchor_checkout.py) and the Looker probes."""
+        from types import SimpleNamespace
         from pmax_pack.parity import REFERENCE_COMMIT, reference_query_hash
-        sys.path.insert(0, str(root / 'deploy/tests/fakes'))
         import anchor_checkout
         # A live retention apply refuses an image without a full sha256 digest.
         self.env['IMAGE_REF'] = self.RETENTION_IMAGE
         anchor = anchor_checkout.make(self.work / 'anchor-checkout', root, [])
         self.env['PMAX_ANCHOR_CHECKOUT'] = str(anchor)
-        command, env, records = self.make_followup_driver(real25=True, upgrade=True,
-                                                          sourced=('80-parity', '85-review'))
+        upgrade = shape == 'upgrade'
+        if storage == 'incremental':
+            self.set_storage(storage)
+            # Phase 00 reads where the anchor's history rebuild would start.
+            shutil.copyfile(root / 'src/pmax_pack/extract.py', anchor / 'src/pmax_pack/extract.py')
+        command, env, records = self.make_followup_driver(real25=True, upgrade=upgrade)
+        if shape == 'first install':
+            preflight = records.parents[1] / 'deploy/phases/00-preflight.sh'
+            preflight.write_text(preflight.read_text().replace('UPGRADE=1', 'UPGRADE=0'))
+            command += ['--config-file', str(self.config)]
+            for path in records.iterdir():
+                path.unlink()
         folder = self.work / 'route' / 'phases'
         shutil.copytree(root / 'deploy/phases', folder)
         (folder.parent / 'lib').symlink_to(root / 'deploy/lib', target_is_directory=True)
         (folder / 'looker-probes.sh').write_text(self.LOOKER_STUB)
-        self.route_phases = folder
         driver_phases = records.parents[1] / 'deploy/phases'
-        for name in ('70-first-run', '75-lease-drill', '88-rehearsal', '89-retention', '95-resume'):
+        for name in self.ROUTE_PHASES:
             (driver_phases / f'{name}.sh').write_text(f'source {shlex.quote(str(folder / name))}.sh\n')
         (records / 'source-characterization-rows.json').write_text('{}')
         # The drill's winning run a second long, ending a second before T and
@@ -6442,7 +6991,8 @@ shim()
         (state / 'cap-findings').mkdir()
         self.route_calls = self.work / 'route-calls.jsonl'
         env.update({'U11_POPULATION': str(scenario), 'PINNED_CREDENTIAL_FINGERPRINT': self.FINGERPRINT,
-                    'PMAX_LEASE_DRILL_PAUSE_SECONDS': '0', 'PMAX_ANCHOR_CHECKOUT': str(anchor),
+                    'PMAX_LEASE_DRILL_PAUSE_SECONDS': '0', 'PMAX_ANCHOR_CHECKOUT': str(anchor) if upgrade else '',
+                    'PMAX_TEST_OPERATOR_WAIT_SECONDS': '0.1',
                     # Phase 88's fake (deploy/tests/fakes/rehearsal_fake.py) with the pair in force.
                     'REHEARSAL_REAL_UV': self.env['U11_REAL_UV'], 'REHEARSAL_LOG': str(self.work / 'rehearsal.jsonl'),
                     'REHEARSAL_SCHEMA': str(state / 'twin-schema.json'),
@@ -6454,75 +7004,148 @@ shim()
                     'REHEARSAL_FAKES': str(root / 'deploy/tests/fakes'), 'REHEARSAL_COMPLETE_DAYS': '',
                     'REHEARSAL_PUBLISHED': ','.join(rollback_release.reporting_ddl_steps()),
                     'REHEARSAL_ANCHOR_WRITES': ','.join(rollback_release.ANCHOR_REPORTING_DDL),
-                    'REHEARSAL_ANCHOR_LEDGER': '1', 'U11_FIVE_PUBLICATION': str(state / 'publication.json'),
-                    'U11_FIVE_CALLS': str(self.route_calls), 'U11_FIVE_RECORDS': str(records)})
-        # The day every launch runs (phase 25 takes PMAX_RUN_DAY), and the
-        # executions' project, region and datasets, which the fake checks
-        # against the case's own values rather than the driver's.
-        route_day = datetime.now(timezone.utc).date().isoformat()
-        env['PMAX_RUN_DAY'] = route_day
-        env['U11_FIVE_EXPECT'] = json.dumps({'project': self.env['PROJECT'], 'region': self.env['REGION'],
-                                             'day': route_day, 'marts': self.env['DATASET_MARTS'],
-                                             'verify': self.env['DATASET_VERIFY']})
+                    'REHEARSAL_ANCHOR_LEDGER': '1', 'U11_ROUTE_PUBLICATION': str(state / 'publication.json'),
+                    'U11_ROUTE_PARITY': str(state / 'parity-runs.json'), 'U11_ROUTE_CLOCK': str(state / 'clock'),
+                    'U11_STATE_CHANGE_FILE': str(state / 'state-change'), 'U11_GIT_CHANGE': str(state / 'git-change'),
+                    'U11_ROUTE_CALLS': str(self.route_calls), 'U11_ROUTE_RECORDS': str(records)})
         # The anchor an upgrade names, as phase 25 records it.
-        self.anchor_record()
-        for name in ('rollback-anchor.txt', 'previous-image.txt'):
-            shutil.copy2(self.work / 'deployments' / self.env['PROJECT'] / name, records / name)
-        wrap = self.work / 'five-launch-bin'
+        if upgrade:
+            self.anchor_record()
+            for name in ('rollback-anchor.txt', 'previous-image.txt'):
+                shutil.copy2(self.work / 'deployments' / self.env['PROJECT'] / name, records / name)
+        wrap = self.work / 'route-bin'
         wrap.mkdir()
-        fake = self.work / 'five_launch_fake.py'
-        fake.write_text(self.FIVE_LAUNCH_CLOUD)
+        fake = self.work / 'route_fake.py'
+        fake.write_text(self.ROUTE_CLOUD)
         for tool in ('bq', 'gcloud'):
-            (wrap / tool).write_text(f'#!/usr/bin/env bash\nexec "$U11_DRIVER_PYTHON" "$U11_FIVE_FAKE" {tool} "$@"\n')
-            (wrap / tool).chmod(0o755)
-        # Only the uv calls of phase 88's fake and the retention CLI pass through
+            (wrap / tool).write_text(f'#!/usr/bin/env bash\nexec "$U11_DRIVER_PYTHON" "$U11_ROUTE_FAKE" {tool} "$@"\n')
+        (wrap / 'date').write_text(self.ROUTE_DATE)
+        # Only the uv calls of phase 88's fake and the pmax-pack CLI pass through
         # the fake; the rest go to the shim directly.
         (wrap / 'uv').write_text('#!/usr/bin/env bash\ncase " $* " in\n'
                                  '  *" pmax-pack "*|*"/scripts/twin_diff.py "*) '
-                                 'exec "$U11_DRIVER_PYTHON" "$U11_FIVE_FAKE" uv "$@" ;;\nesac\n'
-                                 'exec "$U11_FIVE_SHIM/uv" "$@"\n')
-        (wrap / 'uv').chmod(0o755)
+                                 'exec "$U11_DRIVER_PYTHON" "$U11_ROUTE_FAKE" uv "$@" ;;\nesac\n'
+                                 'exec "$U11_ROUTE_SHIM/uv" "$@"\n')
+        for tool in wrap.iterdir():
+            tool.chmod(0o755)
         config = load_config(str(self.config))
-        # The pass-1 observation floor an upgrade continuation holds.
+        # The observation floor an upgrade continuation holds.
         floor = [{'row_count': '12', 'observed_days': '3', 'latest_observed_day': '2026-09-18'}]
-        for name in (f"observation-before-{self.RETENTION_KEY}-{'f' * 32}-pass1.json",
-                     f"observation-before-{self.RETENTION_KEY}-{'f' * 32}-pass2.json", 'observation-before.json'):
-            (records / name).write_text(json.dumps(floor))
-        env.update({'PATH': f"{wrap}:{env['PATH']}", 'U11_FIVE_SHIM': str(self.bin), 'U11_FIVE_FAKE': str(fake),
-                    'U11_FIVE_ENV': config.env,
-                    'U11_FIVE_PINS': json.dumps({'query_hash': reference_query_hash(),
+        if upgrade:
+            for name in (f"observation-before-{self.RETENTION_KEY}-{'f' * 32}-pass1.json", 'observation-before.json'):
+                (records / name).write_text(json.dumps(floor))
+        env.update({'PATH': f"{wrap}:{env['PATH']}", 'U11_ROUTE_SHIM': str(self.bin), 'U11_ROUTE_FAKE': str(fake),
+                    'U11_ROUTE_ENV': config.env,
+                    'U11_ROUTE_PINS': json.dumps({'query_hash': reference_query_hash(),
                                                  'reference_commit': REFERENCE_COMMIT,
                                                  'api_version': config.api_version})})
         env.pop('REVIEW_RECORDED')
-        env['PMAX_SIGNED_REVIEW'] = ''
-        self.route_state = (records, state, self.state)
+        # Two live tables whose options differ from the map: an apply that goes
+        # ahead changes them. On incremental storage phase 68 has cleared all.
+        self.seed_options(differing=storage == 'window')
+        kept = self.work / 'kept-route'
+        shutil.copytree(records, kept / 'records')
+        shutil.copytree(state, kept / 'state')
+        shutil.copyfile(self.state, kept / 'options.json')
+        self.route_calls.write_text('')
+        return SimpleNamespace(command=command, env=env, records=records, state=state, kept=kept, phases=folder,
+                               driver_phases=driver_phases, operator=records / 'operator')
 
-        def launch(**values):
-            result = subprocess.run(command, env={**env, **values}, text=True, capture_output=True,
-                                    stdin=subprocess.DEVNULL)
-            return result, result.stdout + result.stderr
+    def reset_route(self, route):
+        """The records, the cloud and the tables as they were before the first launch."""
+        for target, name in ((route.records, 'records'), (route.state, 'state')):
+            shutil.rmtree(target)
+            shutil.copytree(route.kept / name, target)
+        shutil.copyfile(route.kept / 'options.json', self.state)
+        self.log.write_text('')
+        self.route_calls.write_text('')
 
-        def sign(name):
-            run = json.loads((records / f'upgrade-rebuild-evidence-{self.RETENTION_KEY}.json').read_text())
-            parity = json.loads((records / f'parity-evidence-{self.RETENTION_KEY}.json').read_text())
-            path = self.work / name
-            path.write_text(yaml.safe_dump({
-                'run_id': run['run_id'], 'image_digest': run['image_digest'], 'report_uri': run['report_uri'],
-                'parity_run_id': parity['parity_run_id'], 'reviewer': self.env['OPERATOR_IDENTITY'],
-                'reviewed_at': datetime.now(timezone.utc).isoformat(), 'decision': 'GO'}))
-            return path, run['run_id']
+    def clear_of_midnight(self, minutes):
+        """Waits for the next UTC day when fewer than MINUTES are left of this one."""
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=5)
+        if midnight - now < timedelta(minutes=minutes):
+            time.sleep((midnight - now).total_seconds())
 
-        def failed_phase(out):
-            failed = [line.split()[1] for line in out.splitlines()
-                      if line.startswith('TIMING ') and line.endswith('result=failed') and ' launch ' not in line]
-            return failed[-1] if failed else None
+    def set_route_day(self, route):
+        """The day the next launch runs: today, or the next UTC day when its
+        stop could come after 23:55."""
+        from datetime import datetime, timezone
+        from pmax_pack.cli import history_window_start
+        self.clear_of_midnight(10)
+        day = datetime.now(timezone.utc).date().isoformat()
+        route.env['PMAX_RUN_DAY'] = day
+        config = load_config(str(self.config))
+        history = history_window_start(datetime.now(timezone.utc).date(), config.start_date,
+                                       config.reporting_window_days)
+        route.env['U11_ROUTE_EXPECT'] = json.dumps({'project': self.env['PROJECT'], 'region': self.env['REGION'],
+                                                   'day': day, 'history_start': history.isoformat(), 'marts': self.env['DATASET_MARTS'],
+                                                   'verify': self.env['DATASET_VERIFY']})
 
-        return command, env, records, launch, sign, failed_phase
+    # Seconds after which a launch counts as hung and is stopped. A whole launch
+    # takes about a minute on a workstation and has taken more than four on a CI machine.
+    LAUNCH_LIMIT = 900
+
+    def start_route(self, route, **values):
+        """A launch as a process, read up to its stop; (process, output)."""
+        import threading
+        self.set_route_day(route)
+        process = subprocess.Popen(route.command, env={**route.env, **values}, text=True, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        route.hung = hung = threading.Event()
+        watchdog = threading.Timer(self.LAUNCH_LIMIT, lambda: (hung.set(), process.kill()))
+        watchdog.start()
+        self.addCleanup(watchdog.cancel)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        out = ''
+        for line in process.stdout:
+            out += line
+            if line.startswith('WAIT  ') and '/alert-confirmation.txt until ' in line:
+                break
+        return process, out
+
+    def stop_files(self, out):
+        """The two files as the stop words them, with the time filled in."""
+        from datetime import datetime, timezone
+        lines = [line.strip() for line in out.splitlines()]
+        review = lines.index(next(line for line in lines if line.startswith('run_id: ')))
+        confirmation = lines.index(next(line for line in lines if line.startswith('failed_execution_id=')))
+        now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        return {'signed-review.yaml': re.sub(r'<time of the approval[^>]*>', now, '\n'.join(lines[review:review + 7])),
+                'alert-confirmation.txt': '\n'.join(lines[confirmation:confirmation + 3]) + '\n'}
+
+    def answer_stop(self, route, out, change=None):
+        files = self.stop_files(out)
+        for name, text in {**files, **(change(files) if change else {})}.items():
+            if text is not None:
+                (route.operator / name).write_text(text)
+
+    def route_launch(self, route, *, during=None, change=None, **values):
+        """One whole launch: up to its stop, then DURING (the world changes while
+        it waits), then both files (CHANGE alters them), then its end."""
+        process, out = self.start_route(route, **values)
+        if process.poll() is None and '\nWAIT  ' in out:
+            if during:
+                during(out)
+            self.answer_stop(route, out, change)
+        out += process.stdout.read()
+        code = process.wait(timeout=60)
+        self.assertFalse(route.hung.is_set(), f'stopped a launch that ran for {self.LAUNCH_LIMIT} s: {out[-3000:]}')
+        return code, out
+
+    @staticmethod
+    def failed_phase(out):
+        failed = [line.split()[1] for line in out.splitlines()
+                  if line.startswith('TIMING ') and line.endswith('result=failed') and ' launch ' not in line]
+        return failed[-1] if failed else None
 
     def route_effects(self, start=0):
         """The external effects of the route's launches from call START on, in
         order: each execution the job ran, by the phase that started it (or
-        "refused execution" for one the fake refused), the anchor's rebuild, each retention apply, the re-checks of phases 89
+        "refused execution" for one the fake refused), each parity run, the
+        anchor's rebuild, each retention apply, the re-checks of phases 85, 89
         and 95 and the two Scheduler writes of phase 95."""
         calls = [json.loads(line) for line in self.route_calls.read_text().splitlines()][start:]
         effects = []
@@ -6533,6 +7156,8 @@ shim()
                 # The role the fake checked the whole command against; one it
                 # refused never ran, and is named so that no comparison passes it.
                 effects.append(call['execution']['role'] or 'refused execution')
+            elif tool == 'uv' and 'parity' in args:
+                effects.append('80 parity')
             elif tool == 'uv' and 'rebuild' in args:
                 effects.append('88 anchor rebuild')
             elif tool == 'uv' and '--apply' in args:
@@ -6545,185 +7170,441 @@ shim()
                 effects.append('95 resume')
         return effects
 
-    def first_four_launches(self):
-        """Launches 1 to 4 of the upgrade route, each checked where it stops,
-        and the second file signed: the state launch 5 starts from."""
-        from types import SimpleNamespace
-        command, env, records, launch, sign, failed_phase = self.five_launch_route()
-        key = self.RETENTION_KEY
-        validation = records / f'signed-review-validation-{key}.json'
-        launches, effects = [], []
+    # The external effects of a launch, in order: the rebuild of the live
+    # marts, the drill, parity, the alert drill, the rehearsal on the twin and
+    # the re-check before the stop; after it the two live actions, each behind
+    # its own re-check.
+    ROUTE_EFFECTS = ['70 rebuild', '75 drill owner', '75 drill contender', '80 parity', '90 probe', '88 dry run',
+                     '88 twin rebuild', '88 twin retention apply', '88 anchor rebuild', '85 re-check',
+                     '89 re-check', '89 retention apply', '95 re-check', '95 retries', '95 resume']
 
-        def run(**values):
-            start = len(self.route_calls.read_text().splitlines()) if self.route_calls.exists() else 0
-            result, out = launch(**values)
-            launches.append(out)
-            effects.append(self.route_effects(start))
-            return result, out
+    def altered(self):
+        """The live tables an apply changed, in order."""
+        return [c['args'][0].split('`')[1] for c in self.calls()
+                if c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')]
 
-        # 1: the operator has not yet run the printed local parity command.
-        result, out = run()
-        self.assertNotEqual(result.returncode, 0, out)
-        self.assertEqual(failed_phase(out), '80-parity', out)
-        self.assertIn('then set PMAX_PARITY_LOCAL_CONFIRMED=1', out)
-        # 2: parity confirmed, no signed review yet.
-        result, out = run(PMAX_PARITY_LOCAL_CONFIRMED='1')
-        self.assertNotEqual(result.returncode, 0, out)
-        self.assertEqual(failed_phase(out), '85-review', out)
-        self.assertIn('PMAX_SIGNED_REVIEW must name the operator-signed YAML review', out)
-        self.assertFalse(validation.exists())
-        # 3: the first file signed; the pass stops where 95 is not yet listed.
-        first, first_run = sign('signed-1.yaml')
-        result, out = run(PMAX_PARITY_LOCAL_CONFIRMED='1', PMAX_SIGNED_REVIEW=str(first))
-        self.assertNotEqual(result.returncode, 0, out)
-        self.assertEqual(failed_phase(out), '95-resume', out)
-        self.assertIn('human-owned phase 95-resume needs the operator', out)
-        self.assertEqual(json.loads(validation.read_text())['run_id'], first_run)
-        self.assertEqual(yaml.safe_load((records / 'signed-review.yaml').read_text())['run_id'], first_run)
-        # Phase 88 of launch 3 proved its twin against launch 3's population run.
-        launch3_record = json.loads((records / f'rehearsal-evidence-{key}.json').read_text())
-        # 4: 95 listed with both flags; phase 70 ran again after the validation,
-        # so the first signature names a run that is no longer the recorded one.
-        listed = env['PMAX_CONFIRMED_PHASES'] + ',95-resume'
-        flags = dict(PMAX_CONFIRMED_PHASES=listed, PMAX_ALERT_CONFIRMED='1', PMAX_SKIPPED_ALERT_SILENT='1')
-        result, out = run(PMAX_PARITY_LOCAL_CONFIRMED='1', PMAX_SIGNED_REVIEW=str(first), **flags)
-        self.assertNotEqual(result.returncode, 0, out)
-        self.assertEqual(failed_phase(out), '85-review', out)
-        second_run = json.loads((records / f'upgrade-rebuild-evidence-{key}.json').read_text())['run_id']
-        self.assertNotEqual(second_run, first_run)
-        self.assertIn(f"signed review run_id mismatch: expected {second_run!r}, got {first_run!r}", out)
-        self.assertNotIn('PHASE 88-rehearsal', out)
-        self.assertEqual(json.loads(validation.read_text())['run_id'], first_run)
+    def assert_stopped(self, code, out, phase, needle, reached):
+        """The launch ended in PHASE for the reason NEEDLE, did what a clean
+        launch does up to the effect REACHED and nothing after it, changed no
+        live table unless it stopped after the apply, and never touched the
+        Scheduler."""
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(self.failed_phase(out), phase, out[-3000:])
+        self.assertIn(needle, out)
+        self.assertEqual(self.route_effects(), self.ROUTE_EFFECTS[:self.ROUTE_EFFECTS.index(reached) + 1])
+        self.assertEqual(bool(self.altered()), phase == '95-resume', out[-3000:])
         self.assertFalse(any(c['args'][:3] == ['scheduler', 'jobs', 'resume'] for c in self.calls()))
-        second, signed_run = sign('signed-2.yaml')
-        self.assertEqual(signed_run, second_run)
-        last = dict(PMAX_PARITY_LOCAL_CONFIRMED='1', PMAX_SIGNED_REVIEW=str(second), **flags)
-        return SimpleNamespace(records=records, launch=launch, run=run, failed_phase=failed_phase,
-                               launches=launches, effects=effects, first_run=first_run, second_run=second_run,
-                               launch3_record=launch3_record, last=last)
+        if phase == '85-review':
+            self.assertIn('neither the retention apply nor the resume ran', out)
 
-    # The external effects of each launch, in order. Every launch rebuilds the
-    # live marts in phase 70 and runs the drill in phase 75; the signed ones
-    # rehearse on the twin in phase 88, re-check and apply in phase 89, and
-    # launch 3 proves the alert in phase 90. Launch 5 re-checks again before
-    # the Scheduler gets its retries and resumes.
-    UNSIGNED_EFFECTS = ['70 rebuild', '75 drill owner', '75 drill contender']
-    REHEARSAL_EFFECTS = ['88 dry run', '88 twin rebuild', '88 twin retention apply', '88 anchor rebuild',
-                         '89 re-check', '89 retention apply']
-    ROUTE_EFFECTS = [UNSIGNED_EFFECTS, UNSIGNED_EFFECTS, UNSIGNED_EFFECTS + REHEARSAL_EFFECTS + ['90 probe'],
-                     UNSIGNED_EFFECTS,
-                     UNSIGNED_EFFECTS + REHEARSAL_EFFECTS + ['95 re-check', '95 retries', '95 resume']]
-
-    def test_five_launches_of_an_upgrade_stop_at_80_85_95_85_and_sign_two_runs(self):
-        route = self.first_four_launches()
-        records, key = route.records, self.RETENTION_KEY
-        validation = records / f'signed-review-validation-{key}.json'
-        second_run = route.second_run
-        # 5: the second file signed; the pass runs through and resumes the Scheduler.
-        result, out = route.run(**route.last)
-        launches = route.launches
-        self.assertEqual(result.returncode, 0, out)
-        self.assertIsNone(route.failed_phase(out), out)
-        self.assertEqual(json.loads(validation.read_text())['run_id'], second_run)
-        self.assertEqual(yaml.safe_load((records / 'signed-review.yaml').read_text())['run_id'], second_run)
-        self.assertTrue(any(c['args'][:3] == ['scheduler', 'jobs', 'resume'] for c in self.calls()))
-        # Five launches, each ending with its own launch line; only the last ok.
-        ends = []
-        for out in launches:
-            lines = [line for line in out.splitlines() if line.startswith('TIMING launch ')]
-            self.assertEqual(len(lines), 1, out)
-            ends.append(lines[0].rsplit('result=', 1)[1])
-        self.assertEqual(ends, ['failed', 'failed', 'failed', 'failed', 'ok'])
-        # Every external effect of the five launches, in order, and nothing else.
-        self.assertEqual(route.effects, self.ROUTE_EFFECTS)
-        # Phase 85 asks for the same seven fields in each launch that reaches it.
-        for out in launches[1:]:
-            fields = [line.split()[2].rstrip(':') for line in out.splitlines() if line.startswith('review expected ')]
-            self.assertEqual(fields, ['run_id', 'image_digest', 'report_uri', 'parity_run_id', 'reviewer',
-                                      'reviewed_at', 'decision'], out)
-        # Phase 70 kept launch 1's rebuild for the first review and wrote
-        # launch 4's after the validation named it; every rebuild is in the ledger.
-        ledger = json.loads((self.work / 'route-state/ledger.json').read_text())
-        rebuilds = [row['run_id'] for row in ledger if row['run_id'].rsplit('-', 2)[-2] == 'p70']
-        self.assertEqual(len(rebuilds), 5)
-        self.assertEqual((rebuilds[0], rebuilds[3]), (route.first_run, second_run))
-        # Phase 75's step ran in each of the five launches and left five entries.
-        entries = json.loads((records / f'population-evidence-{key}.json').read_text())['entries']
-        self.assertEqual(len(entries), 5)
-        self.assertEqual(len({entry['run_id'] for entry in entries}), 5)
-        for out, entry in zip(launches, entries):
-            self.assertEqual(out.count('PROOF  POPULATION  EXPORT'), 1, out)
-            self.assertIn(f'POPULATION_RUN_ID={entry["run_id"]}', out)
-        # Phase 88 ran in the two signed launches that reach it, each proving
-        # its twin against its own launch's population run and finalizing a
-        # record whose sha256 phase 89's apply and phase 95's check took.
-        signed = [index for index, out in enumerate(launches) if 'PHASE 88-rehearsal' in out]
-        self.assertEqual(signed, [2, 4])
-        final_record = json.loads((records / f'rehearsal-evidence-{key}.json').read_text())
-        for index, record in ((2, route.launch3_record), (4, final_record)):
-            out = launches[index]
-            self.assertEqual(record['proof']['population_run_id'], entries[index]['run_id'])
-            self.assertTrue(record['release_proof_passed'])
-            [printed] = re.findall(r'^phase 88 record: .* \(sha256 ([0-9a-f]{64})\)$', out, re.M)
-            self.assertIn(f'--phase-88-record-sha256 {printed}', ' '.join(
-                ' '.join(c['args']) for c in self.calls() if c['command'] == 'uv' and '--apply' in c['args']))
-            self.assertLess(out.index('PROOF  RE-CHECK'), out.index('retention record: '))
-            self.assertIn(f'the {len(rollback_release.reporting_ddl_steps())} live tables are the population run '
-                          f'{entries[index]["run_id"]}', out)
-            self.assertIn(f'holds exactly the 3 runs phase 88 proved', out)
-        for index, out in enumerate(launches):
-            if index not in signed:
-                self.assertNotIn('PROOF  RE-CHECK', out)
-        retention = json.loads((records / f'retention-{key}.json').read_text())
-        self.assertEqual(len(retention['attempts']), 2)
-        last = launches[4]
-        resume_check = last.index('PROOF  RESUME')
-        self.assertLess(last.index('retention record: '), resume_check)
-        self.assertEqual(last.count('PROOF  RE-CHECK'), 2)
-        self.assertIn(f"the signed review's rebuild {second_run} started after", last)
-        self.assertNotIn('PROOF  RE-CHECK', launches[2][launches[2].index('PHASE 90-alert'):])
-        # The route's clock ran forward: in each launch the rebuild of phase 70
-        # began and ended, then its population run began and phase 75 read T,
-        # then phase 88's three runs (launches 3 and 5), and all of it after
-        # the launch before. The fake started every execution it was asked to.
+    def test_one_launch_of_an_upgrade_waits_for_two_files_and_resumes(self):
         from datetime import datetime
-        moment = lambda text: datetime.fromisoformat(text.replace('Z', '+00:00'))
-        dated, launch_index = [], -1
-        for row in ledger:
-            if row['run_id'].rsplit('-', 2)[-2] == 'p70':
-                launch_index += 1
-                entry = entries[launch_index]
-                dated += [(f'launch {launch_index + 1} rebuild start', moment(row['started_at'])),
-                          (f'launch {launch_index + 1} rebuild end', moment(row['finished_at'])),
-                          (f'launch {launch_index + 1} population start', moment(entry['started_at'])),
-                          (f'launch {launch_index + 1} T', moment(entry['t']))]
-            else:
-                dated.append((f"launch {launch_index + 1} {row['run_id'].rsplit('-', 2)[-2]}",
-                              moment(row['first_event'])))
-        self.assertEqual(launch_index, 4)
-        self.assertEqual(len(dated), 5 * 4 + 2 * 3)
-        for (earlier, before), (later, after) in zip(dated, dated[1:]):
-            self.assertLess(before, after, f'{earlier} {before} is not before {later} {after}')
-        self.assertNotIn('refused execution', [effect for effects in route.effects for effect in effects])
+        route, key = self.upgrade_route(), self.RETENTION_KEY
+        records = route.records
+        seen = {}
 
-    # One broken handoff at a time, each in launch 5, on the state launches 1
-    # to 4 left: (phases file, text, replacement, the phase the route must
-    # stop at, what it must say, the last external effect the launch reaches).
+        def look(out):
+            # What is true while the launch waits: nothing applied, nothing resumed, and no file made.
+            seen.update(altered=self.altered(), effects=self.route_effects(), files=list(route.operator.iterdir()))
+
+        code, out = self.route_launch(route, during=look)
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(self.failed_phase(out), out)
+        self.assertEqual(seen, {'altered': [], 'effects': self.ROUTE_EFFECTS[:10], 'files': []})
+        # Every external effect in order, and nothing else; one launch line.
+        self.assertEqual(self.route_effects(), self.ROUTE_EFFECTS)
+        self.assertEqual([line.rsplit('result=', 1)[1] for line in out.splitlines()
+                          if line.startswith('TIMING launch ')], ['ok'])
+        self.assertEqual(len(self.altered()), 2)
+        # The run that published the live tables is the run that was signed, and the population run of this launch.
+        published = json.loads((records / f'published-run-evidence-{key}.json').read_text())
+        self.assertEqual(sorted(published), sorted(['run_id', 'report_uri', 'status', 'credential_fingerprint',
+                                                    'image_digest', 'mode', 'started_at', 'finished_at']))
+        [entry] = json.loads((records / f'population-evidence-{key}.json').read_text())['entries']
+        live = {row['run_id'] for row in json.loads((route.state / 'publication.json').read_text()).values()}
+        self.assertEqual(live, {published['run_id']})
+        self.assertEqual(entry['run_id'], published['run_id'])
+        validation = json.loads((records / f'signed-review-validation-{key}.json').read_text())
+        self.assertEqual(validation['run_id'], published['run_id'])
+        self.assertIn(f"the signed review names {published['run_id']}, the run that published the live tables", out)
+        # Phase 70's own run was checked and is the second report to read.
+        rebuild = json.loads((records / f'upgrade-rebuild-evidence-{key}.json').read_text())
+        self.assertNotEqual(rebuild['run_id'], published['run_id'])
+        [parity] = json.loads((route.state / 'parity-runs.json').read_text())
+        self.assertEqual(validation['parity_run_id'], parity)
+        # The launch's own folder holds the stop as printed, both files and the validation.
+        [launch] = (records / 'launches').iterdir()
+        stop = (launch / 'stop.txt').read_text()
+        self.assertIn(stop, out)
+        self.assertEqual(sorted(str(path.relative_to(launch)) for path in launch.rglob('*') if path.is_file()),
+                         ['operator/alert-confirmation.txt', 'operator/signed-review.yaml',
+                          'signed-review-validation.json', 'stop.txt'])
+        self.assertFalse(route.operator.exists())
+        self.assertEqual((records / 'signed-review.yaml').read_bytes(),
+                         (launch / 'operator/signed-review.yaml').read_bytes())
+        proof = json.loads((records / f'alert-proof-{key}.json').read_text())
+        rehearsed = re.findall(r'^phase 88 record: .* \(sha256 ([0-9a-f]{64})\)$', out, re.M)
+        shown = re.findall(r'^retention changes sha256: ([0-9a-f]{64})$', out, re.M)
+        for fact in (published['run_id'], published['report_uri'], rebuild['run_id'], rebuild['report_uri'], parity,
+                     proof['failed_execution_id'], proof['skipped_execution_id'], *self.altered(),
+                     'It changes the expiry of 2 tables', f'{route.operator}/signed-review.yaml',
+                     f'{route.operator}/alert-confirmation.txt'):
+            self.assertIn(fact, stop)
+        # The hashes shown are the ones the apply took.
+        apply = next(' '.join(c['args']) for c in self.calls() if c['command'] == 'uv' and '--apply' in c['args']
+                     and '--target-dataset' not in c['args'])
+        self.assertIn(f'--phase-88-record-sha256 {rehearsed[0]}', apply)
+        self.assertIn(f'--shown-changes-sha256 {shown[0]}', apply)
+        fields = [line.split()[2].rstrip(':') for line in out.splitlines() if line.startswith('review expected ')]
+        self.assertEqual(fields, ['run_id', 'image_digest', 'report_uri', 'parity_run_id', 'reviewer', 'reviewed_at',
+                                  'decision'])
+        # Phase 88 proved its twin against this launch's population run, and
+        # the re-check found exactly its three runs before the stop, the apply and the resume.
+        record = json.loads((records / f'rehearsal-evidence-{key}.json').read_text())
+        self.assertEqual(record['proof']['population_run_id'], entry['run_id'])
+        self.assertTrue(record['release_proof_passed'])
+        self.assertEqual(out.count('holds exactly the 3 runs phase 88 proved'), 3)
+        self.assertLess(out.index('PROOF  RE-CHECK'), out.index('STOP  shown at'))
+        self.assertLess(out.index('retention record: '), out.index('PROOF  RESUME'))
+        self.assertEqual(len(json.loads((records / f'retention-{key}.json').read_text())['attempts']), 1)
+        # The route's clock ran forward: the rebuild, its population run, T, then phase 88's three runs.
+        moment = lambda text: datetime.fromisoformat(text.replace('Z', '+00:00'))
+        ledger = json.loads((route.state / 'ledger.json').read_text())
+        self.assertEqual([row['run_id'].rsplit('-', 2)[-2] for row in ledger], ['p70', 'd88', 'c88', 'a88'])
+        dated = [moment(value) for value in (ledger[0]['started_at'], ledger[0]['finished_at'], entry['started_at'],
+                                             entry['t'], *(row['first_event'] for row in ledger[1:]))]
+        self.assertEqual(dated, sorted(set(dated)))
+
+    def check_route_shape(self, effects, *said, **shape):
+        """One whole launch of another shape of the route, up to its resume."""
+        route = self.upgrade_route(**shape)
+        code, out = self.route_launch(route)
+        self.assertEqual(code, 0, out[-6000:])
+        self.assertEqual(self.route_effects(), effects)
+        for text in said:
+            self.assertIn(text, out)
+        published = json.loads((route.records / f'published-run-evidence-{self.RETENTION_KEY}.json').read_text())
+        self.assertIn(f"the signed review names {published['run_id']}, the run that published the live tables", out)
+        return route, out
+
+    # A first install has no previous image: no anchor rebuild and no re-check.
+    FIRST_INSTALL_EFFECTS = ['70 run', '75 drill owner', '75 drill contender', '80 parity', '90 probe', '88 dry run',
+                             '88 twin rebuild', '88 twin retention apply', '89 retention apply', '95 retries',
+                             '95 resume']
+
+    def test_one_launch_of_a_first_install_waits_for_two_files_and_resumes(self):
+        route, _out = self.check_route_shape(self.FIRST_INSTALL_EFFECTS, 'It changes the expiry of 2 tables',
+                                             shape='first install')
+        self.assertFalse(list(route.records.glob('observation-*')))
+        self.assertEqual(len(self.altered()), 2)
+
+    def test_one_launch_of_a_continued_first_install_waits_for_two_files_and_resumes(self):
+        route, _out = self.check_route_shape(self.FIRST_INSTALL_EFFECTS, 'It changes the expiry of 2 tables',
+                                             'Config source: GCS upgrade object', shape='continued')
+        self.assertFalse(list(route.records.glob('observation-*')))
+        self.assertEqual(len(self.altered()), 2)
+
+    def test_one_launch_on_incremental_storage_waits_for_two_files_and_resumes(self):
+        effects = [self.ROUTE_EFFECTS[0], '70 run', '70 history', *self.ROUTE_EFFECTS[1:]]
+        self.check_route_shape(effects, 'It changes the expiry of no table and deletes nothing.',
+                               'phase 68 of this launch already cleared any expiry', storage='incremental')
+        self.assertEqual(self.altered(), [])
+
+    def check_route_cases(self, cases):
+        """Each case on a fresh route: (name, what route_launch takes, the phase
+        that stops, its reason, the last effect the launch reaches)."""
+        route = self.upgrade_route()
+        for name, options, phase, needle, reached in cases(route):
+            with self.subTest(name):
+                self.reset_route(route)
+                edits = options.pop('edits', [])
+                sources = {path: path.read_text() for path, _old, _new in edits}
+                for path, old, new in edits:
+                    self.assertEqual(sources[path].count(old), 1, old)
+                    path.write_text(sources[path].replace(old, new))
+                try:
+                    code, out = self.route_launch(route, **options)
+                finally:
+                    for path, source in sources.items():
+                        path.write_text(source)
+                self.assert_stopped(code, out, phase, needle, reached)
+                self.assertFalse(route.operator.exists())
+        return route
+
+    def test_a_file_that_approves_something_else_ends_the_launch_at_its_stop(self):
+        def cases(route):
+            def rebuild(files):
+                run = json.loads((route.records / f'upgrade-rebuild-evidence-{self.RETENTION_KEY}.json').read_text())
+                return {'signed-review.yaml': re.sub(r'run_id: "run-[^"]*"', f'run_id: "{run["run_id"]}"',
+                                                     files['signed-review.yaml'], count=1)}
+            return [
+                ("phase 70's rebuild signed", {'change': rebuild}, '85-review', 'signed review run_id mismatch: expected',
+                 '85 re-check'),
+                ('an earlier time', {'change': lambda files: {'signed-review.yaml': re.sub(
+                    r'reviewed_at: .*', 'reviewed_at: "2026-09-18T12:00:00Z"', files['signed-review.yaml'])}},
+                 '85-review', 'is before this launch showed its stop', '85 re-check'),
+                ('another drill', {'change': lambda files: {'alert-confirmation.txt': files[
+                    'alert-confirmation.txt'].replace('failed_execution_id=', 'failed_execution_id=earlier-')}},
+                 '85-review', 'the alert confirmation says failed_execution_id=earlier-', '85 re-check'),
+            ]
+        self.check_route_cases(cases)
+
+    def test_a_live_state_changed_during_the_wait_ends_the_launch_before_the_apply(self):
+        def write(path, text):
+            return lambda _out: path.write_text(text)
+
+        def cases(route):
+            def foreign(_out):
+                path = route.state / 'publication.json'
+                path.write_text(json.dumps({table: {**row, 'run_id': 'run-foreign'}
+                                            for table, row in json.loads(path.read_text()).items()}))
+            remote = Path(route.env['U11_REMOTE_CONFIG'])
+            self.addCleanup(lambda: remote.unlink(missing_ok=True))
+            changed = route.state / 'state-change'
+            return [
+                ('a job argument', {'during': write(changed, 'job arguments')}, '89-retention',
+                 '89-retention stopped: the Job is not as phase 50 left it', '85 re-check'),
+                ('the missed-night alert', {'during': write(changed, 'missed-night policy disabled')}, '89-retention',
+                 '89-retention stopped: the missed-night alert policy is not as phase 90 left it', '85 re-check'),
+                ('a foreign publish', {'during': foreign}, '89-retention',
+                 'phase 89 stopped before the retention apply', '89 re-check'),
+                ('a config object', {'during': write(remote, self.config.read_text() + '\n# other\n')}, '89-retention',
+                 'config object', '85 re-check'),
+            ]
+        self.check_route_cases(cases)
+
+    def test_code_changed_after_the_stop_was_shown_is_never_run(self):
+        """Another commit, or files changed without one, as a conflicted merge
+        leaves them: the launch ends before it judges a file or loads a phase."""
+        def cases(route):
+            change = route.state / 'git-change'
+            said = 'the product folder at HEAD is not the one this launch started from'
+            end = 'OPERATOR_STOP=passed\nREVIEW_RECORDED=1\nexport REVIEW_RECORDED\n'
+            first = '#!/usr/bin/env bash\n'
+            # The phase of the other commit: it would run unchecked.
+            other = [(route.phases / '85-review.sh', end, end + 'printf commit >"$U11_GIT_CHANGE"\n'),
+                     (route.phases / '89-retention.sh', first, first + 'die "the phase of the other commit ran"\n')]
+            return [
+                ('a commit during the wait', {'during': lambda _out: change.write_text('commit'),
+                                              'change': lambda _files: {'signed-review.yaml': 'decision: NO\n'}},
+                 '85-review', f'85-review stopped: {said}', '85 re-check'),
+                ('files during the wait', {'during': lambda _out: change.write_text('files')}, '85-review',
+                 '85-review stopped: files of the product folder changed since this launch started', '85 re-check'),
+                ('a commit after the stop', {'edits': other}, '89-retention', f'89-retention stopped: {said}',
+                 '85 re-check'),
+            ]
+        self.check_route_cases(cases)
+
+    def test_a_table_or_the_signed_run_changed_during_the_wait_ends_the_launch(self):
+        def cases(route):
+            def option(_out):
+                options = json.loads(self.state.read_text())
+                options[next(table for table, days in options.items() if days == 30)] = 31
+                self.state.write_text(json.dumps(options))
+            return [
+                ('a table option', {'during': option}, '89-retention',
+                 'the change list is not the one that was shown', '89 retention apply'),
+                ('the ledger row', {'during': lambda _out: (route.state / 'signed-row.json').write_text(
+                    '{"status": "FAILED"}')}, '85-review',
+                 "recorded ledger status mismatch: expected 'SUCCESS', got 'FAILED'", '85 re-check'),
+            ]
+        self.check_route_cases(cases)
+
+    def test_a_launch_stays_inside_its_utc_day(self):
+        from datetime import datetime, timedelta, timezone
+        self.clear_of_midnight(30)
+        now = datetime.now(timezone.utc)
+        late = (now.replace(hour=23, minute=56, second=0) - now).total_seconds()
+
+        def cases(route):
+            def at_start(name, seconds, then=''):
+                path = route.phases / f'{name}.sh'
+                first = '#!/usr/bin/env bash\n'
+                return [(path, first, f'{first}printf %s {seconds} >"$U11_ROUTE_CLOCK"\n{then}')]
+            return [
+                # The day turns before the drill: no drill, whose email could hide the next launch's.
+                ('midnight before the drill', {'edits': at_start('90-alert', 86400)}, '90-alert',
+                 f'90-alert stopped: this launch belongs to the UTC day {now:%Y-%m-%d} and today is '
+                 f'{now + timedelta(days=1):%Y-%m-%d}', '80 parity'),
+                # At 23:30 UTC a failed execution of 23:10 has its hour until after the day: no drill.
+                ('no time to wait for the last alert to close', {'edits': at_start(
+                    '90-alert', late - 26 * 60,
+                    f'export U11_EXECUTIONS_JSON=\'[{{"status": {{"completionTime": "{now:%Y-%m-%d}T23:10:00Z", '
+                    '"failedCount": 1}}]\'\n')}, '90-alert',
+                 '90-alert stopped before its drill: the alert of the last failed execution can be open until '
+                 f'{now + timedelta(days=1):%Y-%m-%d}T00:10:01Z', '80 parity'),
+                # The stop is reached at 23:56 UTC: no stop is shown and nobody is asked.
+                ('a late stop', {'edits': at_start('85-review', late)}, '85-review',
+                 f'this launch reached its stop after 23:55 UTC of {now:%Y-%m-%d}', '85 re-check'),
+                # The day turns between the files and the apply.
+                ('midnight before the apply', {'edits': at_start('89-retention', 86400)}, '89-retention',
+                 f'89-retention stopped: this launch belongs to the UTC day {now:%Y-%m-%d} and today is '
+                 f'{now + timedelta(days=1):%Y-%m-%d}', '85 re-check'),
+                # The time of the wait runs out with one file there.
+                ('no second file', {'during': lambda _out: (route.state / 'clock').write_text('90000'),
+                                    'change': lambda _files: {'alert-confirmation.txt': None}}, '85-review',
+                 'phase 85 ended without both operator files', '85 re-check'),
+            ]
+        self.check_route_cases(cases)
+
+    def test_what_a_later_phase_would_refuse_ends_the_launch_before_its_stop(self):
+        def cases(route):
+            # Three observed days where the floor, changed before phase 85 reads it, holds four.
+            less = [{'row_count': '12', 'observed_days': '4', 'latest_observed_day': '2026-09-18'}]
+            path = route.phases / '85-review.sh'
+            first = 'OPERATOR_STOP=checks\n'
+            floor = f"observation-before-{self.RETENTION_KEY}-{'f' * 32}-pass1.json"
+            foreign = json.dumps({'digest': self.RETENTION_IMAGE, 'attempts': [], 'original_inventory': [
+                {'table': 'test-pmax-project.pmax_marts.another_table', 'original_option': None, 'after_option': 91,
+                 'rollback_deadline': '2026-09-20T00:00:00+00:00'}]})
+            return [
+                ("the apply's own read of the Scheduler", {'edits': [
+                    (path, first, first + 'export U11_FAULT=python_scheduler\n')]}, '85-review',
+                 'retention: requires a PAUSED Scheduler', '88 anchor rebuild'),
+                ('a table the record of the apply does not hold', {'edits': [
+                    (path, first, first + f"printf '%s' {shlex.quote(foreign)} "
+                                          f'>"$ROOT/deployments/$PROJECT/retention-{self.RETENTION_KEY}.json"\n')]},
+                 '85-review', 'changes outside original inventory', '88 anchor rebuild'),
+                ('the observation log', {'edits': [(path, first, first + f"printf '%s' {shlex.quote(json.dumps(less))} "
+                                                    f'>"$ROOT/deployments/$PROJECT/{floor}"\n')]}, '85-review',
+                 '85-review stopped: the observation log holds less than before the upgrade', '88 anchor rebuild'),
+                ('a foreign publish', {'edits': [(path, first, first + 'sed -i.bak "s/run-/foreign-/g" '
+                                                  '"$U11_ROUTE_PUBLICATION"\n')]}, '85-review',
+                 'phase 85 stopped: the live publication is not the one phase 75 of this launch checked',
+                 '85 re-check'),
+            ]
+        self.check_route_cases(cases)
+
+    def test_a_launch_without_the_resume_listed_shows_its_stop_and_ends(self):
+        route = self.upgrade_route()
+        phases = route.env['PMAX_CONFIRMED_PHASES'].replace(',95-resume', '')
+        code, out = self.route_launch(route, PMAX_CONFIRMED_PHASES=phases)
+        self.assertIn('Proof-only launch: 89-retention and 95-resume are not both listed', out)
+        self.assertIn('THIS LAUNCH ENDS HERE', out)
+        self.assertNotIn('WAIT  ', out)
+        self.assert_stopped(code, out, '85-review', 'a proof-only launch ends at its stop', '85 re-check')
+
+    def test_a_second_launch_is_refused_while_the_first_waits(self):
+        route = self.upgrade_route()
+        second = {}
+
+        def start_another(_out):
+            before = self.route_calls.read_text()
+            result = subprocess.run(route.command, env=route.env, text=True, capture_output=True,
+                                    stdin=subprocess.DEVNULL, timeout=120)
+            second.update(code=result.returncode, out=result.stdout + result.stderr,
+                          calls=self.route_calls.read_text() == before)
+
+        code, out = self.route_launch(route, during=start_another)
+        self.assertNotEqual(second['code'], 0)
+        self.assertIn('another launch is working on', second['out'])
+        self.assertTrue(second['calls'], 'the refused launch made a call')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.route_effects(), self.ROUTE_EFFECTS)
+
+    def test_a_launch_after_one_killed_in_its_wait_names_the_folder_it_left(self):
+        import signal
+        route = self.upgrade_route()
+        process, out = self.start_route(route)
+        self.answer_stop(route, out)
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=60)
+        self.assertTrue((route.operator / 'signed-review.yaml').is_file())
+        start = len(self.route_calls.read_text().splitlines())
+        code, out = self.route_launch(route)
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(self.failed_phase(out), '00-preflight', out)
+        self.assertIn('/operator is left from an earlier launch; no launch reads it', out)
+        self.assertEqual(self.route_effects(start), [])
+        self.assertEqual(self.altered(), [])
+
+    def test_a_launch_after_one_killed_between_the_apply_and_the_resume_applies_nothing(self):
+        route = self.upgrade_route()
+        path = route.phases / '95-resume.sh'
+        source = path.read_text()
+        path.write_text(source.replace('#!/usr/bin/env bash\n', '#!/usr/bin/env bash\nkill -9 $$\n', 1))
+        code, out = self.route_launch(route)
+        path.write_text(source)
+        self.assertEqual(code, -9, out)
+        self.assertEqual(len(self.altered()), 2)
+        start = len(self.route_calls.read_text().splitlines())
+        code, out = self.route_launch(route)
+        self.assertEqual(code, 0, out)
+        # A new stop and a new signature, for a list without a change.
+        self.assertIn('It changes the expiry of no table and deletes nothing.', out)
+        self.assertIn('An earlier launch of this image already changed the expiry of 2 tables.', out)
+        self.assertEqual(self.route_effects(start), self.ROUTE_EFFECTS)
+        self.assertEqual(len(self.altered()), 2)
+        self.assertEqual(len(list((route.records / 'launches').iterdir())), 2)
+
+    def test_a_launch_after_one_killed_after_the_first_of_two_changes_shows_the_other(self):
+        route = self.upgrade_route()
+        code, out = self.route_launch(route, U11_CUT_AFTER_ALTERS='1')
+        self.assertNotEqual(code, 0, out)
+        [first] = self.altered()
+        code, out = self.route_launch(route)
+        self.assertEqual(code, 0, out)
+        self.assertIn('It changes the expiry of 1 table:', out)
+        self.assertIn(f'already changed the expiry of 1 table. That stays and goes on, with or without a yes:\n       {first}: from', out)
+        _first, second = self.altered()
+        self.assertNotEqual(first, second)
+        self.assertIn(f'{second}: gets an expiry of', out)
+
+    def test_a_continuation_of_the_route_of_two_signatures_is_carried_on_or_followed(self):
+        """What the ladder before this one left at its second pass: a
+        generation still open is carried on with its first floor, a completed
+        one gets a new generation, and its old keys are ignored."""
+        route = self.upgrade_route()
+        path = route.records / 'ladder-continuation.json'
+        key, old = self.RETENTION_KEY, 'f' * 32
+        ladder = json.loads(path.read_text())
+        second = f'observation-before-{key}-{old}-pass2.json'
+        ladder.update(pass_number=2, baselines={**ladder['baselines'], '2': second},
+                      review_binding={'generation': old, 'image': ladder['image_ref'], 'reviews': [], 'targets': []})
+        (route.records / second).write_text(json.dumps(
+            [{'row_count': '99', 'observed_days': '9', 'latest_observed_day': '2026-09-19'}]))
+        path.write_text(json.dumps(ladder))
+        code, out = self.route_launch(route)
+        self.assertEqual(code, 0, out)
+        gate = json.loads((route.records / f'observation-gate-{key}.json').read_text())
+        self.assertEqual(gate['before']['row_count'], '12')
+        self.assertTrue(gate['baseline_path'].endswith(f'{old}-pass1.json'))
+        carried = json.loads(path.read_text())
+        self.assertEqual((carried['generation'], carried['pass_number']), (old, 1))
+        # That launch completed its generation. The next one starts its own.
+        start = len(self.route_calls.read_text().splitlines())
+        code, out = self.route_launch(route)
+        self.assertEqual(code, 0, out)
+        self.assertNotEqual(json.loads(path.read_text())['generation'], old)
+        self.assertEqual(self.route_effects(start), self.ROUTE_EFFECTS)
+
+    # One broken handoff at a time: (phases file, text, replacement, the phase
+    # the launch must stop at, what it must say, the last effect it reaches).
     BROKEN_HANDOFFS = (
-        # Phase 70 rewrites the rebuild record the second signature names.
-        ('70-first-run.sh', '    existing is not None and tagged(existing) and (',
-         '    False and existing is not None and tagged(existing) and (', '85-review',
-         'signed review run_id mismatch', '75 drill contender'),
+        # Phases 75, 80 and 90 hand no sha256 of their record on.
+        ('release-proof.sh', '  export PUBLISHED_RUN_RECORD PUBLISHED_RUN_RECORD_SHA256\n',
+         '  PUBLISHED_RUN_RECORD_SHA256=""\n', '85-review', 'phase 85 requires the records phases 75 and 80',
+         '88 anchor rebuild'),
+        ('80-parity.sh', '  export PARITY_RECORD PARITY_RECORD_SHA256\n', '  PARITY_RECORD_SHA256=""\n', '85-review',
+         'phase 85 requires the records phases 75 and 80', '88 anchor rebuild'),
+        ('90-alert.sh', 'replace_alert_record "$ALERT_PROOF_RECORD" "$ALERT_PROOF_PREPARED"\n',
+         'replace_alert_record "$ALERT_PROOF_RECORD" "$ALERT_PROOF_PREPARED"\nALERT_PROOF_SHA256=""\n', '85-review',
+         'phase 90 of this launch recorded no alert-proof', '88 anchor rebuild'),
         # Phase 88 sets no run id for its dry run, or for the anchor's rebuild:
         # the re-check refuses before it reads anything.
-        ('release-proof.sh', '  DRY_RUN_RUN_ID="$run_id"\n', '  DRY_RUN_RUN_ID=""\n', '89-retention',
+        ('release-proof.sh', '  DRY_RUN_RUN_ID="$run_id"\n', '  DRY_RUN_RUN_ID=""\n', '85-review',
          'the re-check needs the full run id phase 88 of this launch proved for the dry run', '88 anchor rebuild'),
         ('release-proof.sh', '    ANCHOR_REBUILD_RUN_ID="$anchor_run_id"\n', '    ANCHOR_REBUILD_RUN_ID=""\n',
-         '89-retention', "the re-check needs the full run id phase 88 of this launch proved for the anchor's "
+         '85-review', "the re-check needs the full run id phase 88 of this launch proved for the anchor's "
          'twin rebuild', '88 anchor rebuild'),
         # Phase 88 hands no sha256 of its record on.
-        ('88-rehearsal.sh', 'export REHEARSAL_RECORD_SHA256\n', 'REHEARSAL_RECORD_SHA256=""\n', '89-retention',
-         'phase 89 requires REHEARSAL_RECORD_SHA256', '88 anchor rebuild'),
+        ('88-rehearsal.sh', 'export REHEARSAL_RECORD_SHA256\n', 'REHEARSAL_RECORD_SHA256=""\n', '85-review',
+         'phase 85 requires the runs phases 70 and 88 of this launch recorded', '88 anchor rebuild'),
+        # Phase 85 hands phase 89 no sha256 of the list it showed.
+        ('85-review.sh', 'OPERATOR_STOP=passed\nREVIEW_RECORDED=1\nexport REVIEW_RECORDED\n',
+         'RETENTION_SHOWN_SHA256=""\nOPERATOR_STOP=passed\nREVIEW_RECORDED=1\nexport REVIEW_RECORDED\n',
+         '89-retention', 'phase 89 requires the sha256 of the change list phase 85 of this launch showed',
+         '85 re-check'),
         # Phase 89 gives the apply no record sha256, or no population run and T.
         ('89-retention.sh', '  RETENTION_LAUNCH_FLAGS+=(--phase-88-record-sha256 "$REHEARSAL_RECORD_SHA256")\n',
          '  :\n', '89-retention', 'a live apply names --phase-88-record-sha256', '89 retention apply'),
@@ -6732,145 +7613,115 @@ shim()
          'RETENTION_LAUNCH_FLAGS+=(--population-run-id "" --population-t "")', '89-retention',
          'retention --apply on an upgrade requires --run-day, --population-run-id and --population-t',
          '89 retention apply'),
-        # Phase 95 gives its check before the resume no record sha256.
+        # Phase 89 gives the apply no sha256 of the list the stop showed.
+        ('89-retention.sh', '--shown-changes-sha256 "$RETENTION_SHOWN_SHA256"', '--shown-changes-sha256 ""',
+         '89-retention', 'the change list is not the one that was shown', '89 retention apply'),
+        # Phase 95 gives its check before the resume no sha256 of either record.
         ('release-proof.sh', '--confirmed "$(retention_expected)" --record-sha256 "${REHEARSAL_RECORD_SHA256:-}"',
          '--confirmed "$(retention_expected)" --record-sha256 ""', '95-resume',
          'REHEARSAL_RECORD_SHA256 is not set', '89 retention apply'),
+        ('release-proof.sh', '--run-record-sha256 "${PUBLISHED_RUN_RECORD_SHA256:-}" --verify-dataset',
+         '--run-record-sha256 "" --verify-dataset',
+         '95-resume', 'PUBLISHED_RUN_RECORD_SHA256 is not set', '89 retention apply'),
     )
 
-    # The broken handoffs in three cases, so that shards run them side by side.
-    def test_a_broken_handoff_of_phase_70_or_95_stops_the_upgrade_route_at_its_phase(self):
-        self.check_broken_handoffs(('70-first-run.sh', 'release-proof.sh'), ('85-review', '95-resume'))
+    # The broken handoffs in cases by their place in the list, so that shards run them side by side.
+    def check_broken_handoffs(self, start, end):
+        def cases(route):
+            return [(f'{name}: {new.strip()}', {'edits': [(route.phases / name, old, new)]}, phase, needle, reached)
+                    for name, old, new, phase, needle, reached in self.BROKEN_HANDOFFS[start:end]]
+        self.check_route_cases(cases)
 
-    def test_a_broken_handoff_of_phase_88_stops_the_upgrade_route_at_its_phase(self):
-        self.check_broken_handoffs(('release-proof.sh', '88-rehearsal.sh'), ('89-retention',))
+    def test_a_broken_handoff_to_the_stop_ends_the_launch_there_first_half(self):
+        self.check_broken_handoffs(0, 3)
 
-    def test_a_broken_handoff_of_phase_89_stops_the_upgrade_route_at_its_phase(self):
-        self.check_broken_handoffs(('89-retention.sh',), ('89-retention',))
+    def test_a_broken_handoff_to_the_stop_ends_the_launch_there_second_half(self):
+        self.check_broken_handoffs(3, 6)
 
-    def test_the_broken_handoff_cases_cover_every_listed_one(self):
-        cases = [(name, phase) for name, _, _, phase, _, _ in self.BROKEN_HANDOFFS]
-        groups = ((('70-first-run.sh', 'release-proof.sh'), ('85-review', '95-resume')),
-                  (('release-proof.sh', '88-rehearsal.sh'), ('89-retention',)),
-                  (('89-retention.sh',), ('89-retention',)))
-        covered = [case for case in cases if sum(case[0] in files and case[1] in phases
-                                                 for files, phases in groups) == 1]
-        self.assertEqual(covered, cases)
+    def test_a_broken_handoff_to_the_retention_apply_ends_the_launch_there(self):
+        self.check_broken_handoffs(6, 10)
 
-    def check_broken_handoffs(self, files, phases):
-        """Each listed broken handoff in one of FILES that stops at one of
-        PHASES, in launch 5 of the route."""
-        route = self.first_four_launches()
-        records, state, options = self.route_state
-        # Two live tables whose options differ from the map: an apply that
-        # goes ahead changes them.
-        self.seed_options()
-        kept = self.work / 'kept-route'
-        shutil.copytree(records, kept / 'records')
-        shutil.copytree(state, kept / 'state')
-        shutil.copyfile(options, kept / 'options.json')
-        clean = self.ROUTE_EFFECTS[4]
-        broken = [case for case in self.BROKEN_HANDOFFS if case[0] in files and case[3] in phases]
-        self.assertTrue(broken)
-        for name, old, new, phase, needle, reached in broken:
-            with self.subTest(file=name, broken=new.strip()):
-                for target, source in ((records, kept / 'records'), (state, kept / 'state')):
-                    shutil.rmtree(target)
-                    shutil.copytree(source, target)
-                shutil.copyfile(kept / 'options.json', options)
-                path = self.route_phases / name
-                source = path.read_text()
-                self.assertEqual(source.count(old), 1, old)
-                path.write_text(source.replace(old, new))
-                self.log.write_text('')
-                try:
-                    start = len(self.route_calls.read_text().splitlines())
-                    result, out = route.launch(**route.last)
-                finally:
-                    path.write_text(source)
-                self.assertNotEqual(result.returncode, 0, out)
-                self.assertEqual(route.failed_phase(out), phase, out[-3000:])
-                self.assertIn(needle, out)
-                # The launch did what the clean launch 5 does up to the step
-                # that stopped it, and nothing after it: no Scheduler write,
-                # and no change to the live tables' options unless the apply
-                # passed and the stop came after it.
-                self.assertEqual(self.route_effects(start), clean[:clean.index(reached) + 1])
-                altered = any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
-                              for c in self.calls())
-                self.assertEqual(altered, phase == '95-resume')
+    def test_a_broken_handoff_to_the_resume_ends_the_launch_there(self):
+        self.check_broken_handoffs(10, len(self.BROKEN_HANDOFFS))
+        self.assertEqual(len(self.BROKEN_HANDOFFS), 12, 'the cases above cover every listed handoff')
 
-    # One changed execution command at a time, each in launch 5 on the state
-    # launches 1 to 4 left, in the route's copy of the phases: (phases file,
-    # text, replacement, the phase the route must stop at, the effects the
-    # launch has). The fake refuses the changed execution before it runs.
+    def test_a_record_replaced_between_its_phase_and_its_reader_ends_the_launch(self):
+        """The readers take a record by the sha256 its phase kept: other bytes
+        with the same values are refused."""
+        key = self.RETENTION_KEY
+
+        def cases(route):
+            def before(name, record):
+                first = '#!/usr/bin/env bash\n'
+                return {'edits': [(route.phases / f'{name}.sh', first, f'{first}echo >>"$ROOT/deployments/$PROJECT/{record}"\n')]}
+            return [
+                ('the drill evidence', before('90-alert', f'lease-drill-evidence-{key}-pass1.json'), '90-alert',
+                 'phase 90 requires the SKIPPED execution evidence phase 75 of this launch wrote', '80 parity'),
+                ('the published run', before('85-review', f'published-run-evidence-{key}.json'), '85-review',
+                 'holds other bytes than this launch read before', '88 anchor rebuild'),
+                ('the alert proof', before('85-review', f'alert-proof-{key}.json'), '85-review',
+                 'alert-proof holds other bytes than the proof phase 90 of this launch recorded', '88 anchor rebuild'),
+                ('the published run before the resume', before('95-resume', f'published-run-evidence-{key}.json'),
+                 '95-resume', 'is not the one this launch wrote', '89 retention apply'),
+            ]
+        self.check_route_cases(cases)
+
+    # One changed execution command at a time: (phases file, text, replacement,
+    # the phase the launch must stop at, the effects it has). The fake refuses
+    # the changed execution before it runs.
     CHANGED_EXECUTIONS = (
         # Phase 88's dry run without its flag: a rebuild that publishes on the live marts.
         ('88-rehearsal.sh', '--target-dataset,$DATASET_MARTS,--dry-run"', '--target-dataset,$DATASET_MARTS"',
-         '88-rehearsal', UNSIGNED_EFFECTS + ['refused execution']),
+         '88-rehearsal', 5),
         # Phase 88's candidate rebuild aimed at the live marts.
         ('88-rehearsal.sh', '--target-dataset,$DATASET_VERIFY" \\', '--target-dataset,$DATASET_MARTS" \\',
-         '88-rehearsal', UNSIGNED_EFFECTS + ['88 dry run', 'refused execution']),
+         '88-rehearsal', 6),
         # Phase 70's rebuild of another day.
         ('70-first-run.sh', 'EXECUTION_ARGS="rebuild,--as-of,$RUN_DAY,', 'EXECUTION_ARGS="rebuild,--as-of,2026-09-17,',
-         '70-first-run', ['refused execution']),
+         '70-first-run', 0),
         # The drill's contender started with the owner's tag.
-        ('75-lease-drill.sh', '"PMAX_RUN_ID=$CONTENDER_RUN_ID"', '"PMAX_RUN_ID=$OWNER_RUN_ID"', '75-lease-drill',
-         ['70 rebuild', '75 drill owner', 'refused execution']),
+        ('75-lease-drill.sh', '"PMAX_RUN_ID=$CONTENDER_RUN_ID"', '"PMAX_RUN_ID=$OWNER_RUN_ID"', '75-lease-drill', 2),
     )
 
     def test_a_changed_execution_is_refused_before_it_runs_and_stops_the_route(self):
-        route = self.first_four_launches()
-        records, state, options = self.route_state
-        self.seed_options()
-        kept = self.work / 'kept-route'
-        shutil.copytree(records, kept / 'records')
-        shutil.copytree(state, kept / 'state')
-        shutil.copyfile(options, kept / 'options.json')
-        publication = state / 'publication.json'
+        route = self.upgrade_route()
+        publication = route.state / 'publication.json'
         for name, old, new, phase, effects in self.CHANGED_EXECUTIONS:
             with self.subTest(file=name, changed=new.strip()):
-                for target, source in ((records, kept / 'records'), (state, kept / 'state')):
-                    shutil.rmtree(target)
-                    shutil.copytree(source, target)
-                shutil.copyfile(kept / 'options.json', options)
-                path = self.route_phases / name
+                self.reset_route(route)
+                path = route.phases / name
                 source = path.read_text()
                 self.assertEqual(source.count(old), 1, old)
                 path.write_text(source.replace(old, new))
-                self.log.write_text('')
-                published = publication.read_text()
                 try:
-                    start = len(self.route_calls.read_text().splitlines())
-                    result, out = route.launch(**route.last)
+                    code, out = self.route_launch(route)
                 finally:
                     path.write_text(source)
-                self.assertNotEqual(result.returncode, 0, out)
-                self.assertEqual(route.failed_phase(out), phase, out[-3000:])
+                self.assertNotEqual(code, 0, out)
+                self.assertEqual(self.failed_phase(out), phase, out[-3000:])
                 self.assertIn('ROUTE FAKE  refused the execution (', out)
-                self.assertEqual(self.route_effects(start), effects)
-                started = [json.loads(line)['execution'] for line in self.route_calls.read_text().splitlines()[start:]
+                self.assertEqual(self.route_effects(), self.ROUTE_EFFECTS[:effects] + ['refused execution'])
+                started = [json.loads(line)['execution'] for line in self.route_calls.read_text().splitlines()
                            if 'execution' in json.loads(line)]
                 [refused] = [item['tag'] for item in started if item['role'] is None]
                 # The refused execution left no run in the ledger and no
-                # publication: the live tables are the drill owner's of this
-                # launch when it ran, else those launch 4 left.
-                ledger = json.loads((state / 'ledger.json').read_text())
+                # publication: the live tables are the drill owner's when it ran.
+                ledger = json.loads((route.state / 'ledger.json').read_text())
                 self.assertFalse([row for row in ledger if refused and row['run_id'].endswith('-' + refused)])
                 owners = [item['tag'] for item in started if item['role'] == '75 drill owner']
                 if owners:
                     self.assertTrue(all(entry['run_id'].endswith('-' + owners[0])
                                         for entry in json.loads(publication.read_text()).values()))
                 else:
-                    self.assertEqual(publication.read_text(), published)
-                self.assertFalse(any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
-                                     for c in self.calls()))
+                    self.assertFalse(publication.exists())
+                self.assertEqual(self.altered(), [])
                 self.assertFalse(any(c['args'][:3] in (['scheduler', 'jobs', 'update'], ['scheduler', 'jobs', 'resume'])
                                      for c in self.calls()))
 
     # Replaces phase 85's validation on disk: with the same values in other
     # bytes (an object that names the same image and passes every field check),
-    # with a NO-GO of the same run, or with a link to a copy of its own bytes.
+    # with its first forty bytes, with a NO-GO of the same run, or with a link
+    # to a copy of its own bytes.
     REPLACE_VALIDATION = r"""
 import json, sys
 from pathlib import Path
@@ -6878,6 +7729,8 @@ path, mode = Path(sys.argv[1]), sys.argv[2]
 data = path.read_bytes()
 if mode == 'bytes':
     path.write_text(json.dumps(json.loads(data)))
+elif mode == 'cut':
+    path.write_bytes(data[:40])
 elif mode == 'nogo':
     path.write_text(json.dumps({**json.loads(data), 'decision': 'NO-GO'}))
 else:
@@ -6886,7 +7739,7 @@ else:
     path.unlink()
     path.symlink_to(copy)
 """
-    # Where launch 5 replaces it: (file, the line the replacement goes before
+    # Where a launch replaces it: (file, the line the replacement goes before
     # or None for the end, the validation's path there, the phase that must
     # stop, the last external effect the launch reaches). After phase 85 the
     # driver's stand-in sources the real phase, so the replacement comes
@@ -6894,7 +7747,7 @@ else:
     # copy is replaced after phase 89 checked and wrote it, directly before the
     # apply reads it: the apply itself refuses, before any ALTER.
     REPLACED_VALIDATION_PLACES = (
-        ('85-review.sh', None, '"$VALIDATION_RECORD"', '85-review', '75 drill contender'),
+        ('85-review.sh', None, '"$VALIDATION_RECORD"', '85-review', '85 re-check'),
         ('89-retention.sh',
          'release_proof_review_before_retention_apply "$REVIEW_VALIDATION_RECORD" "$RETENTION_REVIEW_RECORD"\n',
          '"$REVIEW_VALIDATION_RECORD"', '89-retention', '89 re-check'),
@@ -6915,242 +7768,106 @@ else:
     def test_a_validation_replaced_by_a_link_after_phase_85_stops_the_route_before_each_live_action(self):
         self.check_replaced_validation('link', dict.fromkeys(('85-review', '89-retention', '95-resume'), 'is a link'))
 
-    def test_the_retention_apply_parses_the_validation_bytes_phase_89_verified(self):
-        # The persistent validation turns into a NO-GO after phase 89's check
-        # and before the apply reads it: the apply reads the private copy of
-        # the bytes phase 89 verified and goes ahead; phase 95 then refuses the
-        # changed persistent file before the Scheduler is touched.
-        route = self.first_four_launches()
-        records, state, options = self.route_state
-        self.seed_options()
-        replace = self.work / 'replace_validation.py'
-        replace.write_text(self.REPLACE_VALIDATION)
-        path = self.route_phases / '89-retention.sh'
-        source = path.read_text()
-        apply = 'run_cmd env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_CONFIG="$CONFIG_LOCAL" uv run pmax-pack retention \\\n  --apply'
-        self.assertEqual(source.count(apply), 1)
-        path.write_text(source.replace(
-            apply, f'"$U11_DRIVER_PYTHON" {shlex.quote(str(replace))} "$REVIEW_VALIDATION_RECORD" nogo\n' + apply))
-        self.log.write_text('')
-        try:
-            start = len(self.route_calls.read_text().splitlines())
-            result, out = route.launch(**route.last)
-        finally:
-            path.write_text(source)
-        self.assertNotEqual(result.returncode, 0, out)
-        self.assertEqual(route.failed_phase(out), '95-resume', out[-3000:])
-        self.assertIn('sha256 differs', out)
-        clean = self.ROUTE_EFFECTS[4]
-        self.assertEqual(self.route_effects(start), clean[:clean.index('89 retention apply') + 1])
-        self.assertTrue(any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
-                            for c in self.calls()))
-        [applied] = [json.loads(line)['args'] for line in self.route_calls.read_text().splitlines()[start:]
-                     if json.loads(line)['tool'] == 'uv' and '--apply' in json.loads(line)['args']
-                     and '--target-dataset' not in json.loads(line)['args']]
-        named = applied[applied.index('--review-record') + 1]
-        self.assertNotEqual(Path(named).parent, records)
-        self.assertRegex(named, r'/review-validation\.[^/]+/signed-review-validation\.json$')
-        self.assertEqual(json.loads((records / f'signed-review-validation-{self.RETENTION_KEY}.json')
-                                    .read_text())['decision'], 'NO-GO')
+    def test_a_cut_validation_ends_the_launch_before_the_apply(self):
+        self.check_replaced_validation('cut', {'85-review': 'is not the validation phase 85 wrote',
+                                               '89-retention': 'sha256 differs'}, self.REPLACED_VALIDATION_PLACES[:2])
 
-    def check_replaced_validation(self, mode, needles):
-        """Launch 5 of the route, once for each place in
-        REPLACED_VALIDATION_PLACES, with phase 85's validation replaced
-        there: the launch stops at that place's phase before its live action."""
-        route = self.first_four_launches()
-        records, state, options = self.route_state
-        self.seed_options()
-        kept = self.work / 'kept-route'
-        shutil.copytree(records, kept / 'records')
-        shutil.copytree(state, kept / 'state')
-        shutil.copyfile(options, kept / 'options.json')
+    def check_replaced_validation(self, mode, needles, places=REPLACED_VALIDATION_PLACES):
+        """A launch for each place in PLACES, with phase 85's validation
+        replaced there: it stops at that place's phase before its live action."""
+        route = self.upgrade_route()
         replace = self.work / 'replace_validation.py'
         replace.write_text(self.REPLACE_VALIDATION)
-        clean = self.ROUTE_EFFECTS[4]
-        driver_phases = records.parents[1] / 'deploy/phases'
-        for name, before, target, phase, reached in self.REPLACED_VALIDATION_PLACES:
+        for name, before, target, phase, reached in places:
             with self.subTest(place=name, mode=mode):
-                for folder, source in ((records, kept / 'records'), (state, kept / 'state')):
-                    shutil.rmtree(folder)
-                    shutil.copytree(source, folder)
-                shutil.copyfile(kept / 'options.json', options)
+                self.reset_route(route)
                 line = f'"$U11_DRIVER_PYTHON" {shlex.quote(str(replace))} {target} {mode}\n'
-                path = (driver_phases if before is None else self.route_phases) / name
+                path = (route.driver_phases if before is None else route.phases) / name
                 source = path.read_text()
                 if before is None:
                     path.write_text(source + line)
                 else:
                     self.assertEqual(source.count(before), 1, before)
                     path.write_text(source.replace(before, line + before))
-                self.log.write_text('')
                 try:
-                    start = len(self.route_calls.read_text().splitlines())
-                    result, out = route.launch(**route.last)
+                    code, out = self.route_launch(route)
                 finally:
                     path.write_text(source)
-                self.assertNotEqual(result.returncode, 0, out)
-                self.assertEqual(route.failed_phase(out), phase, out[-3000:])
+                self.assertNotEqual(code, 0, out)
+                self.assertEqual(self.failed_phase(out), phase, out[-3000:])
                 self.assertIn(needles[phase], out)
-                self.assertEqual(self.route_effects(start), clean[:clean.index(reached) + 1])
-                altered = any(c['command'] == 'retention_sql' and c['args'][0].startswith('ALTER TABLE')
-                              for c in self.calls())
-                self.assertEqual(altered, phase == '95-resume')
+                self.assertEqual(self.route_effects(),
+                                 self.ROUTE_EFFECTS[:self.ROUTE_EFFECTS.index(reached) + 1])
+                self.assertEqual(bool(self.altered()), phase == '95-resume')
                 self.assertFalse(any(c['args'][:3] == ['scheduler', 'jobs', 'resume'] for c in self.calls()))
 
-    def test_on_a_terminal_a_review_of_launch_ones_rebuild_stops_before_the_resume(self):
-        # On a terminal the prompt of phase 95 sets both alert flags, so the
-        # signed launch could resume on its one signature, which names launch 1's
-        # rebuild. Launch 1's rebuild is older than launch 1's population run
-        # (its run started half an hour before phase 70 read it, inside the
-        # hour the ledger read reaches back; the fake's population run started
-        # 21 minutes before its T).
-        command, env, records, launch, sign, failed_phase = self.five_launch_route()
-        env['U11_FIVE_REBUILD_AGE'] = '1800'
-        result, out = launch()
-        self.assertEqual(failed_phase(out), '80-parity', out)
-        result, out = launch(PMAX_PARITY_LOCAL_CONFIRMED='1')
-        self.assertEqual(failed_phase(out), '85-review', out)
-        first, first_run = sign('signed-1.yaml')
-        terminal = {**env, 'PMAX_PARITY_LOCAL_CONFIRMED': '1', 'PMAX_SIGNED_REVIEW': str(first)}
-        # 3, on a terminal: 95 is not listed, the operator types yes, and the
-        # step before the resume refuses the review of launch 1's rebuild.
-        result = self.run_pty(command, terminal, answers=[('Type yes:', 'yes')], timeout=120)
-        out = result.stdout
-        self.assertNotEqual(result.returncode, 0, out)
-        self.assertEqual(failed_phase(out), '95-resume', out)
-        self.assertIn(f'the signed review names the rebuild {first_run}', out)
-        self.assertIn('not after the first population run of this generation', out)
-        self.assertIn('phase 95 stopped before the resume, the Scheduler stays paused', out)
-        self.assertLess(out.index('PROOF  RE-CHECK'), out.index('retention record: '))
-        self.assertFalse(any(c['args'][:3] == ['scheduler', 'jobs', 'resume'] for c in self.calls()))
-        # 4, on a terminal: phase 70 records a new rebuild, phase 85 asks for its
-        # review at the prompt, and the launch resumes.
-        terminal['U11_FIVE_REBUILD_AGE'] = '0'
-        second = {}
+    def test_the_retention_apply_parses_the_validation_bytes_phase_89_verified(self):
+        # The persistent validation turns into a NO-GO after phase 89's check
+        # and before the apply reads it: the apply reads the private copy of
+        # the bytes phase 89 verified and goes ahead; phase 95 then refuses the
+        # changed persistent file before the Scheduler is touched.
+        route = self.upgrade_route()
+        replace = self.work / 'replace_validation.py'
+        replace.write_text(self.REPLACE_VALIDATION)
+        path = route.phases / '89-retention.sh'
+        source = path.read_text()
+        apply = 'run_cmd env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_CONFIG="$CONFIG_LOCAL" uv run pmax-pack retention \\\n  --apply'
+        self.assertEqual(source.count(apply), 1)
+        path.write_text(source.replace(
+            apply, f'"$U11_DRIVER_PYTHON" {shlex.quote(str(replace))} "$REVIEW_VALIDATION_RECORD" nogo\n' + apply))
+        code, out = self.route_launch(route)
+        self.assert_stopped(code, out, '95-resume', 'sha256 differs', '89 retention apply')
+        [applied] = [json.loads(line)['args'] for line in self.route_calls.read_text().splitlines()
+                     if json.loads(line)['tool'] == 'uv' and '--apply' in json.loads(line)['args']
+                     and '--target-dataset' not in json.loads(line)['args']]
+        named = applied[applied.index('--review-record') + 1]
+        self.assertNotEqual(Path(named).parent, route.records)
+        self.assertRegex(named, r'/review-validation\.[^/]+/signed-review-validation\.json$')
+        self.assertEqual(json.loads((route.records / f'signed-review-validation-{self.RETENTION_KEY}.json')
+                                    .read_text())['decision'], 'NO-GO')
 
-        def sign_second():
-            second['path'], second['run'] = sign('signed-2.yaml')
-            return str(second['path'])
+    def test_on_a_terminal_one_signature_resumes(self):
+        # 95 is not listed on a terminal: phase 85 asks for the path of the
+        # review at its stop, and phase 95 for the word about the email.
+        route = self.upgrade_route()
+        self.set_route_day(route)
+        env = {**route.env, 'PMAX_CONFIRMED_PHASES': route.env['PMAX_CONFIRMED_PHASES'].replace(',95-resume', '')}
 
-        result = self.run_pty(command, terminal, answers=[('enter the path to the signed YAML', sign_second),
-                                                          ('Type yes:', 'yes')], timeout=120)
-        out = result.stdout
-        self.assertEqual(result.returncode, 0, out)
-        self.assertNotEqual(second['run'], first_run)
-        self.assertIn(f"the signed review's rebuild {second['run']} started after", out)
-        self.assertEqual(len([c for c in self.calls() if c['args'][:3] == ['scheduler', 'jobs', 'resume']]), 1)
+        def sign():
+            [launch] = (route.records / 'launches').iterdir()
+            path = self.work / 'signed.yaml'
+            lines = [line.strip() for line in (launch / 'stop.txt').read_text().splitlines()]
+            first = lines.index(next(line for line in lines if line.startswith('run_id: ')))
+            path.write_text(re.sub(r'<time of the approval[^>]*>', time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                                   '\n'.join(lines[first:first + 7])))
+            return str(path)
 
-    def test_on_a_terminal_a_lost_review_target_is_restored_and_one_signature_never_resumes(self):
-        # Launch 1's rebuild record is moved aside after launch 1, and the next
-        # rebuild is dated after the first population run. Phase 70 of launch 2
-        # restores launch 1's rebuild from the ladder continuation instead of
-        # taking its own, so the one signature still names launch 1's rebuild
-        # and the terminal launch never resumes on it.
-        command, env, records, launch, sign, failed_phase = self.five_launch_route()
-        kept = records / f'upgrade-rebuild-evidence-{self.RETENTION_KEY}.json'
-        env['U11_FIVE_REBUILD_AGE'] = '1800'
-        result, out = launch()
-        self.assertEqual(failed_phase(out), '80-parity', out)
-        first_run = json.loads(kept.read_text())['run_id']
-        kept.rename(self.work / 'moved-aside.json')
-        env['U11_FIVE_REBUILD_AGE'] = '0'
-        result, out = launch(PMAX_PARITY_LOCAL_CONFIRMED='1')
-        self.assertEqual(failed_phase(out), '85-review', out)
-        self.assertIn(f'restored the review target {first_run} of this generation from the ladder continuation', out)
-        self.assertEqual(json.loads(kept.read_text())['run_id'], first_run)
-        first, signed_run = sign('signed-1.yaml')
-        self.assertEqual(signed_run, first_run)
-        terminal = {**env, 'PMAX_PARITY_LOCAL_CONFIRMED': '1', 'PMAX_SIGNED_REVIEW': str(first)}
-        result = self.run_pty(command, terminal, answers=[('Type yes:', 'yes')], timeout=120)
-        out = result.stdout
-        self.assertNotEqual(result.returncode, 0, out)
-        self.assertEqual(failed_phase(out), '95-resume', out)
-        self.assertIn('phase 95 stopped before the resume, the Scheduler stays paused', out)
-        self.assertFalse(any(c['args'][:3] == ['scheduler', 'jobs', 'resume'] for c in self.calls()))
-
-    def test_on_a_terminal_one_signature_on_a_rebuild_after_the_population_run_never_resumes(self):
-        # Launch 1's rebuild started after launch 1's population run (a clock
-        # the case asks for: the drill's default dating, a run of twenty
-        # minutes that ended a minute before T, and the rebuild dated ten
-        # minutes back), so it passes the population check; it is still the
-        # first review target of the generation, and phase 95 resumes only on
-        # the review of a later rebuild.
-        command, env, records, launch, sign, failed_phase = self.five_launch_route()
-        Path(env['U11_POPULATION']).write_text('{}')
-        env['U11_FIVE_REBUILD_AFTER_POPULATION'] = '1'
-        result, out = launch()
-        self.assertEqual(failed_phase(out), '80-parity', out)
-        result, out = launch(PMAX_PARITY_LOCAL_CONFIRMED='1')
-        self.assertEqual(failed_phase(out), '85-review', out)
-        first, first_run = sign('signed-1.yaml')
-        terminal = {**env, 'PMAX_PARITY_LOCAL_CONFIRMED': '1', 'PMAX_SIGNED_REVIEW': str(first)}
-        result = self.run_pty(command, terminal, answers=[('Type yes:', 'yes')], timeout=120)
-        out = result.stdout
-        self.assertNotEqual(result.returncode, 0, out)
-        self.assertEqual(failed_phase(out), '95-resume', out)
-        self.assertIn(f"the signed review's rebuild {first_run} started after", out)
-        self.assertIn('resumes only on the second signature of a generation', out)
-        self.assertFalse(any(c['args'][:3] == ['scheduler', 'jobs', 'resume'] for c in self.calls()))
-        second = {}
-
-        def sign_second():
-            second['path'], second['run'] = sign('signed-2.yaml')
-            return str(second['path'])
-
-        result = self.run_pty(command, terminal, answers=[('enter the path to the signed YAML', sign_second),
-                                                          ('Type yes:', 'yes')], timeout=120)
-        out = result.stdout
-        self.assertEqual(result.returncode, 0, out)
-        self.assertNotEqual(second['run'], first_run)
-        self.assertIn(f"records the review of {second['run']} and the earlier review of {first_run}", out)
-        self.assertEqual(len([c for c in self.calls() if c['args'][:3] == ['scheduler', 'jobs', 'resume']]), 1)
-
-    def test_a_cut_copy_of_phase_85s_validation_does_not_stop_the_route(self):
-        # Phase 85's copy of its validation is cut after launch 3 validated the
-        # first file: the record is malformed JSON. Launch 4 goes on as on the
-        # clean route, and launch 5 resumes.
-        command, env, records, launch, sign, failed_phase = self.five_launch_route()
-        validation = records / f'signed-review-validation-{self.RETENTION_KEY}.json'
-        launch()
-        result, out = launch(PMAX_PARITY_LOCAL_CONFIRMED='1')
-        self.assertEqual(failed_phase(out), '85-review', out)
-        first, first_run = sign('signed-1.yaml')
-        result, out = launch(PMAX_PARITY_LOCAL_CONFIRMED='1', PMAX_SIGNED_REVIEW=str(first))
-        self.assertEqual(failed_phase(out), '95-resume', out)
-        validation.write_bytes(validation.read_bytes()[:40])
-        flags = dict(PMAX_CONFIRMED_PHASES=env['PMAX_CONFIRMED_PHASES'] + ',95-resume', PMAX_ALERT_CONFIRMED='1',
-                     PMAX_SKIPPED_ALERT_SILENT='1', PMAX_PARITY_LOCAL_CONFIRMED='1')
-        result, out = launch(PMAX_SIGNED_REVIEW=str(first), **flags)
-        self.assertEqual(failed_phase(out), '85-review', out)
-        self.assertNotIn('existing review validation is invalid', out)
-        second_run = json.loads((records / f'upgrade-rebuild-evidence-{self.RETENTION_KEY}.json').read_text())['run_id']
-        self.assertIn(f"signed review run_id mismatch: expected {second_run!r}, got {first_run!r}", out)
-        second, signed_run = sign('signed-2.yaml')
-        result, out = launch(PMAX_SIGNED_REVIEW=str(second), **flags)
-        self.assertEqual(result.returncode, 0, out)
-        self.assertEqual(json.loads(validation.read_text())['run_id'], second_run)
+        result = self.run_pty(route.command, env, answers=[('enter the path to the signed YAML', sign),
+                                                          ('Type yes to resume:', 'yes')], timeout=self.LAUNCH_LIMIT)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.route_effects(), self.ROUTE_EFFECTS)
+        self.assertFalse(route.operator.exists())
         self.assertEqual(len([c for c in self.calls() if c['args'][:3] == ['scheduler', 'jobs', 'resume']]), 1)
 
     def check_alert_driver_work_directory_cleanup(self, *, refused):
-        command, env, records = self.make_followup_driver(real25=True, signed=True)
+        command, env, records = self.make_followup_driver(real25=True)
         temporary_root = self.work / 'deploy-tmp'
         temporary_root.mkdir()
         env['TMPDIR'] = str(temporary_root)
         work_record = self.work / 'driver-work-dir.txt'
         env['ALERT_TEST_WORK_RECORD'] = str(work_record)
         phase90 = records.parents[1] / 'deploy/phases/90-alert.sh'
+        # A skipped run observed after the drill: refused once the proof is staged.
+        late = '''skipped="$ROOT/deployments/$PROJECT/lease-drill-evidence-sha256-current-pass1.json"
+SKIPPED_PROOF_SHA256="$("$U11_DRIVER_PYTHON" -c \'
+import hashlib, json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+path.write_text(json.dumps({**json.loads(path.read_text()), "skipped_observed_at": "2099-01-01T00:00:00+00:00"}))
+print(hashlib.sha256(path.read_bytes()).hexdigest())\' "$skipped")"
+''' if refused else ''
         phase90.write_text('''printf '%s\\n' "$WORK_DIR" >"$ALERT_TEST_WORK_RECORD"
-source "$U11_SOURCE_ROOT/deploy/phases/90-alert.sh"
-PMAX_ALERT_CONFIRMED=1
-PMAX_SKIPPED_ALERT_SILENT=1
-PMAX_CONFIRMED_PHASES+=,95-resume
-export PMAX_ALERT_CONFIRMED PMAX_SKIPPED_ALERT_SILENT PMAX_CONFIRMED_PHASES
-''')
-        if refused:
-            skipped = records / 'lease-drill-evidence-sha256-current-pass1.json'
-            value = json.loads(skipped.read_text())
-            value['skipped_observed_at'] = '2099-01-01T00:00:00+00:00'
-            skipped.write_text(json.dumps(value))
+''' + late + 'source "$U11_SOURCE_ROOT/deploy/phases/90-alert.sh"\n')
         result = subprocess.run(command, env=env, text=True, capture_output=True,
                                 stdin=subprocess.DEVNULL)
         output = result.stdout + result.stderr
@@ -7188,15 +7905,14 @@ export PMAX_ALERT_CONFIRMED PMAX_SKIPPED_ALERT_SILENT PMAX_CONFIRMED_PHASES
         return re.findall(r'^  "([0-9]+-[^|]+)\|[^\"]+"$', source, re.M)
 
     def test_timing_lines_of_a_whole_pass(self):
-        command, env, records = self.make_followup_driver(real25=True, proof=True, signed=True)
-        env['PMAX_CONFIRMED_PHASES'] += ',95-resume'
+        command, env, records = self.make_followup_driver(real25=True)
         result = subprocess.run(command, env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.timing(result.stdout),
                          [(phase, 'ok') for phase in self.driver_phases()] + [('launch', 'ok')])
 
     def test_timing_lines_of_a_phase_that_dies(self):
-        command, env, records = self.make_followup_driver(signed=True)
+        command, env, records = self.make_followup_driver()
         work_record = self.work / 'driver-work-dir.txt'
         (records.parents[1] / 'deploy/phases/60-scheduler.sh').write_text(
             f'printf "%s\\n" "$WORK_DIR" >{shlex.quote(str(work_record))}\ndie "injected phase failure"\n')
@@ -7217,7 +7933,7 @@ export PMAX_ALERT_CONFIRMED PMAX_SKIPPED_ALERT_SILENT PMAX_CONFIRMED_PHASES
             with self.subTest(shell=shell):
                 if (self.work / 'driver').exists():
                     shutil.rmtree(self.work / 'driver')
-                command, env, records = self.make_followup_driver(signed=True)
+                command, env, records = self.make_followup_driver()
                 work_record = self.work / 'driver-work-dir.txt'
                 (records.parents[1] / 'deploy/phases/60-scheduler.sh').write_text(
                     f'printf "%s\\n" "$WORK_DIR" >{shlex.quote(str(work_record))}\n'
@@ -7238,7 +7954,8 @@ export PMAX_ALERT_CONFIRMED PMAX_SKIPPED_ALERT_SILENT PMAX_CONFIRMED_PHASES
     def test_timing_lines_of_a_stop_at_a_confirmation(self):
         # Phase 95 stops at its confirmation, before its file is sourced; the
         # time of a human-run phase holds its confirmation.
-        command, env, records = self.make_followup_driver(signed=True)
+        command, env, records = self.make_followup_driver()
+        env['PMAX_CONFIRMED_PHASES'] = env['PMAX_CONFIRMED_PHASES'].replace(',95-resume', '')
         result = subprocess.run(command, env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('human-owned phase 95-resume needs the operator', result.stderr)
@@ -7286,7 +8003,7 @@ sleep 5
                                   if line.startswith('TIMING launch ')], expected, result.stdout + result.stderr)
 
     def test_plan_mode_prints_no_timing_line(self):
-        command, env, records = self.make_followup_driver(signed=True)
+        command, env, records = self.make_followup_driver()
         result = subprocess.run(command + ['--plan'], env=env, text=True, capture_output=True,
                                 stdin=subprocess.DEVNULL)
         self.assertIn('PHASE 95-resume', result.stdout)
@@ -7299,9 +8016,8 @@ sleep 5
         self.check_alert_driver_work_directory_cleanup(refused=True)
 
     def plan_driver_result(self, state_kind):
-        command, env, records = self.make_followup_driver(real25=True, proof=True, signed=True)
+        command, env, records = self.make_followup_driver(real25=True)
         self.assertNotIn('LADDER_GENERATION', env)
-        env['PMAX_CONFIRMED_PHASES'] += ',95-resume'
         if state_kind == 'absent':
             for path in records.iterdir():
                 path.unlink()
@@ -7313,10 +8029,7 @@ sleep 5
             shutil.copy2(self.work/'deployments'/self.env['PROJECT']/'source-characterization-rows.json',
                          records/'source-characterization-rows.json')
         elif state_kind == 'foreign':
-            proof = records/'alert-proof-sha256-current.json'
-            value = json.loads(proof.read_text())
-            value['generation'] = 'a'*32
-            proof.write_text(json.dumps(value))
+            (records/'alert-proof-sha256-current.json').write_text(json.dumps({'generation': 'a'*32}))
         phase00 = records.parents[1]/'deploy/phases/00-preflight.sh'
         phase00.write_text('printf "ENTRY_GENERATION=%s\\n" "${LADDER_GENERATION:-unset}"\n'
                            + phase00.read_text())
@@ -7331,44 +8044,37 @@ sleep 5
                              for c in self.calls()))
         return result.returncode, result.stdout + result.stderr
 
-    def test_r4_plan_driver_accepts_active_generation_proof_readonly(self):
+    def test_r4_plan_driver_reads_an_active_generation_and_writes_nothing(self):
         code, output = self.plan_driver_result('active')
         self.assertEqual(code, 0, output)
         self.assertIn('ENTRY_GENERATION=' + 'f'*32, output)
         self.assertIn('PHASE 95-resume', output)
-        self.assertNotIn('plan: no active ladder generation', output)
 
-    def test_r4_plan_driver_without_generation_defers_alert_validation(self):
+    def test_r4_plan_driver_without_a_generation_prints_the_whole_ladder(self):
         code, output = self.plan_driver_result('absent')
         self.assertEqual(code, 0, output)
         self.assertIn('ENTRY_GENERATION=NONE', output)
-        self.assertIn('plan: no active ladder generation; alert-proof validation runs on the live pass', output)
         self.assertIn('PHASE 95-resume', output)
 
-    def test_r4_plan_driver_refuses_foreign_generation_proof(self):
+    def test_r4_plan_driver_reads_no_alert_proof_of_an_earlier_launch(self):
+        # Every launch drills, so a proof left in the records decides nothing.
         code, output = self.plan_driver_result('foreign')
-        self.assertNotEqual(code, 0, output)
-        self.assertIn('alert-proof is invalid for this digest, generation or its timestamps', output)
-        self.assertNotIn('PHASE 10-apis', output)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn('alert-proof is', output)
+        self.assertIn('PHASE 95-resume', output)
 
-    def test_alert_preflight_conditional_caller_stops_driver_on_bad_proof(self):
-        command, env, records = self.make_followup_driver(real25=True, proof=True, signed=True)
-        env['PMAX_CONFIRMED_PHASES'] += ',95-resume'
-        proof = records / 'alert-proof-sha256-current.json'
-        value = json.loads(proof.read_text())
-        value['generation'] = 'a' * 32
-        proof.write_text(json.dumps(value))
+    def test_a_refused_input_ends_the_launch_also_where_the_check_is_a_condition(self):
+        command, env, records = self.make_followup_driver()
+        (records / 'operator').mkdir()
         preflight = (root / 'deploy/phases/00-preflight.sh').read_text()
-        self.assertEqual(preflight.count('\nvalidate_alert_preflight\n'), 1)
-        preflight = preflight.replace('\nvalidate_alert_preflight\n',
-                                      '\nif validate_alert_preflight; then echo unexpected; fi\n')
+        self.assertEqual(preflight.count('\ncheck_launch_inputs\n'), 1)
         (records.parents[1] / 'deploy/phases/00-preflight.sh').write_text(
-            'UPGRADE=1; export UPGRADE\n' + preflight)
-        result = subprocess.run(command + ['--plan'], env=env, text=True,
-                                capture_output=True, stdin=subprocess.DEVNULL)
+            'UPGRADE=1; export UPGRADE\n' + preflight.replace(
+                '\ncheck_launch_inputs\n', '\nif check_launch_inputs; then echo unexpected; fi\n'))
+        result = subprocess.run(command, env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
         output = result.stdout + result.stderr
-        self.assertIn('alert-proof is invalid for this digest, generation or its timestamps', output)
         self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn('is left from an earlier launch', output)
         self.assertNotIn('unexpected', output)
         self.assertNotIn('PHASE 10-apis', output)
 
@@ -7459,7 +8165,7 @@ sleep 5
                 self.assertEqual(state_path.read_bytes(), state_before)
 
     def test_the_ladder_continuation_is_flushed_to_disk_before_it_takes_its_name(self):
-        self.seed_continuation(upgrade=False, pass_number=1)
+        self.seed_continuation(upgrade=False)
         state_path = self.work/'deployments'/self.env['PROJECT']/'ladder-continuation.json'
         self.log.write_text('')
         result = subprocess.run(['bash', '-c', 'set -euo pipefail; source "$1"; _ladder_continuation clear_resume',
@@ -7524,14 +8230,13 @@ sleep 5
             value = json.loads(source.read_text())
             value['generation'] = 'a'*32
             source.write_text(json.dumps(value))
+        self.keep_hashes()
         current = paths[kind]
         current.chmod(0o644)  # a replaced record must come back at 0600 through the rename, never an in-place write
         original = current.read_bytes()
         archive = current.with_name(current.stem + '-' + 'f'*32 + '.json')
         state_before = state_path.read_bytes()
-        inputs = {'LADDER_GENERATION': 'a'*32, 'LADDER_PASS_NUMBER': '1',
-                  'PMAX_ENV': 'prod', 'PMAX_NOTIFICATION_CHANNEL': 'test-channel',
-                  'PMAX_ALERT_CONFIRMED': '', 'PMAX_SKIPPED_ALERT_SILENT': '',
+        inputs = {'LADDER_GENERATION': 'a'*32, 'PMAX_ENV': 'prod',
                   'LEASE_PHASE_STARTED_AT': '2026-09-18T00:00:00Z',
                   'OWNER_RUN_ID': 'ldo-fixture', 'OWNER_EXECUTION': 'owner-fixture',
                   'CONTENDER_RUN_ID': 'ldc-fixture', 'CONTENDER_EXECUTION': 'contender-fixture'}
@@ -7539,16 +8244,17 @@ sleep 5
             if kind != 'skipped':
                 return self.run_phase('90-alert.sh', **{**inputs, **changes})
             return subprocess.run(['bash', '-c',
-                'set -euo pipefail; source "$1"; record_pass1_skipped_execution',
+                'set -euo pipefail; source "$1"; record_skipped_execution',
                 'bash', str(self.functions)], env={**self.env, **inputs, **changes},
                 stdin=subprocess.DEVNULL, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         source_before = None
         if fault in ('skipped_identity', 'proof_timestamp'):
-            source = skipped if fault == 'skipped_identity' else submission
-            source_before = source.read_bytes()
-            value = json.loads(source.read_text())
-            value['skipped_execution_id' if fault == 'skipped_identity' else 'submitted_at'] = ''
+            source, source_before = skipped, skipped.read_bytes()
+            value = json.loads(source_before)
+            value.update({'skipped_execution_id': ''} if fault == 'skipped_identity'
+                         else {'skipped_observed_at': '2099-01-01T00:00:00+00:00'})
             source.write_text(json.dumps(value))
+            self.keep_hashes()
         changes = ({'OWNER_RUN_ID': 'fixture', 'CONTENDER_RUN_ID': 'fixture'}
                    if fault == 'ambiguous_execution' else {'U11_FAULT': fault})
         result = run(**changes)
@@ -7556,7 +8262,7 @@ sleep 5
         needles = {'skipped_status': 'requires one SUCCESS and one SKIPPED',
                    'ambiguous_execution': 'does not bind exactly one drill execution',
                    'submission_write': 'injected submission staging failure',
-                   'skipped_identity': 'pass-1 SKIPPED execution evidence is invalid',
+                   'skipped_identity': 'the SKIPPED execution evidence is invalid',
                    'proof_timestamp': 'alert-proof is invalid'}
         self.assertIn(needles[fault], result.stdout)
         self.assertEqual(current.read_bytes(), original, 'refused writer changed current record')
@@ -7564,6 +8270,7 @@ sleep 5
         self.assertEqual(state_path.read_bytes(), state_before)
         if source_before is not None:
             source.write_bytes(source_before)
+            self.keep_hashes()
         result = run()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(json.loads(current.read_text())['generation'], 'a'*32)
@@ -7572,12 +8279,13 @@ sleep 5
         self.assertEqual(current.stat().st_mode & 0o777, 0o600, 'replaced record was written in place, not renamed')
         self.assertFalse([p.name for p in records.iterdir() if p.name.startswith('.')], 'temporary record left behind')
         self.assertEqual(json.loads(state_path.read_text())['archived_alert_records'].count(str(archive)), 1)
-        completed = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (current, archive, state_path)}
-        self.log.write_text('')
+        # The next launch of the generation writes its own record and archives nothing more.
+        completed = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (archive, state_path)}
+        written = current.read_bytes()
         result = run()
         self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotEqual(current.read_bytes(), written)
         self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in completed}, completed)
-        self.assertFalse(any(c['command'] in ('gcloud', 'bq') for c in self.calls()))
 
     def test_r5_malformed_archived_alert_records_refuses_by_name(self):
         proof = self.alert_proof()
@@ -7623,6 +8331,7 @@ sleep 5
                     target = directory/filename
                     value = json.loads(target.read_text()); value['generation'] = generation
                     target.write_text(json.dumps(value))
+                    self.keep_hashes()
                     self.log.write_text('')
                     result = self.run_phase('95-resume.sh', UPGRADE='0', ALERT_PROVEN='1',
                         PMAX_ALERT_CONFIRMED='1', PMAX_SKIPPED_ALERT_SILENT='1')
@@ -7634,15 +8343,14 @@ sleep 5
         path = self.lease_proof()
         value = json.loads(path.read_text()); value['generation'] = 'a'*32
         path.write_text(json.dumps(value))
+        self.keep_hashes()
         result = self.run_phase('90-alert.sh', PMAX_NOTIFICATION_CHANNEL='test-channel')
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('pass-1 SKIPPED', result.stdout)
-        self.assertFalse(any(c['args'][:3]==['run','jobs','execute'] for c in self.calls()))
-        self.assertFalse(any(c['args'][:2]==['monitoring','policies'] for c in self.calls()))
+        self.assertIn('the SKIPPED execution evidence is invalid for this digest', result.stdout)
+        self.assertFalse((path.parent/'alert-proof-sha256-current.json').exists())
 
     def test_r3_completed_first_deploy_same_image_upgrade_refreshes_alert_drill(self):
-        command,env,records = self.make_followup_driver(real25=True,proof=True,signed=True)
-        env['PMAX_CONFIRMED_PHASES'] += ',95-resume'
+        command,env,records = self.make_followup_driver(real25=True)
         result = subprocess.run(command, env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         names = ('alert-proof-sha256-current.json', 'alert-submission-sha256-current.json',
@@ -7656,7 +8364,6 @@ sleep 5
         shutil.copy2(self.work/'deployments'/self.env['PROJECT']/'previous-image.txt', records/'previous-image.txt')
         shutil.copy2(self.work/'deployments'/self.env['PROJECT']/'source-characterization-rows.json',
                      records/'source-characterization-rows.json')
-        env.update(PMAX_SIGNED_REVIEW='', PMAX_ALERT_CONFIRMED='', PMAX_SKIPPED_ALERT_SILENT='')
         env['PMAX_CONFIRMED_PHASES'] = env['PMAX_CONFIRMED_PHASES'].replace(',95-resume','')
         self.log.write_text('')
         result = subprocess.run(command, env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
@@ -7680,21 +8387,23 @@ sleep 5
         self.assertEqual(sum(c['args'][:3]==['monitoring','policies','update'] for c in self.calls()), 2)
         self.assertTrue(any('SELECT run_id, status' in ' '.join(c['args']) for c in self.calls()))
         self.assertFalse(any(c['args'][:3]==['scheduler','jobs','resume'] for c in self.calls()))
+        # The next launch of the same generation drills once more and resumes on its own proof.
         fresh = {name: (records/name).read_bytes() for name in names}
-        env.update(PMAX_SIGNED_REVIEW=str(self.signed), PMAX_ALERT_CONFIRMED='1', PMAX_SKIPPED_ALERT_SILENT='1')
         env['PMAX_CONFIRMED_PHASES'] += ',95-resume'
         result = subprocess.run(command, env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL)
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertEqual(json.loads((records/'resume-evidence-sha256-current.json').read_text())['generation'], generation)
         self.assertTrue(any(c['args'][:3]==['scheduler','jobs','resume'] for c in self.calls()))
-        self.assertEqual(sum(c['args'][:3]==['run','jobs','execute'] for c in self.calls()), 1)
-        for name in names: self.assertEqual((records/name).read_bytes(), fresh[name])
+        self.assertEqual(sum(c['args'][:3]==['run','jobs','execute'] for c in self.calls()), 2)
+        for name in names: self.assertNotEqual((records/name).read_bytes(), fresh[name], name)
 
     def test_r2_driver_keeps_real_pass75_evidence_hook(self):
         command,env,records=self.make_followup_driver()
+        env['PMAX_CONFIRMED_PHASES']=env['PMAX_CONFIRMED_PHASES'].replace(',95-resume','')
         result=subprocess.run(command,env=env,text=True,capture_output=True,stdin=subprocess.DEVNULL)
         combined=result.stdout+result.stderr
         self.assertNotEqual(result.returncode,0,combined)
+        self.assertIn('PHASE 90-alert',combined)
         self.assertIn('human-owned phase 95-resume needs the operator',combined)
         path=records/'lease-drill-evidence-sha256-current-pass1.json'
         self.assertTrue(path.exists(),'driver must call real pass75 evidence helper')
@@ -7702,29 +8411,32 @@ sleep 5
         self.assertTrue((records/'alert-proof-sha256-current.json').exists())
         self.assertFalse(any(c['args'][:3]==['scheduler','jobs','resume'] for c in self.calls()))
 
-    def test_r2_driver_signed_no_flags_stops_at_human95(self):
-        command,env,records=self.make_followup_driver(signed=True)
-        result=subprocess.run(command,env=env,text=True,capture_output=True,stdin=subprocess.DEVNULL)
+    def test_r2_driver_listed95_without_the_operators_word_never_resumes(self):
+        command,env,records=self.make_followup_driver()
+        result=subprocess.run(command,env={**env,'U11_CONFIRMED':'0'},text=True,capture_output=True,stdin=subprocess.DEVNULL)
         combined=result.stdout+result.stderr
         self.assertNotEqual(result.returncode,0,combined)
-        self.assertIn('PHASE 90-alert',combined)
-        self.assertIn('human-owned phase 95-resume needs the operator',combined)
-        self.assertTrue((records/'alert-proof-sha256-current.json').exists())
+        self.assertIn("95-resume requires the operator's word that the failed-job email arrived",combined)
         self.assertFalse(any(c['args'][:3]==['scheduler','jobs','resume'] for c in self.calls()))
 
-    def test_r2_driver_listed95_without_flags_refuses_in00(self):
-        command,env,records=self.make_followup_driver(signed=True)
-        env['PMAX_CONFIRMED_PHASES']+=',95-resume'
-        result=subprocess.run(command,env=env,text=True,capture_output=True,stdin=subprocess.DEVNULL)
-        combined=result.stdout+result.stderr
-        self.assertNotEqual(result.returncode,0,combined)
-        self.assertIn('requires PMAX_ALERT_CONFIRMED=1',combined)
-        self.assertNotIn('PHASE 90-alert',combined)
-        self.assertFalse((records/'alert-proof-sha256-current.json').exists())
+    def test_an_answer_at_the_prompt_of_phase_89_after_the_day_applies_nothing(self):
+        """The stop on a terminal names 23:55 UTC as its end, and phase 89 can ask after it."""
+        asked = 'Run human-owned phase 89-retention? Type yes:'
+        command, env, records = self.make_followup_driver()
+        (records.parents[1] / 'deploy/phases/89-retention.sh').write_text('echo "RAN 89-retention"\n')
+        listed = ','.join(phase for phase in env['PMAX_CONFIRMED_PHASES'].split(',')
+                          if phase not in ('89-retention', '95-resume'))
+        for over, end in (('1', '89-retention stopped: it is past 23:55 UTC of'), ('0', 'PHASE 95-resume')):
+            with self.subTest(over=over):
+                result = self.run_pty(command, {**env, 'PMAX_CONFIRMED_PHASES': listed, 'U11_DAY_OVER': over},
+                                      answers=[(asked, 'yes'), ('Type yes to resume:', 'no')], timeout=self.LAUNCH_LIMIT)
+                self.assertIn(asked, result.stdout)
+                self.assertIn(end, result.stdout)
+                self.assertEqual('RAN 89-retention' in result.stdout, over == '0', result.stdout)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
 
-    def test_r2_first_deployment_signed_pass2_resumes_without_upgrade_floor(self):
-        command,env,records=self.make_followup_driver(real25=True,proof=True,signed=True)
-        env['PMAX_CONFIRMED_PHASES']+=',95-resume'
+    def test_r2_first_deployment_resumes_without_upgrade_floor(self):
+        command,env,records=self.make_followup_driver(real25=True)
         result=subprocess.run(command,env=env,text=True,capture_output=True,stdin=subprocess.DEVNULL)
         combined=result.stdout+result.stderr
         self.assertEqual(result.returncode,0,combined)
@@ -7735,22 +8447,10 @@ sleep 5
         self.assertTrue(json.loads((records/'resume-evidence-sha256-current.json').read_text())['resumed'])
 
 
-    def test_r2_unsigned_listed95_requires_flags_in00(self):
-        result=self.run_phase('00-preflight.sh', PMAX_SIGNED_REVIEW='', CONFIG_FILE='',
-            CONFIG_LOCAL=str(self.work/'validated.yaml'), PMAX_ALERT_CONFIRMED='',
-            PMAX_SKIPPED_ALERT_SILENT='', PMAX_CONFIRMED_PHASES='68-migration,89-retention,95-resume')
-        self.assertNotEqual(result.returncode,0,result.stdout)
-        self.assertIn('PMAX_ALERT_CONFIRMED=1',result.stdout)
-
-
-    def test_r2_unlisted_unsigned_unpinned_preflight_needs_no_alert_proof(self):
+    def test_the_first_preflight_of_a_first_install_needs_no_record(self):
         for plan in ('0','1'):
             with self.subTest(plan=plan):
-                result=self.run_phase('00-preflight.sh', PLAN=plan, UPGRADE='0',
-                    IMAGE_REF='', PMAX_IMAGE_REF='', PMAX_SIGNED_REVIEW='',
-                    PMAX_ALERT_CONFIRMED='', PMAX_SKIPPED_ALERT_SILENT='',
-                    PMAX_CONFIRMED_PHASES='68-migration,89-retention', CONFIG_FILE=str(self.config),
-                    CONFIG_LOCAL=str(self.work/'validated.yaml'))
+                result=self.preflight(PLAN=plan, UPGRADE='0', IMAGE_REF='', CONFIG_FILE=str(self.config))
                 self.assertEqual(result.returncode,0,result.stdout)
 
     def run_alert_phase_keeping_policies(self, **values):
@@ -8613,6 +9313,14 @@ for rule in json.loads(os.environ.get('U4_RULES', '[]')):
     if (rule['leaf'], rule['reader']) == (leaf, reader) and re.search(
             '[:.]' + rule['dataset'] + '([.`]|$)', args[-1]):
         time.sleep(rule.get('delay', 0))
+        # `after` holds this answer until the same leaf of another dataset has
+        # ended, however long a busy machine takes to start it, for at most half a minute.
+        times, limit = os.environ['U4_TIMES'], time.monotonic() + 30
+        while 'after' in rule and time.monotonic() < limit:
+            ended = [json.loads(x) for x in open(times) if x.endswith('\n')] if os.path.exists(times) else []
+            if any(x['leaf'] == leaf and f":{rule['after']}." in x['target'] for x in ended):
+                break
+            time.sleep(0.02)
         answer = rule.get('answer')
 if answer == 'success':
     code, out, err = 0, '[]', ''
@@ -8710,7 +9418,7 @@ sys.stdout.write(out); sys.stderr.write(err); sys.exit(code)
     def test_the_earlier_dataset_failure_wins_when_a_later_one_returns_first(self):
         first, later = self.denied_datasets()[0], self.denied_datasets()[3]
         self.failed_probe_run(
-            [{'leaf': 'head', 'reader': True, 'dataset': first, 'delay': 1.0, 'answer': 'success'},
+            [{'leaf': 'head', 'reader': True, 'dataset': first, 'after': later, 'answer': 'success'},
              {'leaf': 'head', 'reader': True, 'dataset': later, 'answer': 'success'}],
             f'tables.getData {first}: expected denial, received success', 2)
         reads = {x['target'].split(':')[1].split('.')[0]: x for x in self.probe_times()
@@ -9344,9 +10052,12 @@ assert_contains "$TMP/plan.out" "Config source: local first-deploy file"
 assert_contains "$TMP/plan.out" "gcloud storage cp"
 assert_contains "$TMP/plan.out" "gs://test-config-bucket/test.yaml"
 assert_contains "$TMP/plan.out" \
-  "signed review fields: run_id,image_digest,report_uri,parity_run_id,reviewer,reviewed_at,decision"
-assert_contains "$TMP/plan.out" \
-  "WHERE run_id = @run_id AND event = 'EXITED'"
+  "PLAN  require the signed review to hold the seven fields above"
+for field in run_id image_digest report_uri parity_run_id reviewer reviewed_at decision; do
+  assert_contains "$TMP/plan.out" "review expected $field: "
+done
+tr -d '\\' <"$TMP/plan.out" >"$TMP/plan-words.out"
+assert_contains "$TMP/plan-words.out" "WHERE run_id = @run_id AND event = 'EXITED'"
 
 expected_specs=(
   "00-preflight|agent-safe"
@@ -9364,10 +10075,10 @@ expected_specs=(
   "70-first-run|agent-safe"
   "75-lease-drill|agent-safe"
   "80-parity|agent-safe"
-  "85-review|human-run"
-  "88-rehearsal|agent-safe"
-  "89-retention|human-run"
   "90-alert|agent-safe"
+  "88-rehearsal|agent-safe"
+  "85-review|human-run"
+  "89-retention|human-run"
   "95-resume|human-run"
 )
 previous=0
@@ -9591,8 +10302,7 @@ grep -Eq '^run jobs list --project=test-pmax-project --region=europe-west1 --fil
 
 
 : >"$TMP/upgrade.log"
-# Every launch of an upgrade names the anchor checkout, an unsigned one too.
-# Phase 00 of its plan checks the checkout against rollback-anchor.txt and
+# Every launch of an upgrade names the anchor checkout. Phase 00 of its plan checks the checkout against rollback-anchor.txt and
 # reads the characterization list, both local, so the plan runs from a root
 # of its own that holds those records (deploy.sh takes its root from its own
 # path) and names a clean anchor checkout whose HEAD the record names.
@@ -9628,7 +10338,7 @@ PMAX_ANCHOR_CHECKOUT="$upgrade_anchor" \
     --credential-file "$TMP/credential.yaml" --upgrade --plan \
     >"$TMP/upgrade-plan.out"
 assert_contains "$TMP/upgrade-plan.out" "Config source: GCS upgrade object"
-# Phase 00 of an unsigned upgrade checks the anchor checkout, and both things
+# Phase 00 of an upgrade checks the anchor checkout, and both things
 # the release proof needs from the operator, before phase 10 can write. The
 # job history read is printed, never run, in a plan.
 apis_line="$(grep -n -m1 -F 'PHASE 10-apis' "$TMP/upgrade-plan.out" | cut -d: -f1)"
@@ -9638,7 +10348,7 @@ for needle in 'CHECK  anchor checkout: HEAD is the private source commit rollbac
   'PLAN  printed only, run on the launch: the job history read above'; do
   needle_line="$(grep -n -m1 -F "$needle" "$TMP/upgrade-plan.out" | cut -d: -f1)"
   [[ -n "$needle_line" && -n "$apis_line" && "$needle_line" -lt "$apis_line" ]] || \
-    fail "phase 00 of an unsigned upgrade plan did not print '$needle' before phase 10"
+    fail "phase 00 of an upgrade plan did not print '$needle' before phase 10"
 done
 grep -F 'INFORMATION_SCHEMA.JOBS' "$TMP/upgrade-plan.out" | grep -Fq -- '--maximum_bytes_billed=10737418240' || \
   fail "the plan's job history read is not under the job history cap"
@@ -9874,6 +10584,8 @@ run_preflight_case() {
   CONFIG_URI=gs://test-config-bucket/test.yaml \
   PHASE_STATE="$TMP/$label-state.env" \
   CREDENTIAL_FILE="$TMP/credential.yaml" \
+  PMAX_RETENTION_CONFIRMED=91 PMAX_NOTIFICATION_CHANNEL=projects/test-pmax-project/notificationChannels/1 \
+  LAUNCH_DAY="$(date -u +%Y-%m-%d)" \
   run_phase "$PHASES/00-preflight.sh" deploy none capture none
 }
 
@@ -10185,10 +10897,10 @@ run_parity_case() {
   local response="$1"
   local label="$2"
   local record_root="${3:-$TMP/$label-root}"
-  local run_record_preserved="${4:-0}"
   mkdir -p "$record_root"
   : >"$TMP/$label-bq.log"
   : >"$TMP/$label-gcloud.log"
+  rm -f "$TMP/$label-bq.log.parity-run" "$TMP/$label-bq.log.parity-calls"
   PATH="$TMP/bin:$PATH" \
   FAKE_BQ_LOG="$TMP/$label-bq.log" FAKE_GCLOUD_LOG="$TMP/$label-gcloud.log" \
   FAKE_BQ_RESPONSE="$response" \
@@ -10198,8 +10910,6 @@ run_parity_case() {
   CONFIG_URI=gs://test-config-bucket/deployment.yaml \
   CREDENTIAL_FILE="$TMP/credential.yaml" \
   IMAGE_REF=europe-west1-docker.pkg.dev/test/repo/image@sha256:current \
-  RUN_RECORD_PRESERVED="$run_record_preserved" \
-  OPERATOR_IDENTITY=operator@example.test PMAX_PARITY_LOCAL_CONFIRMED="${PARITY_LOCAL_CONFIRMED-1}" \
   run_phase "$PHASES/80-parity.sh" deploy none none none
 }
 
@@ -10208,41 +10918,67 @@ test_parity_image_digest_gate() {
   local missing_detail_response missing_digest_response
   local malformed_detail_response invalid_detail_response
   local wrong_query_hash_response wrong_reference_commit_response
-  local wrong_api_version_response
-  matching_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
-  failed_response='[{"run_id":"parity-1234567890-2026-08-27","status":"FAILED","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
-  mismatch_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:previous\"}"}]'
-  missing_detail_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS"}]'
-  missing_digest_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"passed\":true}"}]'
-  malformed_detail_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{not json"}]'
-  invalid_detail_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"null"}]'
-  wrong_query_hash_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"wrong-query-hash\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
-  wrong_reference_commit_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"wrong-reference-commit\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
-  wrong_api_version_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v24\",\"result\":{\"matched_metrics\":3}}"}]'
+  local wrong_api_version_response other
+  matching_response='[{"run_id":"{parity}","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
+  failed_response='[{"run_id":"{parity}","status":"FAILED","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
+  mismatch_response='[{"run_id":"{parity}","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:previous\"}"}]'
+  missing_detail_response='[{"run_id":"{parity}","status":"SUCCESS"}]'
+  missing_digest_response='[{"run_id":"{parity}","status":"SUCCESS","detail":"{\"passed\":true}"}]'
+  malformed_detail_response='[{"run_id":"{parity}","status":"SUCCESS","detail":"{not json"}]'
+  invalid_detail_response='[{"run_id":"{parity}","status":"SUCCESS","detail":"null"}]'
+  wrong_query_hash_response='[{"run_id":"{parity}","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"wrong-query-hash\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
+  wrong_reference_commit_response='[{"run_id":"{parity}","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"wrong-reference-commit\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
+  wrong_api_version_response='[{"run_id":"{parity}","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v24\",\"result\":{\"matched_metrics\":3}}"}]'
 
   run_parity_case "$matching_response" parity-match >"$TMP/parity-match.out"
   # Parity runs locally as the operator, never as the Cloud Run runtime.
   if grep -Fq 'run jobs execute' "$TMP/parity-match-gcloud.log"; then
     fail "phase 80 executed parity as the Cloud Run runtime identity"
   fi
-  if PARITY_LOCAL_CONFIRMED= run_parity_case "$matching_response" parity-unconfirmed \
-    >"$TMP/parity-unconfirmed.out" 2>&1; then
-    fail "phase 80 accepted parity evidence before the operator confirmed the local run"
+  # It reads the config object and the deployed image, with no impersonation.
+  [[ "$(<"$TMP/parity-match-bq.log.parity-calls")" == \
+    "parity command: config=gs://test-config-bucket/deployment.yaml image=europe-west1-docker.pkg.dev/test/repo/image@sha256:current impersonation=" ]] || \
+    fail "phase 80 did not run parity once on the config object and the deployed image without impersonation"
+  # The flag of the parity run made by hand changes nothing but one line.
+  CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT=runtime@example.test PMAX_PARITY_LOCAL_CONFIRMED=1 \
+    run_parity_case "$matching_response" parity-flag >"$TMP/parity-flag.out"
+  assert_contains "$TMP/parity-flag.out" \
+    "phase 80: PMAX_PARITY_LOCAL_CONFIRMED is not read; this phase runs parity itself"
+  cmp "$TMP/parity-match-bq.log.parity-calls" "$TMP/parity-flag-bq.log.parity-calls" || \
+    fail "PMAX_PARITY_LOCAL_CONFIRMED changed the parity run of phase 80"
+  if grep -Fq 'PMAX_PARITY_LOCAL_CONFIRMED' "$TMP/parity-match.out"; then
+    fail "phase 80 names PMAX_PARITY_LOCAL_CONFIRMED on a launch that does not set it"
   fi
-  assert_contains "$TMP/parity-unconfirmed.out" "then set PMAX_PARITY_LOCAL_CONFIRMED=1"
-  # Label reads come first; the parity evidence is the one query.
-  if grep -Fq ' query ' "$TMP/parity-unconfirmed-bq.log"; then
-    fail "phase 80 read parity evidence before the operator confirmed the local run"
+  # A parity run that fails ends phase 80 before its ledger row is read.
+  if FAKE_PARITY_EXIT=1 run_parity_case "$matching_response" parity-exit \
+    >"$TMP/parity-exit.out" 2>&1; then
+    fail "phase 80 went on after its parity run failed"
   fi
-  assert_contains "$TMP/parity-match.out" \
-    "PMAX_CONFIG=gs://test-config-bucket/deployment.yaml"
-  if grep -Fq -- "$TMP/config.yaml" "$TMP/parity-match.out"; then
-    fail "phase 80 LOCAL line references the temporary WORK_DIR config"
+  assert_contains "$TMP/parity-exit.out" "did not pass (exit 1); its output is above"
+  if grep -Fq ' query ' "$TMP/parity-exit-bq.log"; then
+    fail "phase 80 read parity evidence after its parity run failed"
   fi
+  # A run that ends 0 and wrote no row proves nothing.
+  if FAKE_PARITY_NO_ROW=1 run_parity_case "$matching_response" parity-no-row \
+    >"$TMP/parity-no-row.out" 2>&1; then
+    fail "phase 80 accepted a parity run that wrote no ledger row"
+  fi
+  assert_contains "$TMP/parity-no-row.out" "lacks a SUCCESS ledger row"
+  other_row() { printf '%s' "${matching_response:1:${#matching_response}-2}" | sed "s/{parity}/$1/"; }
+  # A SUCCESS of the same account and day, from another launch or from a run by
+  # hand, does not stand in for this launch's FAILED row.
+  for other in parity-1234567890-2026-08-27 parity-1234567890-2026-08-27-p80-0000000000000000; do
+    if run_parity_case "${failed_response%]},$(other_row "$other")]" \
+      parity-other-launch >"$TMP/parity-other-launch.out" 2>&1; then
+      fail "phase 80 took the parity row of another run ($other)"
+    fi
+    assert_contains "$TMP/parity-other-launch.out" "lacks a SUCCESS ledger row"
+  done
   local parity_record="$TMP/parity-match-root/deployments/test-pmax-project/parity-evidence-sha256-current.json"
   [[ -f "$parity_record" ]] || \
     fail "phase 80 omitted digest-keyed parity evidence"
-  assert_contains "$parity_record" '"parity_run_id": "parity-1234567890-2026-08-27"'
+  grep -Eq '"parity_run_id": "parity-1234567890-2026-08-27-p80-[0-9a-f]{16}"' "$parity_record" || \
+    fail "phase 80 did not record the parity run of this launch"
   assert_contains "$parity_record" '"date": "2026-08-27"'
   assert_contains "$parity_record" \
     '"image_digest": "europe-west1-docker.pkg.dev/test/repo/image@sha256:current"'
@@ -10260,21 +10996,15 @@ test_parity_image_digest_gate() {
     fail "parity evidence retained a foreign label"
   fi
 
-  uv run python - "$parity_record" <<'PY'
-import json
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-record = json.loads(path.read_text())
-record["parity_run_id"] = "parity-preserved"
-for key in ("api_version", "query_hash", "reference_commit"):
-    record.pop(key)
-path.write_text(json.dumps(record, indent=2) + "\n")
-PY
-  run_parity_case "$matching_response" parity-rerun \
-    "$TMP/parity-match-root" 1 >"$TMP/parity-rerun.out"
-  assert_contains "$parity_record" '"parity_run_id": "parity-preserved"'
+  # The next launch's parity run replaces the record.
+  local first_parity
+  first_parity="$(grep -E '"parity_run_id"' "$parity_record")"
+  run_parity_case "$matching_response" parity-rerun "$TMP/parity-match-root" >"$TMP/parity-rerun.out"
+  grep -Eq '"parity_run_id": "parity-1234567890-2026-08-27-p80-[0-9a-f]{16}"' "$parity_record" || \
+    fail "phase 80 did not record the parity run of the second launch"
+  if grep -Fq "$first_parity" "$parity_record"; then
+    fail "phase 80 kept the parity run of an earlier launch"
+  fi
   assert_contains "$parity_record" \
     '"query_hash": "239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528"'
   assert_contains "$parity_record" \
@@ -10355,8 +11085,8 @@ PY
 
   # A SUCCESS row that compared no metric, or that lacks the count, is refused.
   local zero_metrics_response no_result_response response label
-  zero_metrics_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":0}}"}]'
-  no_result_response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\"}"}]'
+  zero_metrics_response='[{"run_id":"{parity}","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":0}}"}]'
+  no_result_response='[{"run_id":"{parity}","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\"}"}]'
   [[ "$zero_metrics_response" != "$matching_response" && "$no_result_response" != "$matching_response" ]] || \
     fail "parity metric fixtures did not change the matching response"
   for label in parity-zero-metrics parity-no-result; do
@@ -10397,13 +11127,11 @@ PY
 
 test_parity_image_digest_gate
 
-test_parity_rebinds_identity_validated_by_an_earlier_review() {
-  # Same-digest upgrade: the digest-keyed parity record still carries the
-  # identity a previous generation's signed review validated. Phase 80 must
-  # bind the fresh parity instead of carrying that consumed identity forward
-  # (2026-10-12 live defect: phase 85 then expected the two-week-old parity).
+test_phase_80_records_the_parity_of_its_own_launch() {
+  # The parity record of an earlier launch carries the same image: phase 80
+  # replaces it, whether or not a review ever named that parity run.
   local response records label
-  response='[{"run_id":"parity-1234567890-2026-08-27","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
+  response='[{"run_id":"{parity}","status":"SUCCESS","detail":"{\"image_digest\":\"europe-west1-docker.pkg.dev/test/repo/image@sha256:current\",\"query_hash\":\"239226e4370d2e3f1f9d59473bca03ebdc3b52e0313200a3c0eeb719d9040528\",\"reference_commit\":\"9790e8a585b6e6f76851efed3e9b42ad87d8d97c\",\"api_version\":\"v25\",\"result\":{\"matched_metrics\":3}}"}]'
   seed_parity_root() {
     local root="$1" validated_parity="$2"
     records="$root/deployments/test-pmax-project"
@@ -10419,29 +11147,23 @@ JSON
 
   label=parity-rebind-validated
   seed_parity_root "$TMP/$label-root" parity-1234567890-2026-08-01
-  run_parity_case "$response" "$label" "$TMP/$label-root" 1 >"$TMP/$label.out" 2>&1 \
+  run_parity_case "$response" "$label" "$TMP/$label-root" >"$TMP/$label.out" 2>&1 \
     || fail "phase 80 refused a same-digest upgrade whose old parity identity was already validated"
-  assert_contains "$TMP/$label.out" "already validated by an earlier signed review; binding fresh parity"
-  assert_contains "$records/parity-evidence-sha256-current.json" '"parity_run_id": "parity-1234567890-2026-08-27"'
+  grep -Eq '"parity_run_id": "parity-1234567890-2026-08-27-p80-[0-9a-f]{16}"' \
+    "$records/parity-evidence-sha256-current.json" || fail "phase 80 did not bind the parity run of this launch"
   assert_contains "$records/parity-evidence-sha256-current.json" '"date": "2026-08-27"'
 
-  label=parity-keep-unvalidated
-  seed_parity_root "$TMP/$label-root" parity-1234567890-2026-07-01
-  run_parity_case "$response" "$label" "$TMP/$label-root" 1 >"$TMP/$label.out" 2>&1 \
-    || fail "phase 80 refused an in-generation retry with an unvalidated parity identity"
-  assert_contains "$TMP/$label.out" "preserving unvalidated parity evidence identity"
-  assert_contains "$records/parity-evidence-sha256-current.json" '"parity_run_id": "parity-1234567890-2026-08-01"'
-
-  label=parity-keep-first-deploy
-  seed_parity_root "$TMP/$label-root" parity-1234567890-2026-08-01
-  FIRST_DEPLOY_CONTINUATION=1 run_parity_case "$response" "$label" "$TMP/$label-root" 1 \
-    >"$TMP/$label.out" 2>&1 \
-    || fail "phase 80 refused a first-deployment continuation retry"
-  assert_contains "$TMP/$label.out" "preserving unvalidated parity evidence identity"
-  assert_contains "$records/parity-evidence-sha256-current.json" '"parity_run_id": "parity-1234567890-2026-08-01"'
+  for label in parity-after-unreviewed parity-after-first-install; do
+    seed_parity_root "$TMP/$label-root" parity-1234567890-2026-07-01
+    FIRST_DEPLOY_CONTINUATION="$([[ "$label" == *install ]] && echo 1 || echo 0)" \
+      run_parity_case "$response" "$label" "$TMP/$label-root" >"$TMP/$label.out" 2>&1 \
+      || fail "phase 80 refused a launch after one that recorded its parity ($label)"
+    grep -Eq '"parity_run_id": "parity-1234567890-2026-08-27-p80-[0-9a-f]{16}"' \
+      "$records/parity-evidence-sha256-current.json" || fail "phase 80 kept the parity of an earlier launch ($label)"
+  done
 }
 
-test_parity_rebinds_identity_validated_by_an_earlier_review
+test_phase_80_records_the_parity_of_its_own_launch
 
 uv run python - "$PR_WORKFLOW" <<'PY'
 from __future__ import annotations

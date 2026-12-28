@@ -1,6 +1,6 @@
 # Cohort CPA and ROAS
 
-<img src="diagrams/section-cohorts.png" width="72" height="72" alt="A cohort calendar ladder with one highlighted reading">
+<img src="diagrams/section-cohorts.png" width="72" height="72" alt="">
 
 The cohort model keeps one additive row per click date, entity, network,
 conversion basis, and cohort rung. Campaign and asset-group history comes from
@@ -16,10 +16,9 @@ grain and every configured rung, with its click-day cost, also when Google
 reported no conversion for it. See
 [Spending days without conversions](#spending-days-without-conversions).
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="diagrams/cohort-mechanism-dark.png">
-  <img src="diagrams/cohort-mechanism.png" width="960" alt="Campaign and asset-group lag readings and asset observations produce separately labelled cohort cells.">
-</picture>
+<p align="center">
+<img src="diagrams/cohort-mechanism.png" width="960" alt="Campaign and asset-group cohorts add up Google's conversion-lag buckets through day k, from D1. Asset cohorts read the observation diary from D0, on morning k plus one, or carry a reading up to five days. Each action's click window ends its ladder, and a missing number keeps its reason. Both land in cohort tables where the cost stays on the click day.">
+</p>
 
 ## Counting and reading dates
 
@@ -244,7 +243,9 @@ without any converting action in the account, no action window. Its cells
 still exist:
 
 - Conversions and value are what Google reported for the day: a reported zero
-  is `measured` with zero, not a fill. At campaign and asset-group grain the
+  is `measured` with zero, not a fill. When Google returned conversions for an
+  asset that is still linked and later returns no row for them, the pack stores
+  that reading as 0. At campaign and asset-group grain the
   zero comes from the family A row, so it is used only when that row reports
   count 0 and value 0 on the basis. When the family A row reports a count or
   a value (a value with a zero count included, or a missing figure) and the
@@ -555,10 +556,10 @@ Because every spending key has its aggregate rows, cohort cost at one rung and
 basis equals performance cost for the same click dates and keys.
 
 Publication into `pmax_reporting.cohort_campaign`, `cohort_asset_group`,
-and `cohort_asset` excludes missing-cost cells and keeps the configured rungs
-of a row whose window is unknown. The published `missing_cost_cell_count` is
+and `cohort_asset` excludes missing-cost cells, which the run report still
+diagnoses, and keeps the configured rungs of a row whose window is unknown. The published `missing_cost_cell_count` is
 therefore always zero; the column stays so the published schema does not
-change, and the mart column is the one that counts missing-cost cells. Looker calculated fields then calculate
+change, and the mart column is the one that counts missing-cost cells. Your report then calculates
 ratios after aggregation:
 
 - cohort CPA = `SUM(click_day_cost) / SUM(cohorted_conversions)`

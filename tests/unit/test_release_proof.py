@@ -1394,7 +1394,7 @@ def test_the_run_and_each_load_end_inside_their_timeouts():
 
 
 def test_half_the_task_timeout_is_half_of_phase_50s():
-    assert "JOB_TASK_TIMEOUT=1h\n" in (PRODUCT / "deploy/phases/50-build-deploy.sh").read_text()
+    assert "JOB_TASK_TIMEOUT=1h\n" in (PRODUCT / "deploy/deploy.sh").read_text()
     assert release_proof.TASK_TIMEOUT_SECONDS == 3600
 
 
@@ -1622,8 +1622,8 @@ def test_the_proof_is_merged_into_the_rehearsal_record(tmp_path):
         "proof": {"run_day": "2026-09-18", "checker": {"passed": False}}}
 
 
-# Phases 89 and 95: the re-check before the two live actions, and in phase 95
-# the proof record and the signed review's rebuild once more. Their places on
+# Phases 85, 89 and 95: the re-check, and in phase 95 the proof record and the
+# run of the signed review once more. Their places on
 # the ladder and their stops run in the plan harness; each rule is told apart
 # here.
 
@@ -1932,8 +1932,7 @@ def test_the_recheck_plan_prints_its_three_reads_and_reads_nothing(capsys):
     assert lines[3].startswith("PLAN  RE-CHECK  require the job on")
 
 
-REVIEWED = "rebuild-2026-09-18-20260918-010000000000-p70-0123456789abcdef"
-GENERATION = "a" * 32
+REVIEWED = POPULATION
 
 
 def validation(tmp_path, started, **changes):
@@ -1953,111 +1952,75 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def check_review_rebuild(review, population, record, **values):
-    """The review check with the sha256 the launch kept for ``review``."""
-    values.setdefault("review_sha256", sha256(review))
-    return release_proof.check_review_rebuild(review, population, record, **values)
-
-
-def kept_rebuild(tmp_path, started, run_id=REVIEWED, **changes):
-    """The rebuild record phase 70 kept for the review, as it writes it."""
-    path = tmp_path / "upgrade-rebuild-evidence.json"
-    path.write_text(json.dumps({"run_id": run_id, "image_digest": CANDIDATE_IMAGE, "mode": "rebuild",
+def published(tmp_path, started="2026-09-18T05:00:00Z", **changes):
+    """Phase 75's record of the run that published, with the fields phase 95 compares."""
+    path = tmp_path / "published-run-evidence.json"
+    path.write_text(json.dumps({"run_id": REVIEWED, "image_digest": CANDIDATE_IMAGE, "mode": "run",
                                 "status": "SUCCESS", "started_at": started, **changes}))
     return path
 
 
-def first_population(tmp_path, *starts, generation=GENERATION):
-    return evidence(tmp_path, *({"run_id": f"population-{n}", "started_at": start, "generation": generation}
-                                for n, start in enumerate(starts)), image=CANDIDATE_IMAGE)
+def reviewed_run(review, record, *, population_run_id=POPULATION, **values):
+    """The review check with the sha256 the launch kept for each record."""
+    if "record_sha256" not in values:
+        values["record_sha256"] = sha256(record)
+    return release_proof.check_reviewed_run(review, record, image=CANDIDATE_IMAGE, review_sha256=sha256(review),
+                                            population_run_id=population_run_id, **values)
 
 
-def review_check(tmp_path, started, population, *, generation=GENERATION, **changes):
-    return check_review_rebuild(
-        validation(tmp_path, started, **changes), population,
-        kept_rebuild(tmp_path, started.replace("+00:00", "Z"), run_id=changes.get("run_id", REVIEWED)),
-        image=CANDIDATE_IMAGE, generation=generation)
+def test_a_review_of_the_run_that_published_is_accepted(tmp_path):
+    assert reviewed_run(validation(tmp_path, "2026-09-18T05:00:00+00:00"), published(tmp_path)) == REVIEWED
 
 
-def test_a_review_of_a_rebuild_before_the_first_population_run_is_refused(tmp_path):
-    # Launch 1's rebuild ran before launch 1's population run; launch 4's after three of them.
-    population = first_population(tmp_path, "2026-09-18T05:00:00.000000Z", "2026-09-18T09:00:00.000000Z")
-    with pytest.raises(release_proof.ProofStop, match="not after the first population run of this generation, "
-                                                       "population-0") as stop:
-        review_check(tmp_path, "2026-09-18T04:00:00+00:00", population)
-    assert "shows nothing of what the population runs loaded" in str(stop.value)
-    assert review_check(tmp_path, "2026-09-18T10:00:00+00:00", population, run_id="rebuild-four") == "rebuild-four"
-    # The first entry decides, not a later one.
-    assert review_check(tmp_path, "2026-09-18T06:00:00+00:00", population,
-                        run_id="rebuild-between") == "rebuild-between"
+@pytest.mark.parametrize("changes, needle", [
+    ({"run_id": "rebuild-of-phase-70"}, f"names the run {REVIEWED}, and the run that published is rebuild-of-phase-70"),
+    ({"image_digest": "r/p@sha256:" + "d" * 64}, "the run that published is"),
+    ({"started_at": "2026-09-18T11:00:00Z"}, "phase 75 recorded 2026-09-18T11:00:00"),
+])
+def test_a_review_of_another_run_image_or_start_is_refused(tmp_path, changes, needle):
+    with pytest.raises(release_proof.ProofStop, match=re.escape(needle)):
+        reviewed_run(validation(tmp_path, "2026-09-18T05:00:00+00:00"), published(tmp_path, **changes))
 
 
-def test_a_review_of_a_rebuild_that_started_with_the_first_population_run_is_refused(tmp_path):
-    population = first_population(tmp_path, "2026-09-18T05:00:00Z")
-    with pytest.raises(release_proof.ProofStop, match="not after the first population run"):
-        review_check(tmp_path, "2026-09-18T05:00:00+00:00", population)
-    assert review_check(tmp_path, "2026-09-18T05:00:01+00:00", population) == REVIEWED
+def test_a_review_of_a_run_that_is_not_the_population_run_is_refused(tmp_path):
+    with pytest.raises(release_proof.ProofStop, match=f"names the run {REVIEWED}, and the population run phase 75 "
+                                                      "proved is run-other"):
+        reviewed_run(validation(tmp_path, "2026-09-18T05:00:00+00:00"), published(tmp_path),
+                     population_run_id="run-other")
 
 
-def test_the_review_check_reads_only_the_population_runs_of_the_active_generation(tmp_path):
-    # An earlier generation of the same image ran its population before this
-    # generation's rebuild; this generation's first population run came after.
-    earlier = {"run_id": "population-old", "started_at": "2026-09-01T05:00:00Z", "generation": "b" * 32}
-    current = {"run_id": "population-new", "started_at": "2026-09-18T05:00:00Z", "generation": GENERATION}
-    population = evidence(tmp_path, earlier, current, image=CANDIDATE_IMAGE)
-    with pytest.raises(release_proof.ProofStop, match="population-new"):
-        review_check(tmp_path, "2026-09-18T04:00:00+00:00", population)
-    # Entries of another generation, or with none, are no population run of this one.
-    for entries in ([earlier], [{key: value for key, value in current.items() if key != "generation"}]):
-        with pytest.raises(release_proof.ProofStop, match="holds no population run of the generation"):
-            review_check(tmp_path, "2026-09-18T10:00:00+00:00",
-                         evidence(tmp_path, *entries, image=CANDIDATE_IMAGE))
-    with pytest.raises(release_proof.ProofStop, match="is not the one phase 25 prepared"):
-        review_check(tmp_path, "2026-09-18T10:00:00+00:00", population, generation="PLAN_GENERATION")
-
-
-def test_the_review_check_compares_the_review_with_the_rebuild_phase_70_kept(tmp_path):
-    population = first_population(tmp_path, "2026-09-18T05:00:00Z")
-    review = validation(tmp_path, "2026-09-18T10:00:00+00:00")
-    for changes, needle in (({"run_id": "rebuild-other"}, "keeps 'rebuild-other'"),
-                            ({"image_digest": "r/p@sha256:" + "d" * 64}, "keeps"),
-                            ({"started_at": "2026-09-18T11:00:00Z"}, "phase 70 recorded 2026-09-18T11:00:00Z")):
-        record = kept_rebuild(tmp_path, "2026-09-18T10:00:00Z", **changes)
-        with pytest.raises(release_proof.ProofStop, match=needle):
-            check_review_rebuild(review, population, record, image=CANDIDATE_IMAGE, generation=GENERATION)
-    with pytest.raises(release_proof.ProofStop, match="cannot be read"):
-        check_review_rebuild(review, population, tmp_path / "none.json", image=CANDIDATE_IMAGE,
-                             generation=GENERATION)
+def test_a_published_run_record_replaced_after_phase_75_is_refused(tmp_path):
+    review, record = validation(tmp_path, "2026-09-18T05:00:00+00:00"), published(tmp_path)
+    kept = sha256(record)
+    with pytest.raises(release_proof.ProofStop, match="PUBLISHED_RUN_RECORD_SHA256 is not set"):
+        reviewed_run(review, record, record_sha256="")
+    record.write_text(record.read_text() + "\n")
+    with pytest.raises(release_proof.ProofStop, match="is not the one this launch wrote: its sha256 differs"):
+        reviewed_run(review, record, record_sha256=kept)
+    record.rename(tmp_path / "moved.json")
+    with pytest.raises(release_proof.ProofStop, match="is missing or unreadable"):
+        reviewed_run(review, record, record_sha256=kept)
+    record.symlink_to(tmp_path / "moved.json")
+    with pytest.raises(release_proof.ProofStop, match="is a link"):
+        reviewed_run(review, record, record_sha256=kept)
 
 
 @pytest.mark.parametrize("run_id", ["", "  ", None, 7])
-def test_a_review_without_a_rebuild_run_id_is_refused(tmp_path, run_id):
+def test_a_review_without_a_run_id_is_refused(tmp_path, run_id):
     # Phase 85's validation always names the run, so one without it is not phase 85's.
-    population = first_population(tmp_path, "2026-09-18T05:00:00Z")
     with pytest.raises(release_proof.ProofStop, match="not phase 85's validation: it lacks run_id"):
-        check_review_rebuild(validation(tmp_path, "2026-09-18T10:00:00+00:00", run_id=run_id),
-                             population, kept_rebuild(tmp_path, "2026-09-18T10:00:00Z"),
-                             image=CANDIDATE_IMAGE, generation=GENERATION)
+        reviewed_run(validation(tmp_path, "2026-09-18T05:00:00+00:00", run_id=run_id), published(tmp_path))
 
 
-@pytest.mark.parametrize("review, entries, needle", [
-    ({"decision": "NO-GO"}, None, "not a validated GO"),
-    ({"image_digest": "r/p@sha256:" + "d" * 64}, None, "not a validated GO"),
-    ({"recorded_run_started_at": None}, None, "it lacks recorded_run_started_at"),
-    ({"recorded_run_started_at": "yesterday"}, None, "rebuild start"),
-    ({}, [], "not this image's list"),
-    ({}, [{"run_id": "population-0", "generation": GENERATION}], "the first population run's start"),
+@pytest.mark.parametrize("review, needle", [
+    ({"decision": "NO-GO"}, "not a validated GO"),
+    ({"image_digest": "r/p@sha256:" + "d" * 64}, "not a validated GO"),
+    ({"recorded_run_started_at": None}, "it lacks recorded_run_started_at"),
+    ({"recorded_run_started_at": "yesterday"}, "the signed review's run start"),
 ])
-def test_the_review_check_refuses_what_it_cannot_compare(tmp_path, review, entries, needle):
-    path = validation(tmp_path, "2026-09-18T10:00:00+00:00", **review)
-    record = kept_rebuild(tmp_path, "2026-09-18T10:00:00Z")
-    population = (first_population(tmp_path, "2026-09-18T05:00:00.000000Z") if entries is None
-                  else evidence(tmp_path, *entries, image=CANDIDATE_IMAGE))
+def test_the_review_check_refuses_what_it_cannot_compare(tmp_path, review, needle):
     with pytest.raises(release_proof.ProofStop, match=needle):
-        check_review_rebuild(path, population, record, image=CANDIDATE_IMAGE, generation=GENERATION)
-    with pytest.raises(release_proof.ProofStop, match="is missing"):
-        check_review_rebuild(validation(tmp_path, "2026-09-18T10:00:00+00:00"),
-                             tmp_path / "none.json", record, image=CANDIDATE_IMAGE, generation=GENERATION)
+        reviewed_run(validation(tmp_path, "2026-09-18T05:00:00+00:00", **review), published(tmp_path))
 
 
 def replaced(path, mode):
@@ -2151,8 +2114,8 @@ def test_phase95_refuses_a_validation_replaced_after_phase_85_before_any_read(tm
 
 def test_phase95_plan_needs_no_validation_sha256(tmp_path, capsys):
     release_proof.before_resume(
-        live_config(), record=tmp_path / "rec.json", review=tmp_path / "rev.json", evidence=tmp_path / "e.json",
-        run_record=tmp_path / "run.json", generation="", verify_dataset="v", confirmed="91", record_sha256="",
+        live_config(), record=tmp_path / "rec.json", review=tmp_path / "rev.json",
+        run_record=tmp_path / "run.json", run_record_sha256="", verify_dataset="v", confirmed="91", record_sha256="",
         review_sha256="", day=DAY, image=CANDIDATE_IMAGE, region="europe-west1", population_run_id="",
         population_t="", population_rows="", tags=[], plan=True, run=LiveCloud(), sleep=[].append)
     assert "the validation phase 85 of this launch wrote, by its sha256" in capsys.readouterr().out
@@ -2212,10 +2175,10 @@ def test_the_resume_check_command_hands_over_the_validations_sha256(monkeypatch)
     monkeypatch.setattr("pmax_pack.config.load_config", lambda path: SimpleNamespace())
     assert release_proof.main([
         "resume-check", "--config", "c.yaml", "--place", "95", "--run-day", "2026-09-18", "--image", CANDIDATE_IMAGE,
-        "--region", "r", "--record", "rec.json", "--review", "rev.json", "--evidence", "e.json",
-        "--run-record", "run.json", "--verify-dataset", "v", "--confirmed", "91", "--record-sha256", "f" * 64,
+        "--region", "r", "--record", "rec.json", "--review", "rev.json",
+        "--run-record", "run.json", "--run-record-sha256", "d" * 64, "--verify-dataset", "v", "--confirmed", "91", "--record-sha256", "f" * 64,
         "--review-sha256", "e" * 64]) == 0
-    assert seen["review_sha256"] == "e" * 64
+    assert (seen["review_sha256"], seen["run_record_sha256"]) == ("e" * 64, "d" * 64)
 
 
 CANDIDATE_RUN = "rebuild-2026-09-18-20260918-070000000000-c88-0123456789abcdef"
@@ -2262,54 +2225,14 @@ def rehearsal_record(tmp_path, **proof_changes):
     return path
 
 
-def kept_review(run, text, parity):
-    """The review mark of target RUN and the validation TEXT the driver keeps
-    for it, recorded with the target and its PARITY, as after phase 85."""
-    digest = hashlib.sha256(text.encode()).hexdigest()
-    return ({"run_id": run["run_id"], "sha256": digest},
-            {"run_id": run["run_id"], "parity_run_id": parity["parity_run_id"], "sha256": digest,
-             "validation": text, "recorded_at": "2026-09-18T12:02:00+00:00", "target_run_id": run["run_id"],
-             "parity": parity})
-
-
-def second_signature(run_record, review, *, earlier=True):
-    """The ladder continuation beside RUN_RECORD as phases 70, 80 and 85 and
-    the driver leave it before the resume: the kept rebuild is the pending
-    review target, bound to its parity and reviewed with REVIEW's bytes, which
-    the continuation keeps, after an earlier target reviewed the same way
-    (none with EARLIER false)."""
-    run = json.loads(run_record.read_text())
-    parity = {"parity_run_id": "parity-1234567890-2026-09-17", "date": "2026-09-17"}
-    earlier_run = {**run, "run_id": "rebuild-2026-09-18-20260918-000500000000-p70-fedcba9876543210",
-                   "started_at": "2026-09-18T00:05:00Z"}
-    earlier_text = json.dumps({**json.loads(review.read_text()), "run_id": earlier_run["run_id"],
-                               "recorded_run_started_at": "2026-09-18T00:05:00+00:00",
-                               "report_uri": f"gs://b/reports/p/{earlier_run['run_id']}.md"},
-                              indent=2, sort_keys=True) + "\n"
-    first_mark, first_kept = kept_review(earlier_run, earlier_text, parity)
-    mark, kept = kept_review(run, review.read_text(), parity)
-    first = {"run": earlier_run, "parity": parity, "review": first_mark}
-    pending = {"run": run, "parity": parity, "review": mark}
-    # A continuation as phase 25 prepares one, which the driver's own checks accept.
-    (run_record.parent / "ladder-continuation.json").write_text(json.dumps({
-        "version": 1, "project": "p", "region": "europe-west1", "pass_number": 2, "baselines": {},
-        "generation": GENERATION, "image_ref": CANDIDATE_IMAGE, "upgrade": True,
-        "review_binding": {"generation": GENERATION, "image": CANDIDATE_IMAGE,
-                           "reviews": [first_kept, kept] if earlier else [kept],
-                           "targets": [first, pending] if earlier else [pending]}}))
-
-
 def before_resume(tmp_path, cloud, record=None, review=None, run_record=None, **changes):
     record = record or rehearsal_record(tmp_path)
     changes.setdefault("record_sha256", hashlib.sha256(record.read_bytes()).hexdigest())
-    review = review or validation(tmp_path, "2026-09-18T10:00:00+00:00")
+    review = review or validation(tmp_path, "2026-09-18T05:00:00+00:00")
     changes.setdefault("review_sha256", sha256(review))
-    if run_record is None:
-        run_record = kept_rebuild(tmp_path, "2026-09-18T10:00:00Z")
-        second_signature(run_record, review)
-    values = dict(record=record, review=review,
-                  run_record=run_record, generation=GENERATION,
-                  evidence=first_population(tmp_path, "2026-09-18T05:00:00.000000Z"),
+    run_record = run_record or published(tmp_path)
+    changes.setdefault("run_record_sha256", sha256(run_record))
+    values = dict(record=record, review=review, run_record=run_record,
                   verify_dataset="pmax_marts_verify", confirmed="91", day=DAY, image=CANDIDATE_IMAGE,
                   region="europe-west1", population_run_id=POPULATION, population_t=POPULATION_T,
                   population_rows=json.dumps(published_counts()), tags=TAGS, run_ids=PROVED, plan=False,
@@ -2324,58 +2247,6 @@ def test_phase95_checks_the_proof_and_the_review_then_reads_the_publication(tmp_
     out = capsys.readouterr().out
     assert out.index("PROOF  RESUME") < out.index("PROOF  RE-CHECK")
     assert len(cloud.commands) == 3 and "--label=stage:ladder-95" in cloud.commands[1]
-
-
-def test_phase95_resumes_only_on_the_second_signature_of_the_generation(tmp_path, capsys):
-    # One signature, on the first review target of the generation, is refused
-    # before any read, whatever the record files say; so is a review the
-    # ladder continuation does not record with the validation's bytes.
-    review = validation(tmp_path, "2026-09-18T10:00:00+00:00")
-    run_record = kept_rebuild(tmp_path, "2026-09-18T10:00:00Z")
-    second_signature(run_record, review, earlier=False)
-    cloud = LiveCloud()
-    with pytest.raises(release_proof.ProofStop, match="resumes only on the second signature of a generation"):
-        before_resume(tmp_path, cloud, review=review, run_record=run_record)
-    assert cloud.commands == []
-    second_signature(run_record, review)
-    continuation = tmp_path / "ladder-continuation.json"
-    state = json.loads(continuation.read_text())
-    state["review_binding"]["targets"][-1]["review"]["sha256"] = "1" * 64
-    continuation.write_text(json.dumps(state))
-    with pytest.raises(release_proof.ProofStop, match="records no review of"):
-        before_resume(tmp_path, cloud, review=review, run_record=run_record)
-    continuation.unlink()
-    with pytest.raises(release_proof.ProofStop, match="holds no ladder continuation"):
-        before_resume(tmp_path, cloud, review=review, run_record=run_record)
-    assert cloud.commands == []
-    second_signature(run_record, review)
-    before_resume(tmp_path, cloud, review=review, run_record=run_record)
-    out = capsys.readouterr().out
-    assert "is its second signature" in out
-    assert out.index("second signature") < out.index("PROOF  RE-CHECK")
-
-
-@pytest.mark.parametrize("log", ["empty", "later only"])
-@pytest.mark.parametrize("mark", ["copied", "any object", "opaque bytes"])
-def test_phase95_never_counts_a_review_mark_without_the_validation_kept_for_it(tmp_path, log, mark):
-    # Two ordered runs, the later one's review signed: the earlier target's
-    # mark, copied from the later one, any object, or opaque bytes, counts
-    # only with the validation the ladder continuation keeps for it.
-    review = validation(tmp_path, "2026-09-18T10:00:00+00:00")
-    run_record = kept_rebuild(tmp_path, "2026-09-18T10:00:00Z")
-    second_signature(run_record, review)
-    continuation = tmp_path / "ladder-continuation.json"
-    state = json.loads(continuation.read_text())
-    binding = state["review_binding"]
-    earlier, later = binding["targets"]
-    earlier["review"] = {"copied": dict(later["review"]), "any object": {"x": 1},
-                         "opaque bytes": {"run_id": earlier["run"]["run_id"], "sha256": "0" * 64}}[mark]
-    binding["reviews"] = [] if log == "empty" else binding["reviews"][-1:]
-    continuation.write_text(json.dumps(state))
-    cloud = LiveCloud()
-    with pytest.raises(release_proof.ProofStop):
-        before_resume(tmp_path, cloud, review=review, run_record=run_record)
-    assert cloud.commands == []
 
 
 @pytest.mark.parametrize("record_changes, values, needle", [
@@ -2417,8 +2288,8 @@ def test_the_resume_check_command_hands_over_the_records_sha256(tmp_path, monkey
     monkeypatch.setattr("pmax_pack.config.load_config", lambda path: SimpleNamespace())
     assert release_proof.main([
         "resume-check", "--config", "c.yaml", "--place", "95", "--run-day", "2026-09-18", "--image", CANDIDATE_IMAGE,
-        "--region", "r", "--record", "rec.json", "--review", "rev.json", "--evidence", "e.json",
-        "--run-record", "run.json", "--verify-dataset", "v", "--confirmed", "91", "--record-sha256", "f" * 64]) == 0
+        "--region", "r", "--record", "rec.json", "--review", "rev.json",
+        "--run-record", "run.json", "--run-record-sha256", "d" * 64, "--verify-dataset", "v", "--confirmed", "91", "--record-sha256", "f" * 64]) == 0
     assert seen["record_sha256"] == "f" * 64
 
 
@@ -2450,9 +2321,11 @@ def test_a_dangling_link_in_place_of_the_findings_is_no_missing_file(tmp_path):
         release_proof.read_findings(link)
 
 
-def test_phase95_refuses_a_review_of_launch_ones_rebuild_before_any_read(tmp_path):
+def test_phase95_refuses_a_review_of_phase_70s_rebuild_before_any_read(tmp_path):
     cloud = LiveCloud()
-    with pytest.raises(release_proof.ProofStop, match="not after the first population run"):
-        before_resume(tmp_path, cloud, review=validation(tmp_path, "2026-09-18T04:00:00+00:00"),
-                      run_record=kept_rebuild(tmp_path, "2026-09-18T04:00:00Z"))
+    with pytest.raises(release_proof.ProofStop, match="the signed review names the run rebuild-of-phase-70, and the "
+                                                      f"run that published is {REVIEWED}"):
+        before_resume(tmp_path, cloud, review=validation(tmp_path, "2026-09-18T04:00:00+00:00",
+                                                         run_id="rebuild-of-phase-70"))
     assert cloud.commands == []
+

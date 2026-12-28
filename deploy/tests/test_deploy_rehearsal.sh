@@ -1588,10 +1588,26 @@ def load_config(path, run_date=None):
         self.assertIn("88-rehearsal refuses a running execution", result.stdout)
         self.assert_no_mutation()
 
-    def test_signed_review_required_before_any_mutation(self):
+    def test_unsigned_rehearsal_changes_only_the_twin(self):
+        # The rehearsal runs before anyone is asked to sign: it passes without
+        # a review, and every live action it has names the twin or is a dry run.
         result = self.run_phase(REVIEW_RECORDED="0")
-        self.assertNotEqual(result.returncode, 0); self.assertIn("phase 88 requires the signed review", result.stdout)
-        self.assert_no_mutation()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIs(json.loads(self.record().read_text())["rehearsal_passed"], True)
+        twins = (self.env["DATASET_VERIFY"], self.env["DATASET_REPORTING_VERIFY"])
+        executions = [c["args"] for c in self.calls() if c["args"][:3] == ["run", "jobs", "execute"]]
+        self.assertEqual(len(executions), 2)
+        for args in executions:
+            [arguments] = [a for a in args if a.startswith("--args=")]
+            self.assertTrue(arguments.endswith(",--dry-run") or f"--target-dataset,{twins[0]}" in arguments, arguments)
+        for call in self.calls():
+            if call["command"] == "uv" and "--apply" in call["args"]:
+                self.assertEqual(call["args"][call["args"].index("--target-dataset") + 1], twins[0])
+            if call["command"] == "bq":
+                for target in re.findall(r"(?:ALTER TABLE|DROP TABLE(?: IF EXISTS)?|INSERT INTO|CREATE (?:OR REPLACE )?"
+                                         r"(?:TABLE|VIEW)|DELETE FROM|UPDATE|MERGE(?: INTO)?)\s+`([^`]+)`",
+                                         self.statement(call)):
+                    self.assertIn(target.split(".")[1], twins, target)
 
     def test_runtime_identity_refuses_before_mutation(self):
         result = self.run_phase(REHEARSAL_FAULT="runtime_identity")

@@ -396,7 +396,7 @@ RAW_TABLES: dict[str, TableSpec] = {
             _sf("budget_period", "STRING"),
             # Absent from google-ads v25 GAQL (validate_gaql is the offline
             # gate). NULLABLE BOOL for comparison against a later API pin
-            # / pMaximizer url-expansion parity rule.
+            # / the url-expansion parity rule.
             _sf("url_expansion_opt_out", "BOOL"),
         ],
         "snapshot_date",

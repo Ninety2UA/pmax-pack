@@ -231,23 +231,9 @@ export PROJECT_NUMBER DATASET_REPORTING DATASET_REPORTING_VERIFY DATASETS_CSV PM
 export STORAGE REPORTING_WINDOW_DAYS RETENTION_EXPECTED
 echo "Storage mode: $STORAGE; PMAX_RETENTION_CONFIRMED=$RETENTION_EXPECTED"
 
-validate_alert_preflight
+check_launch_inputs
 
-if [[ -n "${PMAX_SIGNED_REVIEW:-}" ]]; then
-  [[ "${PMAX_RETENTION_CONFIRMED:-}" == "$RETENTION_EXPECTED" ]] || \
-    die "signed pass requires PMAX_RETENTION_CONFIRMED=$RETENTION_EXPECTED"
-  [[ -n "${PMAX_NOTIFICATION_CHANNEL:-}" ]] || die "signed pass requires PMAX_NOTIFICATION_CHANNEL"
-  if [[ ! -t 0 ]]; then
-    case ",${PMAX_CONFIRMED_PHASES:-}," in
-      *",89-retention,"*) ;;
-      *) die "signed pass requires 89-retention in PMAX_CONFIRMED_PHASES off a TTY" ;;
-    esac
-  fi
-  [[ -f "$PMAX_SIGNED_REVIEW" ]] || die "PMAX_SIGNED_REVIEW must name the operator-signed YAML review"
-fi
-
-# Any launch of an upgrade, signed or not, can reach a phase that runs the
-# anchor's code, so the checkout is required and verified here, before phase
+# Any launch of an upgrade can reach a phase that runs the anchor's code, so the checkout is required and verified here, before phase
 # 50 deploys anything. A first install and its continuation have no anchor.
 if [[ "$ANCHOR_REHEARSAL_REQUIRED" -eq 1 ]]; then
   [[ -f "${PMAX_ANCHOR_CHECKOUT:-}/src/pmax_pack/manifest.yaml" && \

@@ -1,6 +1,6 @@
 # Performance Pack data model
 
-<img src="diagrams/section-data-model.png" width="72" height="72" alt="Layered source, model, and reporting sheets">
+<img src="diagrams/section-data-model.png" width="72" height="72" alt="">
 
 The v2.1.0 model separates landed Google Ads data, typed history, additive
 marts, and the materialized reporting tables used by dashboards. Click-day
@@ -29,10 +29,9 @@ Use the [Looker guide](looker.md) to connect a report and the
 [storage guide](storage.md) to choose retention. The schema and ratio contracts
 below explain what those readers may safely aggregate.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="diagrams/data-model-dark.png">
-  <img src="diagrams/data-model.png" width="960" alt="Source data passes through typed history and additive marts into bounded reporting tables, with ratios computed in Looker Studio.">
-</picture>
+<p align="center">
+<img src="diagrams/data-model.png" width="960" alt="Rows from 23 Google Ads queries land in pmax_raw day by day, become typed tables with the latest row per key, and then marts. After the check, thirteen reporting tables hold the last R full days and one holds today's asset approvals. The observation diary, to which the pack only adds, feeds the asset cohorts. Your report computes CPA, ROAS and CTR as sum over sum.">
+</p>
 
 ## Query families
 
@@ -73,8 +72,8 @@ The monthly backfill never fetches family E.
 - A conversion action row keeps `ad_network_type` as a dimension but does not
   repeat cost, clicks, or impressions. The pack does not allocate cost to an
   action.
-- Marts and reporting tables carry additive measures; ratios are Looker Studio
-  calculated fields computed after aggregation: `SUM(numerator)` divided by
+- Marts and reporting tables carry additive measures; your report
+  calculates the ratios after aggregation: `SUM(numerator)` divided by
   `SUM(denominator)`.
 - Entity attributes join to a click day using the most recent complete
   snapshot on or before that day. Click days before the first complete
@@ -90,7 +89,7 @@ The monthly backfill never fetches family E.
   `last_seen_date` across every complete snapshot day. Only the transforms
   that build the marts read them, so a transform joining an earlier click day
   sees a later observation immediately and no historical partition stores a
-  stale bound. Looker Studio never reads these views.
+  stale bound. A report never reads these views.
 - `observed` means the attribute came from the selected snapshot.
   `inferred-removed` means the entity was present on one complete day and
   absent on the next complete day. `unavailable` means no entity snapshot was
@@ -103,7 +102,7 @@ The monthly backfill never fetches family E.
   `observed`.
 - `url_expansion_opt_out` remains nullable. The shipped
   [campaign extraction query](../src/pmax_pack/queries/entities_campaign.sql)
-  omits it after the [recorded production extraction rejection on 2026-08-26](../src/pmax_pack/reference/pmaximizer/PIN.md#harness-api-version).
+  omits it after the [recorded production extraction rejection on 2026-08-26](../src/pmax_pack/reference/best_practices/PIN.md#harness-api-version).
   The schema retains the field as a nullable boolean; the production model
   does not derive a replacement value.
 - The pack never sums asset rows to campaign totals. For dashboard campaign
@@ -239,7 +238,8 @@ window therefore requires another ladder run; until then the report warns.
 ### Operator command used by the ladder
 
 `pmax-pack retention` reads live options, prints the differing tables, displays
-the never-expire and dataset-default guard results, and prints the ALTER list.
+the never-expire and dataset-default guard results, and prints the ALTER list
+and, last, the sha256 of that list (`retention changes sha256: <hex>`).
 This preview does not mutate BigQuery. It refuses a list containing any
 snapshot, observation, ops, or reporting table, including attempts to clear a
 mistaken expiration on those protected classes. It also refuses while a
@@ -263,7 +263,11 @@ value and verify twin, and `--review-record <validation-record-path>`, phase
 bytes it verified), read once and refused as a link, plus
 `--anchor-rehearsal-required 0|1`; an optional `--review-record-sha256 <sha256>`
 makes bytes of another sha256 refuse, and phase 89 passes the one the launch
-kept after phase 85;
+kept after phase 85; an optional `--shown-changes-sha256 <hex>` makes a change
+list other than the one a preview printed, or other hours in which deleted rows
+can be read back, refuse before any ALTER, and phase 89 passes the one of the
+list phase 85 showed at the stop; an optional `--launch-day <YYYY-MM-DD>` makes
+an apply on any other UTC day refuse before its first ALTER;
 phase 68 instead names `--clearing-migration-record <migration-record-path>`,
 the reviewed migration record of this digest, and may only clear expirations;
 the Application Default Credentials are a verified user credential, never a
@@ -547,9 +551,9 @@ filter to one counting convention, rung, and metric basis, or keep them as
 chart dimensions; never aggregate across them. Keep the conversion-action
 dimension distinct. Rungs and bases repeat click-day cost.
 
-## Current fork transformation mapping
+## Mapping to the reference queries
 
-The current [pin](../src/pmax_pack/reference/pmaximizer/PIN.md) contains
+The current [pin](../src/pmax_pack/reference/best_practices/PIN.md) contains
 BigQuery files 01 to 05, 07, 09, and 10 plus its
 named GAQL inputs, and two files pinned for mapping only, outside parity. A row outside that pin gives migration context only and
 does not claim a shipped reference file. An entry marked dropped was removed

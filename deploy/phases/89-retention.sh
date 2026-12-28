@@ -41,7 +41,7 @@ except ValueError as exc:
 PY_RETENTION_REHEARSAL
 fi
 assert_ladder_idle 89-retention
-capture_retention_operator
+assert_launch_state 89-retention
 
 # Execute as the operator: the ALTERs and this record are the operator's, never
 # the runtime's. pmax-pack retention --apply checks the digest, the phase-88 and
@@ -49,17 +49,12 @@ capture_retention_operator
 # the lease itself, then re-reads all options under its record lock before
 # applying.
 REVIEW_VALIDATION_RECORD="$ROOT/deployments/$PROJECT/signed-review-validation-$RETENTION_RECORD_KEY.json"
-if [[ "$PLAN" -eq 1 ]]; then
-  print_command env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_CONFIG="$CONFIG_LOCAL" uv run pmax-pack retention
-else
-  RETENTION_PREVIEW="$(env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_CONFIG="$CONFIG_LOCAL" uv run pmax-pack retention)" || \
-    die "phase 89 retention preview or never-expire guard failed"
-  printf '%s\n' "$RETENTION_PREVIEW"
-  if [[ "$STORAGE" == incremental ]] && grep -q '^ALTER TABLE ' <<<"$RETENTION_PREVIEW"; then
-    die "incremental retention must be all NULL after phase 68; re-run the reviewed clearing before phase 89"
-  fi
+# The apply takes the change list the stop showed and no other.
+if [[ "$PLAN" -eq 0 ]]; then
+  [[ "${RETENTION_SHOWN_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || \
+    die "phase 89 requires the sha256 of the change list phase 85 of this launch showed"
 fi
-RETENTION_LAUNCH_FLAGS=(--run-day "$RUN_DAY")
+RETENTION_LAUNCH_FLAGS=(--run-day "$RUN_DAY" --launch-day "$LAUNCH_DAY")
 if [[ "$PLAN" -eq 1 ]]; then
   RETENTION_LAUNCH_FLAGS+=(--phase-88-record-sha256 '<sha256 phase 88 printed for its record>')
 else
@@ -89,6 +84,7 @@ run_cmd env CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT= PMAX_CONFIG="$CONFIG_LOCA
   --apply --confirmed "$RETENTION_EXPECTED" --record "$RETENTION_RECORD" \
   --digest "$IMAGE_REF" --phase-88-record "$REHEARSAL_RECORD" \
   --review-record "$RETENTION_REVIEW_RECORD" --review-record-sha256 "$RETENTION_REVIEW_SHA256" \
+  --shown-changes-sha256 "$RETENTION_SHOWN_SHA256" \
   --anchor-rehearsal-required "${ANCHOR_REHEARSAL_REQUIRED:-$UPGRADE}" "${RETENTION_LAUNCH_FLAGS[@]}"
 if [[ "$PLAN" -eq 0 ]]; then
   uv run python - "$RETENTION_RECORD" "$RETENTION_OPERATOR_ACCOUNT" \

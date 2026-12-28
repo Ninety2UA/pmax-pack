@@ -1,4 +1,4 @@
-# pMaximizer parity and extended-score rules
+# Parity and extended-score rules
 
 Google's files in this directory are the reference. Production marts implement
 the same rules on the v2 entity model while preserving paused rows. Live parity

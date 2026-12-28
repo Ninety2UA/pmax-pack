@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 # Window deployments need one run; incremental deployments drain then derive history.
 
-# The review binding of the generation (deploy/lib/review_binding.py). Read
-# before the source below: bash 3.2 can lose BASH_SOURCE after it.
-PHASE70_LIB="${BASH_SOURCE[0]%/*}/../lib"
 # shellcheck source=execution-poll.sh
 # shellcheck disable=SC1091
 source "${BASH_SOURCE[0]%/*}/execution-poll.sh"
@@ -69,7 +66,7 @@ fi
 # id. The tag goes into the execution record, so an adopted execution keeps
 # it, and the ledger read takes only the run that carries it: a run or rebuild
 # started by hand, which may end later, can never supply the run phase 70
-# records and the review names. The read starts an hour before the start the
+# records. The read starts an hour before the start the
 # operator's clock recorded, which may run ahead of the job's; the tag leaves
 # out every earlier run. A tag is p70- and 16 hex digits, as phase 70 draws
 # it: a record with any other tag is settled like one without a tag, never
@@ -436,22 +433,16 @@ PY
 done
 
 if [[ "$PLAN" -eq 0 ]]; then
-  VALIDATION_RECORD="$RECORD_DIR/signed-review-validation-$IMAGE_RECORD_KEY.json"
-  FIRST_RUN_RECORD="$RECORD_DIR/first-run-evidence-$IMAGE_RECORD_KEY.json"
   if [[ "${LADDER_ORIGIN_UPGRADE:-$UPGRADE}" -eq 0 ]]; then
-    RUN_RECORD="$FIRST_RUN_RECORD"
+    RUN_RECORD="$RECORD_DIR/first-run-evidence-$IMAGE_RECORD_KEY.json"
   else
     RUN_RECORD="$RECORD_DIR/upgrade-rebuild-evidence-$IMAGE_RECORD_KEY.json"
   fi
   mkdir -p "$RECORD_DIR"
-  RUN_RECORD_ACTION="$(uv run python - "$RUN_EVIDENCE_JSON" "$IMAGE_REF" \
-    "$EXECUTION_MODE" "$RUN_RECORD" "$VALIDATION_RECORD" \
-    "$FIRST_RUN_RECORD" "${FIRST_DEPLOY_CONTINUATION:-0}" "$PHASE70_RUN_TAG_PATTERN" \
-    "$RECORD_DIR" "${LADDER_GENERATION:-}" "$PHASE70_LIB" <<'PY'
+  RUN_REPORT_URI="$(uv run python - "$RUN_EVIDENCE_JSON" "$IMAGE_REF" "$EXECUTION_MODE" "$RUN_RECORD" <<'PY'
 from __future__ import annotations
 
 import json
-import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -469,29 +460,7 @@ rows = json.loads(sys.argv[1])
 if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
     raise SystemExit("phase-70 run evidence must contain exactly one row")
 row = rows[0]
-(
-    current_image,
-    expected_mode,
-    path_text,
-    validation_path_text,
-    first_run_path_text,
-    first_deploy_continuation,
-    tag_pattern,
-    records_text,
-    generation,
-    library,
-) = sys.argv[2:]
-sys.path.insert(0, library)
-from review_binding import BindingStop, pending_target, recover_validation, settle_target  # noqa: E402
-
-
-def tagged(kept: dict[str, Any]) -> bool:
-    """Whether a kept record names a run of an execution phase 70 tagged. A
-    record without such a run (written before the tags, or by hand) is never
-    kept as the target of the review: the new run of this launch replaces it."""
-    run_id = kept.get("run_id")
-    return isinstance(run_id, str) and re.fullmatch(".+-" + tag_pattern.strip("^$"), run_id) is not None
-
+current_image, expected_mode, path_text = sys.argv[2:]
 record = {
     field: non_empty_string(row, field)
     for field in (
@@ -528,87 +497,12 @@ for field in ("started_at", "finished_at"):
     ).isoformat().replace("+00:00", "Z")
 
 path = Path(path_text)
-validation_path = Path(validation_path_text)
-records = Path(records_text)
-existing: dict[str, Any] | None = None
-validated_run_id: str | None = None
-# On an upgrade the ladder continuation binds the generation's review target:
-# the pending target is the kept record (restored when its file is missing)
-# until phase 85's review of it is recorded there with the validation it keeps;
-# the record and validation files decide nothing. Without one the files do.
-try:
-    binding = (pending_target(records, image=current_image, generation=generation)
-               if expected_mode == "rebuild" and path != Path(first_run_path_text) else None)
-    if binding is None:
-        recover_validation(records, image=current_image, path=validation_path)
-except BindingStop as exc:
-    raise SystemExit(f"phase-70 review binding: {exc}") from None
-if binding is not None:
-    existing, validated_run_id = binding
-elif path.exists():
-    try:
-        existing = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"existing unvalidated run evidence is invalid: {exc}") from None
-    if (
-        not isinstance(existing, dict)
-        or existing.get("image_digest") != current_image
-        or existing.get("mode") != expected_mode
-    ):
-        raise SystemExit("existing unvalidated run evidence has conflicting binding")
-
-if binding is None and validation_path.exists():
-    try:
-        validation = json.loads(validation_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"existing review validation is invalid: {exc}") from None
-    if isinstance(validation, dict) and validation.get("validated") is True:
-        validated_run_id = validation.get("run_id")
-
-current_record_preserved = (
-    existing is not None and tagged(existing) and (
-        validated_run_id != existing.get("run_id")
-        or (first_deploy_continuation == "1" and path == Path(first_run_path_text))
-    )
-)
-if binding is not None:
-    try:
-        settle_target(records, image=current_image, generation=generation, record_path=path, new_run=record,
-                      preserve=current_record_preserved)
-    except BindingStop as exc:
-        raise SystemExit(f"phase-70 review binding: {exc}") from None
-elif not current_record_preserved:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(record, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(path)
-
-first_run_review_preserved = False
-first_run_path = Path(first_run_path_text)
-if binding is None and expected_mode == "rebuild" and first_run_path != path and first_run_path.exists():
-    try:
-        first_run = json.loads(first_run_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"existing first-run evidence is invalid: {exc}") from None
-    if not isinstance(first_run, dict) or first_run.get("image_digest") != current_image:
-        raise SystemExit("existing first-run evidence has conflicting binding")
-    # Review validation at 85 does not finish a first deployment. Keep its
-    # signing/parity identity through retries until phase 95 records completion.
-    first_run_review_preserved = tagged(first_run) and (
-        first_deploy_continuation == "1"
-        or validated_run_id != first_run.get("run_id")
-    )
-
-print("preserved" if current_record_preserved or first_run_review_preserved else "written")
+temporary = path.with_suffix(path.suffix + ".tmp")
+temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+temporary.replace(path)
+print(record["report_uri"])
 PY
-  )"
-  case "$RUN_RECORD_ACTION" in
-    preserved) RUN_RECORD_PRESERVED=1 ;;
-    written) RUN_RECORD_PRESERVED=0 ;;
-    *) die "phase-70 record writer returned an invalid action" ;;
-  esac
+  )" || die "phase 70 could not record its run"
 fi
 export EXECUTION_MODE RUN_ID RUN_STATUS RUN_FINGERPRINT BACKFILL_PENDING_AFTER
-export IMAGE_RECORD_KEY RUN_RECORD_PRESERVED
+export IMAGE_RECORD_KEY RUN_REPORT_URI
